@@ -1,0 +1,966 @@
+//! Стекло панели дока: шейдер dock.hlsl + фон под окном (захват экрана или обои).
+//! Фон лежит в текстуре размера окна с полной цепочкой mip: шейдер берёт из неё размытие и линзу.
+//! Шейдер компилируется из d3dcompiler_47.dll (есть в любой Windows 10/11) один раз на процесс:
+//! байткод лежит в BYTECODE, каждое следующее окно со стеклом создаёт шейдеры из него за доли мс.
+#![allow(dead_code)]
+
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use windows::core::{s, Interface, Result, HSTRING, PCSTR, PCWSTR};
+use windows::Foundation::TypedEventHandler;
+use windows::Graphics::Capture::*;
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Graphics::SizeInt32;
+use windows::Win32::Foundation::{GENERIC_READ, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Direct3D::Fxc::*;
+use windows::Win32::Graphics::Direct3D::*;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::UI::Shell::{DesktopWallpaper, IDesktopWallpaper, DESKTOP_WALLPAPER_POSITION, DWPOS_FILL, DWPOS_STRETCH};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
+
+use crate::gfx::Gfx;
+
+const SRC: &str = include_str!("dock.hlsl");
+
+/// Backdrop шлёт это окну notify, когда пришёл новый кадр фона.
+pub const WM_APP_BACKDROP: u32 = 0x8000 + 21;
+
+/// Параметры кадра (координаты в пикселях окна, начало в левом верхнем углу).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DockParams {
+    pub view_size: [f32; 2],
+    /// центр и половина размеров панели (скруглённый прямоугольник)
+    pub panel_center: [f32; 2],
+    pub panel_half: [f32; 2],
+    pub radius: f32,
+    /// 0 = матовое (покой), 1 = жидкое стекло (наведение); промежуточные значения плавно смешивают
+    pub liquid: f32,
+    pub time: f32,
+    pub dpi: f32,
+    /// курсор в пикселях окна (для блика), (-1,-1) если вне окна
+    pub mouse: [f32; 2],
+    /// 0..1: общая непрозрачность панели (для появления/скрытия)
+    pub opacity: f32,
+    pub _pad: f32,
+    /// выравнивание cbuffer до 16 байт
+    pub _pad2: [f32; 2],
+}
+
+// cbuffer должен быть кратен 16 байтам
+const _: () = assert!(std::mem::size_of::<DockParams>() % 16 == 0);
+
+/// Уже загруженные обои, растянутые «Заполнением» на размер монитора (BGRA premultiplied).
+struct WallCache {
+    path: String,
+    pos: i32,
+    mw: i32,
+    mh: i32,
+    pixels: Vec<u32>,
+}
+
+pub struct DockGlass {
+    pub w: u32,
+    pub h: u32,
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    cb: ID3D11Buffer,
+    sampler: ID3D11SamplerState,
+    blend: ID3D11BlendState,
+    backdrop: ID3D11Texture2D,
+    backdrop_srv: ID3D11ShaderResourceView,
+    wall: RefCell<Option<WallCache>>,
+}
+
+fn compile_src(entry: PCSTR, target: PCSTR) -> std::result::Result<ID3DBlob, String> {
+    unsafe {
+        let mut code: Option<ID3DBlob> = None;
+        let mut err: Option<ID3DBlob> = None;
+        let r = D3DCompile(
+            SRC.as_ptr() as *const _,
+            SRC.len(),
+            s!("dock.hlsl"),
+            None,
+            None,
+            entry,
+            target,
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            0,
+            &mut code,
+            Some(&mut err),
+        );
+        match (r, code) {
+            (Ok(()), Some(c)) => Ok(c),
+            (r, _) => {
+                let msg = err.map(|e| String::from_utf8_lossy(blob_bytes(&e)).into_owned()).unwrap_or_default();
+                Err(format!("{:?}: {}", r.err().map(|e| e.code()), msg))
+            }
+        }
+    }
+}
+
+/// Байткод (вершинный, пиксельный) на весь процесс. D3DCompile с O3 стоит 250-300 мс,
+/// поэтому компилируем один раз (можно заранее в фоне: prewarm_shaders), дальше берём готовое.
+static BYTECODE: OnceLock<std::result::Result<(Vec<u8>, Vec<u8>), String>> = OnceLock::new();
+
+fn bytecode() -> Result<&'static (Vec<u8>, Vec<u8>)> {
+    let r = BYTECODE.get_or_init(|| {
+        let t = Instant::now();
+        let vs = compile_src(s!("VSMain"), s!("vs_5_0"))?;
+        let ps = compile_src(s!("PSMain"), s!("ps_5_0"))?;
+        crate::log(&format!("стекло: шейдеры собраны за {} мс", t.elapsed().as_millis()));
+        Ok((blob_bytes(&vs).to_vec(), blob_bytes(&ps).to_vec()))
+    });
+    r.as_ref().map_err(|m| {
+        crate::log(&format!("dock: шейдер не собрался: {m}"));
+        windows::core::Error::from(windows::Win32::Foundation::E_FAIL)
+    })
+}
+
+/// Собрать шейдеры заранее в фоновом потоке (вызвать при запуске): первое окно со стеклом
+/// не будет ждать компиляцию. Если окно попросит раньше, оно просто дождётся этого же результата.
+pub fn prewarm_shaders() {
+    let spawned = std::thread::Builder::new().name("shader-warm".into()).spawn(|| {
+        let _ = bytecode();
+    });
+    if spawned.is_err() {
+        crate::log("стекло: поток прогрева шейдеров не создан");
+    }
+}
+
+fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
+    compile_src(entry, target).map_err(|m| {
+        crate::log(&format!("dock: шейдер не собрался: {m}"));
+        windows::core::Error::from(windows::Win32::Foundation::E_FAIL)
+    })
+}
+
+fn blob_bytes(b: &ID3DBlob) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()) }
+}
+
+fn missing() -> windows::core::Error {
+    windows::core::Error::from(windows::Win32::Foundation::E_POINTER)
+}
+
+impl DockGlass {
+    pub fn new(g: &Gfx) -> Result<DockGlass> {
+        Self::with_device(&g.d3d, g.w, g.h)
+    }
+
+    /// Создание без Gfx (для тестов и offscreen).
+    fn with_device(d3d: &ID3D11Device, w: u32, h: u32) -> Result<DockGlass> {
+        unsafe {
+            let (vsb, psb) = bytecode()?;
+            let mut vs = None;
+            d3d.CreateVertexShader(vsb, None, Some(&mut vs))?;
+            let mut ps = None;
+            d3d.CreatePixelShader(psb, None, Some(&mut ps))?;
+
+            let cbd = D3D11_BUFFER_DESC {
+                ByteWidth: std::mem::size_of::<DockParams>() as u32,
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                ..Default::default()
+            };
+            let mut cb = None;
+            d3d.CreateBuffer(&cbd, None, Some(&mut cb))?;
+
+            let sd = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                MaxLOD: f32::MAX,
+                ..Default::default()
+            };
+            let mut sampler = None;
+            d3d.CreateSamplerState(&sd, Some(&mut sampler))?;
+
+            // шейдер выдаёт premultiplied alpha
+            let mut bd = D3D11_BLEND_DESC::default();
+            bd.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: D3D11_BLEND_ONE,
+                DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D11_BLEND_ONE,
+                DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            };
+            let mut blend = None;
+            d3d.CreateBlendState(&bd, Some(&mut blend))?;
+
+            let w = w.max(1);
+            let h = h.max(1);
+            let td = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 0, // полная цепочка
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32,
+            };
+            let mut tex = None;
+            d3d.CreateTexture2D(&td, None, Some(&mut tex))?;
+            let backdrop = tex.ok_or_else(missing)?;
+            let mut srv = None;
+            d3d.CreateShaderResourceView(&backdrop, None, Some(&mut srv))?;
+
+            Ok(DockGlass {
+                w,
+                h,
+                vs: vs.ok_or_else(missing)?,
+                ps: ps.ok_or_else(missing)?,
+                cb: cb.ok_or_else(missing)?,
+                sampler: sampler.ok_or_else(missing)?,
+                blend: blend.ok_or_else(missing)?,
+                backdrop,
+                backdrop_srv: srv.ok_or_else(missing)?,
+                wall: RefCell::new(None),
+            })
+        }
+    }
+
+    /// Рисует панель в g.rtv (premultiplied alpha, поверх уже очищенного буфера). D2D рисует иконки после.
+    pub fn draw(&self, g: &Gfx, p: &DockParams) {
+        self.draw_to(&g.ctx, &g.rtv, g.w, g.h, p);
+    }
+
+    fn draw_to(&self, ctx: &ID3D11DeviceContext, rtv: &ID3D11RenderTargetView, w: u32, h: u32, p: &DockParams) {
+        unsafe {
+            ctx.UpdateSubresource(&self.cb, 0, None, p as *const DockParams as *const _, 0, 0);
+            ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            ctx.OMSetBlendState(&self.blend, None, 0xffff_ffff);
+            let vp = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 };
+            ctx.RSSetViewports(Some(&[vp]));
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.IASetInputLayout(None);
+            ctx.VSSetShader(&self.vs, None);
+            ctx.PSSetShader(&self.ps, None);
+            ctx.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            ctx.PSSetShaderResources(0, Some(&[Some(self.backdrop_srv.clone())]));
+            ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            ctx.Draw(3, 0);
+            // отвязать: D2D и копирование кадра не должны видеть занятые ресурсы
+            ctx.PSSetShaderResources(0, Some(&[None]));
+            ctx.OMSetRenderTargets(None, None);
+        }
+    }
+
+    /// Залить фон из памяти (BGRA, w*h пикселей) и пересчитать mip.
+    /// Фон = снимок экрана под окном (GDI BitBlt). Для коротко живущих окон (меню): снимать ДО показа окна,
+    /// тогда в снимке то, что под ним. x, y: левый верхний угол окна в экранных координатах.
+    pub fn backdrop_from_screen(&self, g: &Gfx, x: i32, y: i32) -> bool {
+        use windows::Win32::Graphics::Gdi::*;
+        let (w, h) = (self.w as i32, self.h as i32);
+        unsafe {
+            let screen = GetDC(None);
+            if screen.is_invalid() {
+                return false;
+            }
+            let mem = CreateCompatibleDC(Some(screen));
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h, // сверху вниз
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let ok = match CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(dib) if !bits.is_null() => {
+                    let old = SelectObject(mem, dib.into());
+                    let copied = BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY).is_ok();
+                    if copied {
+                        let px = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
+                        // GDI не заполняет альфу: делаем непрозрачной
+                        for p in px.iter_mut() {
+                            *p |= 0xff00_0000;
+                        }
+                        self.upload_backdrop(&g.ctx, px);
+                    }
+                    SelectObject(mem, old);
+                    let _ = DeleteObject(dib.into());
+                    copied
+                }
+                _ => false,
+            };
+            let _ = DeleteDC(mem);
+            ReleaseDC(None, screen);
+            ok
+        }
+    }
+
+    fn upload_backdrop(&self, ctx: &ID3D11DeviceContext, px: &[u32]) {
+        if px.len() < (self.w * self.h) as usize {
+            return;
+        }
+        unsafe {
+            ctx.UpdateSubresource(&self.backdrop, 0, None, px.as_ptr() as *const _, self.w * 4, 0);
+            ctx.GenerateMips(&self.backdrop_srv);
+        }
+    }
+
+    /// Тёмный вертикальный градиент: фон, когда обоев нет.
+    fn fallback_gradient(&self, ctx: &ID3D11DeviceContext) {
+        let (w, h) = (self.w as usize, self.h as usize);
+        let mut px = vec![0u32; w * h];
+        let top = [52.0f32, 44.0, 40.0]; // B, G, R
+        let bot = [26.0f32, 20.0, 18.0];
+        for (y, row) in px.chunks_exact_mut(w).enumerate() {
+            let t = y as f32 / (h.max(2) - 1) as f32;
+            let c = |i: usize| (top[i] + (bot[i] - top[i]) * t).round() as u32;
+            row.fill(0xff00_0000 | (c(2) << 16) | (c(1) << 8) | c(0));
+        }
+        self.upload_backdrop(ctx, &px);
+    }
+
+    /// Режим «видно на скринах» (окно не исключено из захвата): фон = обои этого монитора.
+    /// win: прямоугольник окна дока в экранных координатах, mon: прямоугольник монитора.
+    pub fn backdrop_from_wallpaper(&self, g: &Gfx, mon: RECT, win: RECT) -> bool {
+        self.wallpaper_to(&g.ctx, mon, win)
+    }
+
+    fn wallpaper_to(&self, ctx: &ID3D11DeviceContext, mon: RECT, win: RECT) -> bool {
+        let mw = mon.right - mon.left;
+        let mh = mon.bottom - mon.top;
+        if mw <= 0 || mh <= 0 {
+            self.fallback_gradient(ctx);
+            return false;
+        }
+        let Some((path, pos)) = wallpaper_for(mon) else {
+            self.fallback_gradient(ctx);
+            return false;
+        };
+        let mut cache = self.wall.borrow_mut();
+        let fresh = matches!(&*cache, Some(c) if c.path == path && c.pos == pos.0 && c.mw == mw && c.mh == mh);
+        if !fresh {
+            match load_wallpaper(&path, mw as u32, mh as u32, pos == DWPOS_STRETCH) {
+                Ok(pixels) => *cache = Some(WallCache { path, pos: pos.0, mw, mh, pixels }),
+                Err(e) => {
+                    crate::log(&format!("dock: обои не загрузились: {e}"));
+                    *cache = None;
+                    drop(cache);
+                    self.fallback_gradient(ctx);
+                    return false;
+                }
+            }
+        }
+        let Some(c) = cache.as_ref() else { return false };
+        // вырезаем область окна; за краем монитора повторяем крайние пиксели
+        let (w, h) = (self.w as usize, self.h as usize);
+        let ox = win.left - mon.left;
+        let oy = win.top - mon.top;
+        let mut out = vec![0u32; w * h];
+        for (y, row) in out.chunks_exact_mut(w).enumerate() {
+            let sy = (oy + y as i32).clamp(0, mh - 1) as usize;
+            let src = &c.pixels[sy * mw as usize..(sy + 1) * mw as usize];
+            for (x, d) in row.iter_mut().enumerate() {
+                let sx = (ox + x as i32).clamp(0, mw - 1) as usize;
+                *d = src[sx] | 0xff00_0000;
+            }
+        }
+        self.upload_backdrop(ctx, &out);
+        true
+    }
+}
+
+/// Путь к обоям монитора mon и способ размещения. None: обоев нет (сплошной цвет) или ошибка.
+fn wallpaper_for(mon: RECT) -> Option<(String, DESKTOP_WALLPAPER_POSITION)> {
+    unsafe {
+        let dw: IDesktopWallpaper = match CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL) {
+            Ok(d) => d,
+            Err(e) => {
+                crate::log(&format!("dock: IDesktopWallpaper недоступен: {e}"));
+                return None;
+            }
+        };
+        let count = dw.GetMonitorDevicePathCount().ok()?;
+        // точное совпадение прямоугольника, иначе монитор с наибольшим пересечением
+        let mut best: Option<(i64, String)> = None;
+        for i in 0..count {
+            let Ok(id) = dw.GetMonitorDevicePathAt(i) else { continue };
+            let idstr = id.to_string().unwrap_or_default();
+            let rc = dw.GetMonitorRECT(PCWSTR(id.0));
+            CoTaskMemFree(Some(id.0 as *const _));
+            let Ok(rc) = rc else { continue };
+            let score = if rc == mon {
+                i64::MAX
+            } else {
+                let iw = (rc.right.min(mon.right) - rc.left.max(mon.left)).max(0) as i64;
+                let ih = (rc.bottom.min(mon.bottom) - rc.top.max(mon.top)).max(0) as i64;
+                iw * ih
+            };
+            if score > 0 && best.as_ref().map(|b| score > b.0).unwrap_or(true) {
+                best = Some((score, idstr));
+            }
+        }
+        let (_, id) = best?;
+        let hid = HSTRING::from(id.as_str());
+        let wp = dw.GetWallpaper(&hid).ok()?;
+        let path = wp.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(wp.0 as *const _));
+        if path.is_empty() || !std::path::Path::new(&path).exists() {
+            return None;
+        }
+        let pos = dw.GetPosition().unwrap_or(DWPOS_FILL);
+        Some((path, pos))
+    }
+}
+
+/// Загрузка обоев через WIC и размещение на мониторе mw x mh: «Заполнение» (cover по центру) или «Растянуть».
+fn load_wallpaper(path: &str, mw: u32, mh: u32, stretch: bool) -> Result<Vec<u32>> {
+    unsafe {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let hpath = HSTRING::from(path);
+        let dec = wic.CreateDecoderFromFilename(&hpath, None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+        let frame = dec.GetFrame(0)?;
+        let conv = wic.CreateFormatConverter()?;
+        conv.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+        let (mut iw, mut ih) = (0u32, 0u32);
+        conv.GetSize(&mut iw, &mut ih)?;
+        if iw == 0 || ih == 0 {
+            return Err(missing());
+        }
+        let rc = if stretch {
+            WICRect { X: 0, Y: 0, Width: iw as i32, Height: ih as i32 }
+        } else {
+            let sc = (mw as f64 / iw as f64).max(mh as f64 / ih as f64);
+            let cw = ((mw as f64 / sc).round() as u32).clamp(1, iw);
+            let ch = ((mh as f64 / sc).round() as u32).clamp(1, ih);
+            WICRect { X: ((iw - cw) / 2) as i32, Y: ((ih - ch) / 2) as i32, Width: cw as i32, Height: ch as i32 }
+        };
+        let clip = wic.CreateBitmapClipper()?;
+        clip.Initialize(&conv, &rc)?;
+        let scaler = wic.CreateBitmapScaler()?;
+        if scaler.Initialize(&clip, mw, mh, WICBitmapInterpolationModeHighQualityCubic).is_err() {
+            scaler.Initialize(&clip, mw, mh, WICBitmapInterpolationModeFant)?;
+        }
+        let mut px = vec![0u32; (mw * mh) as usize];
+        let bytes = std::slice::from_raw_parts_mut(px.as_mut_ptr() as *mut u8, px.len() * 4);
+        scaler.CopyPixels(std::ptr::null(), mw * 4, bytes)?;
+        Ok(px)
+    }
+}
+
+/// Захват монитора (Windows.Graphics.Capture) для фона под доком. Окно дока должно быть исключено из захвата
+/// (SetWindowDisplayAffinity WDA_EXCLUDEFROMCAPTURE), это делает сам Backdrop::start.
+pub struct Backdrop {
+    _item: GraphicsCaptureItem,
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    device: IDirect3DDevice,
+    pending: Arc<AtomicBool>,
+    size: SizeInt32,
+    mon: RECT,
+    hwnd: isize,
+    /// кадр, отложенный ручным троттлингом
+    held: Option<Direct3D11CaptureFrame>,
+    /// ручной троттлинг (если SetMinUpdateInterval недоступен), 0 = выключен
+    min_interval: Cell<Duration>,
+    last_copy: Option<Instant>,
+    /// уже ждёт отложенный будильник
+    waking: Arc<AtomicBool>,
+}
+
+impl Backdrop {
+    pub fn start(g: &Gfx, hmon: HMONITOR, mon: RECT, hwnd: HWND) -> Result<Backdrop> {
+        unsafe {
+            if let Err(e) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
+                crate::log(&format!("dock: исключить окно из захвата не вышло: {e}"));
+            }
+            let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+            let item: GraphicsCaptureItem = interop.CreateForMonitor(hmon)?;
+            let device: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&g.dxgi)?.cast()?;
+            let size = item.Size()?;
+            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)?;
+            let pending = Arc::new(AtomicBool::new(false));
+            let p2 = pending.clone();
+            let h = hwnd.0 as isize;
+            pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
+                // будим UI-поток один раз на пачку кадров
+                if !p2.swap(true, Ordering::AcqRel) {
+                    let _ = PostMessageW(Some(HWND(h as *mut _)), WM_APP_BACKDROP, WPARAM(0), LPARAM(0));
+                }
+                Ok(())
+            }))?;
+            let session = pool.CreateCaptureSession(&item)?;
+            // без жёлтой рамки (если Windows разрешит) и без курсора
+            if let Ok(op) = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless) {
+                let _ = op.join();
+            }
+            if let Err(e) = session.SetIsBorderRequired(false) {
+                crate::log(&format!("dock: рамку захвата отключить нельзя: {e}"));
+            }
+            let _ = session.SetIsCursorCaptureEnabled(false);
+            let b = Backdrop {
+                _item: item,
+                pool,
+                session,
+                device,
+                pending,
+                size,
+                mon,
+                hwnd: h,
+                held: None,
+                min_interval: Cell::new(Duration::ZERO),
+                last_copy: None,
+                waking: Arc::new(AtomicBool::new(false)),
+            };
+            b.set_fps(15);
+            b.session.StartCapture()?;
+            Ok(b)
+        }
+    }
+
+    /// Частота кадров захвата: в покое мало (матовое стекло), при наведении больше.
+    pub fn set_fps(&self, fps: u32) {
+        let fps = fps.clamp(1, 240);
+        let ticks = 10_000_000i64 / fps as i64;
+        match self.session.SetMinUpdateInterval(windows_time::TimeSpan { duration: ticks }) {
+            Ok(()) => self.min_interval.set(Duration::ZERO),
+            // старая Windows: ограничиваем сами в pull
+            Err(_) => self.min_interval.set(Duration::from_micros(1_000_000 / fps as u64)),
+        }
+    }
+
+    /// Забрать последний кадр и скопировать область окна в фон стекла. true, если фон обновился.
+    pub fn pull(&mut self, g: &Gfx, glass: &DockGlass, win_x: i32, win_y: i32) -> bool {
+        self.pending.store(false, Ordering::Release);
+        // оставляем только самый свежий кадр
+        while let Ok(f) = self.pool.TryGetNextFrame() {
+            if let Some(old) = self.held.replace(f) {
+                let _ = old.Close();
+            }
+        }
+        if self.held.is_none() {
+            return false;
+        }
+        let iv = self.min_interval.get();
+        if !iv.is_zero() {
+            if let Some(t) = self.last_copy {
+                let el = t.elapsed();
+                if el < iv {
+                    self.wake_later(iv - el);
+                    return false;
+                }
+            }
+        }
+        let Some(frame) = self.held.take() else { return false };
+        let ok = self.copy_frame(g, glass, &frame, win_x, win_y).unwrap_or_else(|e| {
+            crate::log(&format!("dock: кадр фона не скопирован: {e}"));
+            false
+        });
+        let _ = frame.Close();
+        if ok {
+            self.last_copy = Some(Instant::now());
+        }
+        ok
+    }
+
+    fn copy_frame(&mut self, g: &Gfx, glass: &DockGlass, frame: &Direct3D11CaptureFrame, win_x: i32, win_y: i32) -> Result<bool> {
+        let cs = frame.ContentSize()?;
+        if cs.Width != self.size.Width || cs.Height != self.size.Height {
+            // сменилось разрешение монитора: пересоздаём пул, кадр пропускаем
+            self.size = cs;
+            self.pool.Recreate(&self.device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, cs)?;
+            return Ok(false);
+        }
+        let surface = frame.Surface()?;
+        let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
+        let tex: ID3D11Texture2D = unsafe { access.GetInterface()? };
+        let Some((dx, dy, b)) = copy_box(win_x - self.mon.left, win_y - self.mon.top, glass.w, glass.h, cs.Width, cs.Height) else {
+            return Ok(false);
+        };
+        unsafe {
+            g.ctx.CopySubresourceRegion(&glass.backdrop, 0, dx, dy, 0, &tex, 0, Some(&b));
+            g.ctx.GenerateMips(&glass.backdrop_srv);
+        }
+        Ok(true)
+    }
+
+    /// Ручной троттлинг: разбудить UI-поток, когда отложенный кадр можно показать.
+    fn wake_later(&self, after: Duration) {
+        if self.waking.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let waking = self.waking.clone();
+        let h = self.hwnd;
+        let spawned = std::thread::Builder::new().name("dock-backdrop-wake".into()).spawn(move || {
+            std::thread::sleep(after + Duration::from_millis(1));
+            waking.store(false, Ordering::Release);
+            unsafe {
+                let _ = PostMessageW(Some(HWND(h as *mut _)), WM_APP_BACKDROP, WPARAM(0), LPARAM(0));
+            }
+        });
+        if spawned.is_err() {
+            self.waking.store(false, Ordering::Release);
+        }
+    }
+
+    pub fn stop(self) {
+        // окно снова видно на скриншотах (режим с обоями)
+        unsafe {
+            let _ = SetWindowDisplayAffinity(HWND(self.hwnd as *mut _), WDA_NONE);
+        }
+        drop(self);
+    }
+}
+
+impl Drop for Backdrop {
+    fn drop(&mut self) {
+        if let Some(f) = self.held.take() {
+            let _ = f.Close();
+        }
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+}
+
+/// Область кадра монитора для окна: (ox, oy) смещение окна от левого верхнего угла монитора
+/// (может быть отрицательным), окно w x h, кадр fw x fh. Возвращает (dst_x, dst_y, src_box).
+fn copy_box(ox: i32, oy: i32, w: u32, h: u32, fw: i32, fh: i32) -> Option<(u32, u32, D3D11_BOX)> {
+    let x0 = ox.max(0);
+    let y0 = oy.max(0);
+    let x1 = ox.saturating_add(w as i32).min(fw);
+    let y1 = oy.saturating_add(h as i32).min(fh);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let dx = (x0 - ox) as u32;
+    let dy = (y0 - oy) as u32;
+    Some((dx, dy, D3D11_BOX { left: x0 as u32, top: y0 as u32, front: 0, right: x1 as u32, bottom: y1 as u32, back: 1 }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::GUID;
+    use windows::Win32::Foundation::{GENERIC_WRITE, HMODULE};
+    use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+
+    const W: u32 = 400;
+    const H: u32 = 120;
+
+    #[test]
+    fn dock_bytecode_cached() {
+        let a = bytecode().expect("байткод") as *const (Vec<u8>, Vec<u8>);
+        let t = Instant::now();
+        let b = bytecode().expect("байткод") as *const (Vec<u8>, Vec<u8>);
+        assert_eq!(a, b, "второй раз тот же кэш");
+        assert!(t.elapsed() < Duration::from_millis(5), "второй раз без компиляции");
+        let (vs, ps) = bytecode().expect("байткод");
+        assert!(!vs.is_empty() && !ps.is_empty());
+    }
+
+    #[test]
+    fn dock_shader_compiles() {
+        if let Err(e) = compile_src(s!("VSMain"), s!("vs_5_0")) {
+            panic!("VSMain не собрался: {e}");
+        }
+        if let Err(e) = compile_src(s!("PSMain"), s!("ps_5_0")) {
+            panic!("PSMain не собрался: {e}");
+        }
+    }
+
+    #[test]
+    fn copy_box_negative_monitor() {
+        // окно левее/выше начала кадра: копируется только видимая часть со сдвигом в приёмнике
+        let (dx, dy, b) = copy_box(-30, -10, 100, 50, 1920, 1080).expect("есть пересечение");
+        assert_eq!((dx, dy), (30, 10));
+        assert_eq!((b.left, b.top, b.right, b.bottom), (0, 0, 70, 40));
+        // окно правее/ниже кадра: обрезка
+        let (dx, dy, b) = copy_box(1900, 1060, 100, 50, 1920, 1080).expect("есть пересечение");
+        assert_eq!((dx, dy), (0, 0));
+        assert_eq!((b.left, b.top, b.right, b.bottom), (1900, 1060, 1920, 1080));
+        assert!(copy_box(2000, 0, 100, 50, 1920, 1080).is_none());
+    }
+
+    /// Пёстрый фон для превью: диагональный цветной градиент и контрастные полосы (видно линзу и размытие).
+    fn test_backdrop() -> Vec<u32> {
+        let mut px = vec![0u32; (W * H) as usize];
+        for y in 0..H {
+            for x in 0..W {
+                let fx = x as f32 / W as f32;
+                let fy = y as f32 / H as f32;
+                let mut r = 0.95 - 0.55 * fx;
+                let mut g = 0.35 + 0.45 * fy;
+                let mut b = 0.30 + 0.65 * fx;
+                // белые и тёмные полосы
+                let stripe = ((x as i32 + y as i32 / 2) / 14) % 4;
+                if stripe == 0 {
+                    r = r * 0.4 + 0.6;
+                    g = g * 0.4 + 0.6;
+                    b = b * 0.4 + 0.6;
+                } else if stripe == 2 {
+                    r *= 0.35;
+                    g *= 0.35;
+                    b *= 0.35;
+                }
+                let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+                px[(y * W + x) as usize] = 0xff00_0000 | (c(r) << 16) | (c(g) << 8) | c(b);
+            }
+        }
+        px
+    }
+
+    fn render(glass: &DockGlass, d3d: &ID3D11Device, ctx: &ID3D11DeviceContext, p: &DockParams) -> Vec<u8> {
+        unsafe {
+            let td = D3D11_TEXTURE2D_DESC {
+                Width: W,
+                Height: H,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut rt = None;
+            d3d.CreateTexture2D(&td, None, Some(&mut rt)).expect("rt");
+            let rt = rt.expect("rt");
+            let mut rtv = None;
+            d3d.CreateRenderTargetView(&rt, None, Some(&mut rtv)).expect("rtv");
+            let rtv = rtv.expect("rtv");
+            ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
+            glass.draw_to(ctx, &rtv, W, H, p);
+
+            let sd = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..td
+            };
+            let mut st = None;
+            d3d.CreateTexture2D(&sd, None, Some(&mut st)).expect("staging");
+            let st = st.expect("staging");
+            ctx.CopyResource(&st, &rt);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m)).expect("map");
+            let mut out = vec![0u8; (W * H * 4) as usize];
+            for y in 0..H as usize {
+                let src = std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), (W * 4) as usize);
+                out[y * (W * 4) as usize..(y + 1) * (W * 4) as usize].copy_from_slice(src);
+            }
+            ctx.Unmap(&st, 0);
+            out
+        }
+    }
+
+    fn px(img: &[u8], x: u32, y: u32) -> [f32; 4] {
+        let i = ((y * W + x) * 4) as usize;
+        [img[i + 2] as f32 / 255.0, img[i + 1] as f32 / 255.0, img[i] as f32 / 255.0, img[i + 3] as f32 / 255.0]
+    }
+
+    fn bg_px(bg: &[u32], x: u32, y: u32) -> [f32; 3] {
+        let c = bg[(y * W + x) as usize];
+        [((c >> 16) & 255) as f32 / 255.0, ((c >> 8) & 255) as f32 / 255.0, (c & 255) as f32 / 255.0]
+    }
+
+    /// Средний цвет области (чтобы полосы фона не мешали сравнению).
+    fn avg(img: &[u8], x0: u32, y0: u32, x1: u32, y1: u32) -> [f32; 3] {
+        let mut s = [0.0f32; 3];
+        let mut n = 0.0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = px(img, x, y);
+                s[0] += p[0];
+                s[1] += p[1];
+                s[2] += p[2];
+                n += 1.0;
+            }
+        }
+        [s[0] / n, s[1] / n, s[2] / n]
+    }
+
+    fn avg_bg(bg: &[u32], x0: u32, y0: u32, x1: u32, y1: u32) -> [f32; 3] {
+        let mut s = [0.0f32; 3];
+        let mut n = 0.0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = bg_px(bg, x, y);
+                s[0] += p[0];
+                s[1] += p[1];
+                s[2] += p[2];
+                n += 1.0;
+            }
+        }
+        [s[0] / n, s[1] / n, s[2] / n]
+    }
+
+    fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+        ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+    }
+
+    /// Композит кадра поверх фона (как его увидит человек) и запись PNG через WIC.
+    fn save_preview(img: &[u8], bg: &[u32], path: &str) {
+        let mut out = vec![0u8; img.len()];
+        for i in 0..(W * H) as usize {
+            let a = img[i * 4 + 3] as f32 / 255.0;
+            let c = bg[i];
+            let b = [(c & 255) as f32, ((c >> 8) & 255) as f32, ((c >> 16) & 255) as f32];
+            for k in 0..3 {
+                out[i * 4 + k] = (img[i * 4 + k] as f32 + b[k] * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+            }
+            out[i * 4 + 3] = 255;
+        }
+        unsafe {
+            let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).expect("wic");
+            let stream = wic.CreateStream().expect("stream");
+            stream.InitializeFromFilename(&HSTRING::from(path), GENERIC_WRITE.0).expect("файл превью");
+            let enc = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()).expect("png");
+            enc.Initialize(&stream, WICBitmapEncoderNoCache).expect("enc init");
+            let mut frame = None;
+            let mut bag = None;
+            enc.CreateNewFrame(&mut frame, &mut bag).expect("frame");
+            let frame = frame.expect("frame");
+            frame.Initialize(bag.as_ref()).expect("frame init");
+            frame.SetSize(W, H).expect("size");
+            let mut fmt: GUID = GUID_WICPixelFormat32bppBGRA;
+            frame.SetPixelFormat(&mut fmt).expect("fmt");
+            frame.WritePixels(H, W * 4, &out).expect("write");
+            frame.Commit().expect("commit");
+            enc.Commit().expect("commit");
+        }
+    }
+
+    fn warp() -> (ID3D11Device, ID3D11DeviceContext) {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let mut d3d: Option<ID3D11Device> = None;
+            let mut ctx: Option<ID3D11DeviceContext> = None;
+            D3D11CreateDevice(
+                None::<&IDXGIAdapter>,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut d3d),
+                None,
+                Some(&mut ctx),
+            )
+            .expect("WARP");
+            (d3d.expect("d3d"), ctx.expect("ctx"))
+        }
+    }
+
+    /// Обои основного монитора под полосой внизу экрана: не падает; если обои есть, сохраняет превью.
+    #[test]
+    fn dock_wallpaper_smoke() {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
+        let (d3d, ctx) = warp();
+        let glass = DockGlass::with_device(&d3d, W, H).expect("DockGlass");
+        let mon = unsafe {
+            let hm = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(hm, &mut mi);
+            mi.rcMonitor
+        };
+        let cx = (mon.left + mon.right) / 2;
+        let win = RECT { left: cx - W as i32 / 2, top: mon.bottom - H as i32, right: cx + W as i32 / 2, bottom: mon.bottom };
+        let t = Instant::now();
+        let ok = glass.wallpaper_to(&ctx, mon, win);
+        let first = t.elapsed();
+        let t = Instant::now();
+        let ok2 = glass.wallpaper_to(&ctx, mon, win);
+        let second = t.elapsed();
+        assert_eq!(ok, ok2);
+        println!("обои: {ok}, первая загрузка {first:?}, из кэша {second:?}");
+        if ok {
+            let p = DockParams {
+                view_size: [W as f32, H as f32],
+                panel_center: [200.0, 54.0],
+                panel_half: [176.0, 32.0],
+                radius: 22.0,
+                dpi: 1.0,
+                mouse: [-1.0, -1.0],
+                opacity: 1.0,
+                ..Default::default()
+            };
+            let img = render(&glass, &d3d, &ctx, &DockParams { liquid: 0.0, ..p });
+            assert!(px(&img, 200, 54)[3] > 0.97);
+        }
+    }
+
+    #[test]
+    fn dock_render_warp() {
+        {
+            let (d3d, ctx) = warp();
+            let glass = DockGlass::with_device(&d3d, W, H).expect("DockGlass");
+            let bg = test_backdrop();
+            glass.upload_backdrop(&ctx, &bg);
+
+            let base = DockParams {
+                view_size: [W as f32, H as f32],
+                panel_center: [200.0, 54.0],
+                panel_half: [176.0, 32.0],
+                radius: 22.0,
+                dpi: 1.0,
+                mouse: [-1.0, -1.0],
+                opacity: 1.0,
+                ..Default::default()
+            };
+            let matte = render(&glass, &d3d, &ctx, &DockParams { liquid: 0.0, ..base });
+            let liquid = render(&glass, &d3d, &ctx, &DockParams { liquid: 1.0, mouse: [120.0, 40.0], ..base });
+
+            let dir = env!("CARGO_MANIFEST_DIR");
+            save_preview(&matte, &bg, &format!("{dir}\\preview_matte.png"));
+            save_preview(&liquid, &bg, &format!("{dir}\\preview_liquid.png"));
+
+            for img in [&matte, &liquid] {
+                // внутри панели непрозрачно
+                assert!(px(img, 200, 54)[3] > 0.97, "alpha в центре {}", px(img, 200, 54)[3]);
+                assert!(px(img, 40, 40)[3] > 0.97);
+                // под нижним краем (низ панели y=86) есть тень, и она тёмная
+                let sh = px(img, 200, 92);
+                assert!(sh[3] > 0.05 && sh[3] < 0.5, "тень alpha {}", sh[3]);
+                assert!(sh[0] < 0.02 && sh[1] < 0.02 && sh[2] < 0.02, "тень должна быть чёрной");
+                // далеко снаружи пусто
+                assert!(px(img, 2, 2)[3] < 0.01, "угол окна должен быть прозрачным");
+                assert!(px(img, 200, 118)[3] < 0.02, "тень не должна доходить до низа окна");
+            }
+            // в центре жидкое стекло ближе к фону, чем матовое
+            let bgc = avg_bg(&bg, 180, 44, 220, 64);
+            let dm = dist(avg(&matte, 180, 44, 220, 64), bgc);
+            let dl = dist(avg(&liquid, 180, 44, 220, 64), bgc);
+            assert!(dl < dm, "liquid {dl} должно быть ближе к фону, чем matte {dm}");
+            // и по деталям: жидкое повторяет полосы, матовое их размывает
+            let var = |img: &[u8]| {
+                let mut v = 0.0;
+                for x in 150..250 {
+                    let a = px(img, x, 54);
+                    let b = px(img, x + 1, 54);
+                    v += (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs();
+                }
+                v
+            };
+            assert!(var(&liquid) > var(&matte) * 1.5, "liquid {} matte {}", var(&liquid), var(&matte));
+        }
+    }
+}

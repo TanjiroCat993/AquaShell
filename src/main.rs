@@ -1,0 +1,226 @@
+//! AquaShell: Dynamic Island для Windows (первая часть будущей замены MyDockFinder).
+//! Один процесс, без WebView: D3D11 + DirectComposition + Direct2D. В покое не тратит процессор.
+#![windows_subsystem = "windows"]
+
+mod anim;
+mod audio;
+mod capture;
+mod gfx;
+mod glass;
+mod island;
+mod media;
+mod menu;
+mod preview;
+mod settings;
+mod sound;
+mod winlist;
+mod icons;
+mod jumplist;
+mod dock;
+mod dockglass;
+mod menubar;
+mod ccenter;
+mod iconpick;
+mod genie;
+
+use std::io::Write;
+
+use windows::core::{w, Result, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SETTINGS_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Настройки поменялись (окно настроек, меню): модули перечитают их в главном цикле, вне своих обработчиков.
+pub fn settings_changed() {
+    SETTINGS_DIRTY.store(true, std::sync::atomic::Ordering::Release);
+    unsafe {
+        let _ = PostThreadMessageW(windows::Win32::System::Threading::GetCurrentThreadId(), WM_NULL, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Выйти из AquaShell красиво: чёлка доигрывает уход, потом цикл заканчивается и всё убирается.
+pub fn request_exit() {
+    unsafe {
+        match FindWindowW(w!("AquaShellIsland"), PCWSTR::null()) {
+            Ok(h) if !h.0.is_null() => {
+                let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            _ => PostQuitMessage(0),
+        }
+    }
+}
+
+fn apply_settings_if_changed() {
+    if SETTINGS_DIRTY.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        dock::reload_settings();
+        genie::reload_settings();
+        preview::reload_settings();
+        island::reload_settings();
+        menubar::reload_settings();
+        ccenter::reload_settings();
+        settings::reload_settings();
+        iconpick::reload_settings();
+    }
+}
+
+/// Перезапуск без убийства процесса изнутри обработчика: выходим из цикла, убираем за собой
+/// (резерв места дока, панель задач), потом запускаем новый экземпляр.
+pub fn request_restart() {
+    RESTART.store(true, std::sync::atomic::Ordering::Release);
+    unsafe { PostQuitMessage(0) };
+}
+
+pub fn log(s: &str) {
+    let dir = std::env::var("LOCALAPPDATA").map(|d| format!("{d}\\AquaShell")).unwrap_or_else(|_| ".".into());
+    let _ = std::fs::create_dir_all(&dir);
+    let path = format!("{dir}\\log.txt");
+    // лог не растёт бесконечно
+    if std::fs::metadata(&path).map(|m| m.len() > 512 * 1024).unwrap_or(false) {
+        let _ = std::fs::rename(&path, format!("{dir}\\log.old.txt"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let _ = writeln!(f, "[{t}] {s}");
+    }
+}
+
+fn settings_path() -> String {
+    let dir = std::env::var("LOCALAPPDATA").map(|d| format!("{d}\\AquaShell")).unwrap_or_else(|_| ".".into());
+    let _ = std::fs::create_dir_all(&dir);
+    format!("{dir}\\settings.txt")
+}
+
+/// Настройка из settings.txt (строки «ключ=значение»).
+pub fn setting(key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(settings_path()).ok()?;
+    text.lines().find_map(|l| {
+        let (k, v) = l.split_once('=')?;
+        (k.trim() == key).then(|| v.trim().to_string())
+    })
+}
+
+/// Записать настройку, сохранив остальные.
+pub fn set_setting(key: &str, value: &str) {
+    let text = std::fs::read_to_string(settings_path()).unwrap_or_default();
+    let mut lines: Vec<String> = text.lines().filter(|l| l.split_once('=').map(|(k, _)| k.trim() != key).unwrap_or(!l.trim().is_empty())).map(|l| l.to_string()).collect();
+    lines.push(format!("{key}={value}"));
+    let _ = std::fs::write(settings_path(), lines.join("\n") + "\n");
+}
+
+/// Размер чёлки относительно макбучного (1.0).
+pub fn ui_size() -> f32 {
+    setting("size").and_then(|v| v.parse::<f32>().ok()).map(|v| v.clamp(0.5, 1.2)).unwrap_or(1.0)
+}
+
+pub fn set_ui_size(v: f32) {
+    set_setting("size", &v.to_string());
+}
+
+fn main() -> Result<()> {
+    std::panic::set_hook(Box::new(|info| log(&format!("PANIC: {info}"))));
+    if std::env::args().any(|a| a == "--probe") {
+        // служебное: что сейчас звучит и что нашёл запасной путь (в лог)
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+        for s in sound::sounding().unwrap_or_default() {
+            log(&format!("probe: звучит {} пик {:.4}", s.exe, s.peak));
+        }
+        log(&format!("probe: найдено {:?}", sound::detect(None)));
+        log(&format!("probe: как будто играл browser.exe: {:?}", sound::detect(Some("browser.exe"))));
+        return Ok(());
+    }
+    unsafe {
+        // один экземпляр
+        // после перезапуска старый процесс ещё жив пару сотен мс: подождём его
+        let restart = std::env::args().any(|a| a == "--restart");
+        let mut tries = 0;
+        let _m = loop {
+            let m = CreateMutexW(None, true, w!("Local\\AquaShellIsland"))?;
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(m);
+                if restart && tries < 50 {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    continue;
+                }
+                return Ok(());
+            }
+            break m;
+        };
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        // шейдеры стекла компилируем заранее: окна (настройки, меню) потом открываются сразу
+        dockglass::prewarm_shaders();
+
+        let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
+        // чёлки: на каждом мониторе своя (или только на основном), см. island.rs
+        island::start(hinst)?;
+        log("запущен");
+        dock::start(hinst);
+        genie::start(hinst);
+        menubar::start(hinst);
+
+        let mut msg = MSG::default();
+        'outer: loop {
+            apply_settings_if_changed();
+            let animating = island::wants_frames() || dock::wants_frames() || settings::wants_frames() || menubar::wants_frames() || ccenter::wants_frames() || preview::wants_frames() || iconpick::wants_frames() || genie::wants_frames();
+            if animating {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_QUIT {
+                        break 'outer;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                // кадры всех окон, потом ждём следующий кадр композиции (vsync один на всех)
+                if genie::wants_frames() {
+                    genie::frame();
+                }
+                island::frame();
+                dock::frame();
+                menubar::frame();
+                if ccenter::wants_frames() {
+                    ccenter::frame();
+                }
+                if preview::wants_frames() {
+                    preview::frame();
+                }
+                if settings::wants_frames() {
+                    settings::frame();
+                }
+                if iconpick::wants_frames() {
+                    iconpick::frame();
+                }
+                dock::wait_vblank();
+            } else {
+                // покой: спим, пока не придёт сообщение (0% CPU)
+                let r = GetMessageW(&mut msg, None, 0, 0);
+                if r.0 <= 0 {
+                    break;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        iconpick::shutdown();
+        genie::shutdown();
+        island::shutdown();
+        preview::shutdown();
+        ccenter::shutdown();
+        menubar::shutdown();
+        dock::shutdown();
+        log("выход");
+        if RESTART.load(std::sync::atomic::Ordering::Acquire) {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).arg("--restart").spawn();
+            }
+        }
+        let _ = PCWSTR::null();
+    }
+    Ok(())
+}
