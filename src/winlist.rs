@@ -1,0 +1,461 @@
+//! Окна приложений для дока: список как в Alt+Tab, на каком мониторе окно, активация из фона,
+//! слежение за окнами через SetWinEventHook (склеенное уведомление окну дока).
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+
+use windows::core::{w, BOOL, GUID, PCWSTR, PWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// Сообщение, которое Watcher шлёт окну `notify`, когда что-то поменялось в окнах (склеено).
+pub const WM_APP_WINDOWS: u32 = 0x8000 + 20;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppWindow {
+    pub hwnd: isize,
+    pub title: String,
+    /// Полный путь exe в нижнем регистре. Для UWP-окон (ApplicationFrameHost) путь настоящего приложения, если удалось.
+    pub exe: String,
+    /// AppUserModelID окна, если есть (UWP и программы, которые его задают).
+    pub aumid: Option<String>,
+    /// HMONITOR (как isize) монитора, на котором большая часть окна (для свёрнутых: где оно будет восстановлено).
+    pub monitor: isize,
+    pub minimized: bool,
+}
+
+static NOTIFY: AtomicIsize = AtomicIsize::new(0);
+
+thread_local! {
+    /// кэш между вызовами list(): путь exe по PID и AUMID по окну (не меняются за жизнь окна)
+    static EXE_CACHE: std::cell::RefCell<HashMap<u32, String>> = std::cell::RefCell::new(HashMap::new());
+    static AUMID_CACHE: std::cell::RefCell<HashMap<isize, Option<String>>> = std::cell::RefCell::new(HashMap::new());
+}
+static PENDING: AtomicBool = AtomicBool::new(false);
+
+/// PKEY_AppUserModel_ID
+const PKEY_AUMID: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid: 5 };
+
+/// Процессы MyDockFinder (работает рядом) и классы оболочки: в док не попадают.
+const SKIP_EXE: [&str; 5] = ["dock_64.exe", "mydock.exe", "dock.exe", "dockmod64.exe", "dockmod.exe"];
+const SKIP_CLASS: [&str; 5] = ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Windows.UI.Core.CoreWindow"];
+
+fn class_name(h: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClassNameW(h, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+fn window_text(h: HWND) -> String {
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetWindowTextW(h, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+fn pid_of(h: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(h, Some(&mut pid));
+    }
+    pid
+}
+
+fn exe_path(pid: u32) -> String {
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(h);
+        if ok {
+            String::from_utf16_lossy(&buf[..len as usize]).to_lowercase()
+        } else {
+            String::new()
+        }
+    }
+}
+
+fn is_cloaked(h: HWND) -> bool {
+    let mut v = 0u32;
+    unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut v as *mut u32 as *mut c_void, 4).is_ok() && v != 0 }
+}
+
+fn aumid_of(h: HWND) -> Option<String> {
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(h).ok()?;
+        let pv = store.GetValue(&PKEY_AUMID).ok()?;
+        let p = PropVariantToStringAlloc(&pv).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const c_void));
+        s.filter(|s| !s.is_empty())
+    }
+}
+
+struct ChildFind {
+    frame_pid: u32,
+    found: u32,
+}
+
+unsafe extern "system" fn find_core(h: HWND, l: LPARAM) -> BOOL {
+    let ctx = &mut *(l.0 as *mut ChildFind);
+    if class_name(h) == "Windows.UI.Core.CoreWindow" {
+        let p = pid_of(h);
+        if p != ctx.frame_pid {
+            ctx.found = p;
+            return BOOL(0);
+        }
+    }
+    BOOL(1)
+}
+
+/// Окно подходит для дока по правилам Alt+Tab.
+fn eligible(h: HWND, own_pid: u32) -> bool {
+    unsafe {
+        if !IsWindowVisible(h).as_bool() || is_cloaked(h) {
+            return false;
+        }
+        let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+        let app = ex & WS_EX_APPWINDOW.0 != 0;
+        if ex & WS_EX_TOOLWINDOW.0 != 0 && !app {
+            return false;
+        }
+        let owner = GetWindow(h, GW_OWNER).unwrap_or_default();
+        if !owner.0.is_null() && !app {
+            return false;
+        }
+        if ex & WS_EX_NOACTIVATE.0 != 0 && !app {
+            return false;
+        }
+        if GetWindowTextLengthW(h) == 0 {
+            return false;
+        }
+        if pid_of(h) == own_pid {
+            return false;
+        }
+        !SKIP_CLASS.contains(&class_name(h).as_str())
+    }
+}
+
+struct EnumCtx {
+    own: u32,
+    out: Vec<HWND>,
+}
+
+unsafe extern "system" fn enum_top(h: HWND, l: LPARAM) -> BOOL {
+    let ctx = &mut *(l.0 as *mut EnumCtx);
+    if eligible(h, ctx.own) {
+        ctx.out.push(h);
+    }
+    BOOL(1)
+}
+
+fn monitor_of(h: HWND, minimized: bool) -> isize {
+    unsafe {
+        if minimized {
+            let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            if GetWindowPlacement(h, &mut wp).is_ok() {
+                return MonitorFromRect(&wp.rcNormalPosition, MONITOR_DEFAULTTONEAREST).0 as isize;
+            }
+        }
+        MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize
+    }
+}
+
+/// Окна как в Alt+Tab, в Z-порядке сверху вниз. Наши окна (этот процесс) не входят.
+pub fn list() -> Vec<AppWindow> {
+    PENDING.store(false, Ordering::Release);
+    let own = unsafe { GetCurrentProcessId() };
+    let mut ctx = EnumCtx { own, out: Vec::new() };
+    unsafe {
+        let _ = EnumWindows(Some(enum_top), LPARAM(&mut ctx as *mut EnumCtx as isize));
+    }
+    let mut exes: HashMap<u32, String> = EXE_CACHE.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let mut aumids: HashMap<isize, Option<String>> = AUMID_CACHE.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let mut live_pids: Vec<u32> = Vec::new();
+    let mut live_wins: Vec<isize> = Vec::new();
+    let mut out = Vec::with_capacity(ctx.out.len());
+    for h in ctx.out {
+        let mut pid = pid_of(h);
+        // UWP: рамка ApplicationFrameHost, настоящий процесс у дочернего CoreWindow
+        if class_name(h) == "ApplicationFrameWindow" {
+            let mut f = ChildFind { frame_pid: pid, found: 0 };
+            unsafe {
+                let _ = EnumChildWindows(Some(h), Some(find_core), LPARAM(&mut f as *mut ChildFind as isize));
+            }
+            if f.found != 0 {
+                pid = f.found;
+            }
+        }
+        let exe = exes.entry(pid).or_insert_with(|| exe_path(pid)).clone();
+        live_pids.push(pid);
+        live_wins.push(h.0 as isize);
+        let name = exe.rsplit('\\').next().unwrap_or("");
+        if SKIP_EXE.contains(&name) {
+            continue;
+        }
+        let minimized = unsafe { IsIconic(h).as_bool() };
+        let aumid = aumids.entry(h.0 as isize).or_insert_with(|| aumid_of(h)).clone();
+        out.push(AppWindow { hwnd: h.0 as isize, title: window_text(h), exe, aumid, monitor: monitor_of(h, minimized), minimized });
+    }
+    // в кэше только живое (PID и окна переиспользуются системой)
+    exes.retain(|p, _| live_pids.contains(p));
+    aumids.retain(|w, _| live_wins.contains(w));
+    EXE_CACHE.with(|c| *c.borrow_mut() = exes);
+    AUMID_CACHE.with(|c| *c.borrow_mut() = aumids);
+    out
+}
+
+struct AnyCtx {
+    names: Vec<String>,
+    pids: HashMap<u32, bool>,
+    hit: bool,
+}
+
+unsafe extern "system" fn enum_any(h: HWND, l: LPARAM) -> BOOL {
+    let ctx = &mut *(l.0 as *mut AnyCtx);
+    let pid = pid_of(h);
+    let names = &ctx.names;
+    let hit = *ctx.pids.entry(pid).or_insert_with(|| {
+        let e = exe_path(pid);
+        let n = e.rsplit('\\').next().unwrap_or("");
+        names.iter().any(|x| x == n)
+    });
+    if hit {
+        ctx.hit = true;
+        return BOOL(0);
+    }
+    BOOL(1)
+}
+
+/// Есть ли окно (любое, в том числе скрытое) у процесса с одним из этих имён exe (нижний регистр). Быстро, без tasklist.
+pub fn process_running(names: &[&str]) -> bool {
+    let mut ctx = AnyCtx { names: names.iter().map(|s| s.to_lowercase()).collect(), pids: HashMap::new(), hit: false };
+    unsafe {
+        let _ = EnumWindows(Some(enum_any), LPARAM(&mut ctx as *mut AnyCtx as isize));
+    }
+    ctx.hit
+}
+
+/// Текущее активное окно (корневое).
+pub fn foreground() -> isize {
+    unsafe {
+        let h = GetForegroundWindow();
+        if h.0.is_null() {
+            return 0;
+        }
+        GetAncestor(h, GA_ROOTOWNER).0 as isize
+    }
+}
+
+/// Вывести окно на передний план из фонового процесса (развернуть, если свёрнуто).
+/// Обычно хватает SetForegroundWindow: пользователь только что кликнул по доку, это наш последний ввод.
+/// Если Windows не дала, временно присоединяемся к вводу текущего активного окна.
+pub fn activate(hwnd: isize) {
+    let h = HWND(hwnd as *mut c_void);
+    unsafe {
+        if IsHungAppWindow(h).as_bool() {
+            crate::log("winlist: окно не отвечает, активацию пропускаю");
+            return;
+        }
+        if IsIconic(h).as_bool() {
+            let _ = ShowWindowAsync(h, SW_RESTORE);
+        }
+        if SetForegroundWindow(h).as_bool() && GetForegroundWindow() == h {
+            return;
+        }
+        let fg = GetForegroundWindow();
+        let fg_thread = GetWindowThreadProcessId(fg, None);
+        let me = GetCurrentThreadId();
+        if fg_thread != 0 && fg_thread != me {
+            let attached = AttachThreadInput(me, fg_thread, true).as_bool();
+            // асинхронно: BringWindowToTop ждал бы чужой поток
+            let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS);
+            let _ = SetForegroundWindow(h);
+            if attached {
+                let _ = AttachThreadInput(me, fg_thread, false);
+            }
+        }
+        if GetForegroundWindow() != h {
+            // последний шанс: поднять поверх без фокуса
+            let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS);
+            crate::log("winlist: окно не дало себя активировать");
+        }
+    }
+}
+
+pub fn minimize(hwnd: isize) {
+    unsafe {
+        let _ = ShowWindowAsync(HWND(hwnd as *mut c_void), SW_MINIMIZE);
+    }
+}
+
+/// Вежливо закрыть (WM_CLOSE).
+pub fn close(hwnd: isize) {
+    unsafe {
+        let _ = PostMessageW(Some(HWND(hwnd as *mut c_void)), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Программы Squirrel (Discord и др.) живут в папке app-<версия>: после обновления старый путь пропадает.
+/// Ищем тот же exe в самой новой папке app-*.
+fn squirrel_fix(path: &str) -> Option<String> {
+    let p = std::path::Path::new(path);
+    if p.exists() {
+        return None;
+    }
+    let file = p.file_name()?.to_owned();
+    let dir = p.parent()?;
+    if !dir.file_name()?.to_string_lossy().to_lowercase().starts_with("app-") {
+        return None;
+    }
+    let root = dir.parent()?;
+    let mut best: Option<(Vec<u32>, std::path::PathBuf)> = None;
+    for e in std::fs::read_dir(root).ok()?.flatten() {
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        if let Some(ver) = name.strip_prefix("app-") {
+            let cand = e.path().join(&file);
+            if cand.exists() {
+                let v: Vec<u32> = ver.split('.').map(|x| x.parse().unwrap_or(0)).collect();
+                if best.as_ref().map(|b| v > b.0).unwrap_or(true) {
+                    best = Some((v, cand));
+                }
+            }
+        }
+    }
+    best.map(|b| b.1.to_string_lossy().into_owned())
+}
+
+/// exe из WindowsApps напрямую не запускается: ищем AUMID пакета в shell:AppsFolder по имени семейства пакета.
+fn packaged_aumid(path: &str) -> Option<String> {
+    use windows::Win32::UI::Shell::{BHID_EnumItems, IEnumShellItems, IShellItem, SHCreateItemFromParsingName, SIGDN_PARENTRELATIVEPARSING};
+    let low = path.to_lowercase();
+    let i = low.find("\\windowsapps\\")?;
+    let folder = path[i + 13..].split('\\').next()?;
+    // «Имя_версия_архитектура__издатель» -> «Имя_издатель»
+    let (name, rest) = folder.split_once('_')?;
+    let publisher = rest.rsplit("__").next()?;
+    let pfn = format!("{name}_{publisher}").to_lowercase();
+    unsafe {
+        let apps: IShellItem = SHCreateItemFromParsingName(w!("shell:AppsFolder"), None).ok()?;
+        let en: IEnumShellItems = apps.BindToHandler(None, &BHID_EnumItems).ok()?;
+        loop {
+            let mut items = [None];
+            let mut got = 0u32;
+            if en.Next(&mut items, Some(&mut got)).is_err() || got == 0 {
+                return None;
+            }
+            if let Some(it) = items[0].take() {
+                if let Ok(p) = it.GetDisplayName(SIGDN_PARENTRELATIVEPARSING) {
+                    let id = p.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(p.0 as *const c_void));
+                    if id.to_lowercase().starts_with(&(pfn.clone() + "!")) {
+                        return Some(id);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Запустить: путь к exe/lnk/папке, либо "shell:..." (UWP, корзина) через explorer.exe. В отдельном потоке.
+pub fn launch(path: &str, args: &str) {
+    let path = path.to_string();
+    let args = args.to_string();
+    let _ = std::thread::Builder::new().name("launch".into()).spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let mut path = squirrel_fix(&path).unwrap_or(path);
+        if path.to_lowercase().contains("\\windowsapps\\") {
+            if let Some(a) = packaged_aumid(&path) {
+                path = format!("shell:AppsFolder\\{a}");
+            }
+        }
+        let (file, params) = if path.to_lowercase().starts_with("shell:") { ("explorer.exe".to_string(), path.clone()) } else { (path.clone(), args.clone()) };
+        let f = wide(&file);
+        let p = wide(&params);
+        let r = ShellExecuteW(None, w!("open"), PCWSTR(f.as_ptr()), if params.is_empty() { PCWSTR::null() } else { PCWSTR(p.as_ptr()) }, PCWSTR::null(), SW_SHOWNORMAL);
+        if r.0 as isize <= 32 {
+            crate::log(&format!("winlist: не запустилось {file} {params}: код {}", r.0 as isize));
+        }
+        CoUninitialize();
+    });
+}
+
+unsafe extern "system" fn on_event(_hook: HWINEVENTHOOK, event: u32, h: HWND, id_object: i32, id_child: i32, _thread: u32, _time: u32) {
+    if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 || h.0.is_null() {
+        return;
+    }
+    if event != EVENT_OBJECT_DESTROY && GetAncestor(h, GA_ROOT) != h {
+        return;
+    }
+    let n = NOTIFY.load(Ordering::Acquire);
+    if n != 0 && !PENDING.swap(true, Ordering::AcqRel) {
+        let _ = PostMessageW(Some(HWND(n as *mut c_void)), WM_APP_WINDOWS, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Слежение за окнами через SetWinEventHook на текущем (UI) потоке.
+pub struct Watcher {
+    hooks: Vec<HWINEVENTHOOK>,
+}
+
+impl Watcher {
+    pub fn start(notify: HWND) -> Watcher {
+        NOTIFY.store(notify.0 as isize, Ordering::Release);
+        let ranges = [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
+            (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+        ];
+        let mut hooks = Vec::new();
+        for (a, b) in ranges {
+            let h = unsafe { SetWinEventHook(a, b, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) };
+            if h.0.is_null() {
+                crate::log(&format!("winlist: хук событий {a:#x} не поставился"));
+            } else {
+                hooks.push(h);
+            }
+        }
+        Watcher { hooks }
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        for h in self.hooks.drain(..) {
+            unsafe {
+                let _ = UnhookWinEvent(h);
+            }
+        }
+        NOTIFY.store(0, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn list_does_not_panic() {
+        let v = super::list();
+        for w in &v {
+            assert!(w.hwnd != 0);
+            println!("{:?} | {} | {:?} | mon {} | min {}", w.title.chars().take(40).collect::<String>(), w.exe.rsplit('\\').next().unwrap_or(""), w.aumid, w.monitor, w.minimized);
+        }
+    }
+}

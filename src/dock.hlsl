@@ -1,0 +1,219 @@
+// Стекло панели дока AquaShell (в духе Liquid Glass macOS 26).
+// Liquid = 0: матовое (сильное размытие, тёмная тонировка, тонкая кромка).
+// Liquid = 1: жидкое (почти чёткий фон, линза и хроматическая аберрация у краёв, блики).
+// Фон под окном лежит в Backdrop (размер окна, с mip-уровнями). Вывод premultiplied alpha.
+
+cbuffer Params : register(b0)
+{
+    float2 ViewSize;
+    float2 PanelCenter;
+    float2 PanelHalf;
+    float  Radius;
+    float  Liquid;
+    float  Time;
+    float  Dpi;
+    float2 Mouse;
+    float  Opacity;
+    float  Pad0;
+    float2 Pad1;
+};
+
+Texture2D    Backdrop : register(t0);
+SamplerState Lin      : register(s0);
+
+struct VSOutput
+{
+    float4 Position : SV_Position;
+    float2 UV       : TEXCOORD0;
+};
+
+VSOutput VSMain(uint vertexID : SV_VertexID)
+{
+    float2 uv = float2(float((vertexID << 1u) & 2u), float(vertexID & 2u));
+    VSOutput o;
+    o.Position = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    o.UV = uv;
+    return o;
+}
+
+// Скругление с непрерывной кривизной (суперэллипс степени 4), расстояние в пикселях.
+float RoundedRectSDF(float2 p, float2 h, float r)
+{
+    float2 q = abs(p) - (h - r);
+    float2 c = max(q, float2(0.0, 0.0));
+    float peak = max(c.x, c.y);
+    if (peak <= 0.0)
+        return max(q.x, q.y) - r;
+    float2 t = c / peak;
+    float2 t2 = t * t;
+    float n = sqrt(sqrt(dot(t2, t2)));
+    float g = length(t2 * t) / (n * n * n);
+    return (peak * n - r) / g;
+}
+
+float PanelSDF(float2 p, float2 h, float r)
+{
+    return RoundedRectSDF(p, h, r);
+}
+
+// Внешняя нормаль формы (центральные разности).
+float2 PanelNormal(float2 p, float2 h, float r)
+{
+    const float e = 0.5;
+    float dx = PanelSDF(p + float2(e, 0.0), h, r) - PanelSDF(p - float2(e, 0.0), h, r);
+    float dy = PanelSDF(p + float2(0.0, e), h, r) - PanelSDF(p - float2(0.0, e), h, r);
+    float2 g = float2(dx, dy);
+    float l = length(g);
+    return l > 1e-5 ? g / l : float2(0.0, -1.0);
+}
+
+float Hash12(float2 p)
+{
+    float3 p3 = frac(float3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.x + p3.y) * p3.z);
+}
+
+// Размытый фон: диск из 12 выборок (золотой угол) на mip-уровне ниже заданного.
+// lvl: «уровень размытия», радиус пятна примерно 2^lvl пикселей. Гладко, без квадратов от mip.
+float3 BlurredBackdrop(float2 pos, float lvl)
+{
+    float2 inv = 1.0 / max(ViewSize, float2(1.0, 1.0));
+    float rad = exp2(lvl) * 0.8;
+    float lod = max(lvl - 1.6, 0.0);
+    float3 acc = Backdrop.SampleLevel(Lin, pos * inv, lod).rgb;
+    float wsum = 1.0;
+    [unroll]
+    for (int i = 0; i < 12; i++)
+    {
+        float fi = (float)i;
+        float a = fi * 2.39996323;
+        float rr = sqrt((fi + 0.5) / 12.0);
+        float w = 1.0 - 0.45 * rr;          // центр чуть весомее: мягкий, «гауссов» спад
+        float2 o = float2(cos(a), sin(a)) * (rr * rad);
+        acc += Backdrop.SampleLevel(Lin, (pos + o) * inv, lod).rgb * w;
+        wsum += w;
+    }
+    return acc / wsum;
+}
+
+float Luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+
+float4 PSMain(VSOutput input) : SV_Target0
+{
+    float2 px = input.Position.xy;
+    float dpi = max(Dpi, 0.25);
+    float2 h = max(PanelHalf, float2(2.0, 2.0));
+    float r = clamp(Radius, 0.0, min(h.x, h.y));
+    float2 p = px - PanelCenter;
+    float lq = saturate(Liquid);
+    float op = saturate(Opacity);
+
+    float sd = PanelSDF(p, h, r);
+    float aa = clamp(fwidth(sd), 0.75, 1.5);
+    float cov = saturate(0.5 - sd / aa);
+
+    // ---- мягкая тень снаружи формы, сдвинута вниз ----
+    float shadowA = 0.0;
+    [branch]
+    if (sd > -2.0)
+    {
+        float blur = 18.0 * dpi;
+        float ds = PanelSDF(p - float2(0.0, 3.0 * dpi), h, r);
+        float f = 1.0 - smoothstep(0.0, 1.0, saturate(ds / blur));
+        shadowA = 0.30 * f * f;
+    }
+
+    [branch]
+    if (cov <= 0.0)
+        return float4(0.0, 0.0, 0.0, shadowA * op);
+
+    float depth = max(-sd, 0.0);              // глубина внутрь от края, px
+    float2 n = PanelNormal(p, h, r);          // внешняя нормаль
+    float minHalf = min(h.x, h.y);
+
+    // ---- размытие: от высоты панели (60px -> mip 5 в покое, 1.6 при наведении) ----
+    float hScale = clamp(log2(max(2.0 * h.y, 8.0) / 60.0), -2.0, 2.0);
+    float lvl = lerp(5.0, 1.6, lq) + hScale;
+
+    // ---- линза у краёв: выборка смещается внутрь вдоль нормали ----
+    float band = min(14.0 * dpi, minHalf * 0.8);
+    float edge = saturate(1.0 - depth / band);          // 1 у края, 0 в глубине
+    float edge2 = edge * edge;
+    float2 shift = -n * (10.0 * dpi * edge2 * lq);
+
+    float3 col;
+    [branch]
+    if (lq > 0.01 && edge > 0.0)
+    {
+        // хроматическая аберрация: красный преломляется чуть сильнее, синий слабее
+        float3 cR = BlurredBackdrop(px + shift * 1.16, lvl);
+        float3 cG = BlurredBackdrop(px + shift, lvl);
+        float3 cB = BlurredBackdrop(px + shift * 0.84, lvl);
+        col = float3(cR.r, cG.g, cB.b);
+    }
+    else
+    {
+        col = BlurredBackdrop(px + shift, lvl);
+    }
+
+    // ---- насыщенность и тонировка ----
+    float sat = lerp(1.15, 1.10, lq);
+    col = max(lerp(Luma(col).xxx, col, sat), 0.0);
+    float3 tint = float3(28.0, 28.0, 32.0) / 255.0;
+    col = lerp(col, tint, lerp(0.38, 0.18, lq));
+
+    // лёгкий объём: верх панели чуть светлее (свет сверху)
+    float yN = clamp(p.y / h.y, -1.0, 1.0);
+    col += (0.025 + 0.015 * lq) * saturate(-yN);
+
+    // ---- внутренняя тень у краёв (стекло толстое у кромки) ----
+    float inner = 1.0 - smoothstep(0.0, 9.0 * dpi, depth);
+    col *= 1.0 - lerp(0.03, 0.16, lq) * inner * inner * (0.6 + 0.4 * saturate(n.y * 0.5 + 0.5));
+    // край линзы слегка светлее: свет собирается в толще
+    col += 0.035 * lq * edge2 * edge;
+
+    // ---- матовая кромка 1px: сверху ярче, снизу слабее ----
+    float rim1 = 1.0 - smoothstep(0.0, 1.0 * dpi + 0.35, depth);
+    float topness = saturate(-n.y * 0.5 + 0.5);         // 1 сверху, 0 снизу
+    float rimA = lerp(0.06, 0.18, topness);
+    rimA *= lerp(1.0, 0.55, lq);                        // в жидком режиме кромку заменяют блики
+    col = lerp(col, float3(1.0, 1.0, 1.0), rimA * rim1);
+
+    // ---- блики жидкого стекла: дуга сверху-слева, слабее снизу-справа ----
+    [branch]
+    if (lq > 0.001)
+    {
+        float2 L = normalize(float2(-0.62, -0.78));     // направление на свет (вверх-влево)
+        float2 q = p / h;                               // -1..1 по панели
+        float tl = saturate(0.55 - 0.40 * (q.x + q.y)); // ближе к левому верхнему углу
+        float br = saturate(0.55 + 0.40 * (q.x + q.y));
+        float facing = saturate(dot(n, L));
+        float back = saturate(dot(n, -L));
+        float thin = 1.0 - smoothstep(0.4 * dpi, 2.2 * dpi, depth);   // тонкая дуга
+        float soft = 1.0 - smoothstep(0.0, 7.0 * dpi, depth);         // мягкое сияние под ней
+        float specTL = pow(facing, 3.0) * lerp(0.30, 1.0, tl);
+        float specBR = pow(back, 3.0) * lerp(0.25, 1.0, br);
+        float spec = (0.80 * thin + 0.14 * soft * soft) * specTL
+                   + (0.30 * thin + 0.05 * soft * soft) * specBR;
+        col = lerp(col, float3(1.0, 1.0, 1.0), saturate(spec * lq));
+
+        // мягкое пятно света вокруг курсора
+        [branch]
+        if (Mouse.x >= 0.0 && Mouse.y >= 0.0)
+        {
+            float2 dm = (px - Mouse) / (80.0 * dpi);
+            float spot = exp(-2.2 * dot(dm, dm));
+            col += 0.07 * lq * spot;
+        }
+    }
+
+    // ---- дизеринг против полос в плавных градиентах ----
+    float nz = Hash12(px) + Hash12(px + 17.31) - 1.0;
+    col += nz * (1.5 / 255.0);
+    col = saturate(col);
+
+    // premultiplied: панель поверх своей тени
+    float a = cov + (1.0 - cov) * shadowA;
+    return float4(col * cov, a) * op;
+}

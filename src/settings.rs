@@ -1,0 +1,3901 @@
+//! Окно настроек AquaShell: чёлка, док, строка меню, оформление, общее. Своё окно и своя отрисовка
+//! (D3D11 + DirectComposition + D2D), фон из жидкого стекла (шейдер дока), свои контролы на пружинах.
+//! Состояние в thread_local, всё на UI-потоке. В покое кадров нет: рисуем, только пока идут пружины,
+//! приходит фон или двигается мышь.
+//!
+//! Открытие за один кадр: устройство D3D общее на поток (gfx), шейдеры стекла из кэша процесса
+//! (dockglass), первый фон берём снимком экрана под ещё скрытым окном, первый кадр рисуем до показа
+//! и уже видимым (анимация появления стартует не с нуля). Захват WGC (Backdrop) запускается после
+//! анимации появления, чтобы ожидание разрешения на захват не задерживало и не дёргало окно.
+//!
+//! Каждая запись настройки сразу зовёт crate::settings_changed(): модули перечитывают ключи на лету.
+//! Плашка «Применится после перезапуска» только для ключей, которые без перезапуска не применить.
+
+use std::cell::{Cell, RefCell};
+use std::mem::ManuallyDrop;
+#[cfg(not(test))]
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
+
+use windows::core::{w, Interface, Result, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows_numerics::{Matrix3x2, Vector2};
+
+use crate::anim::{lerp, Spring};
+use crate::dockglass::{Backdrop, DockGlass, DockParams, WM_APP_BACKDROP};
+use crate::gfx::{color, rect, Gfx};
+
+const CLASS: PCWSTR = w!("AquaShellSettings");
+/// Внутреннее: закрыть сразу (после паники). Шлётся только своему окну.
+const WM_SET_KILL: u32 = 0x8000 + 0x3F2;
+/// Внутреннее: фоновый поток узнал, включён ли автозапуск (WPARAM 1/0).
+const WM_SET_AUTOSTART: u32 = 0x8000 + 0x3F3;
+/// нет в включённых features крейта windows (UI_Controls)
+const WM_MOUSELEAVE: u32 = 0x02A3;
+/// таймер кадров на время перетаскивания окна (общий цикл в это время стоит в модальном цикле Windows)
+const T_DRAG: usize = 1;
+/// таймер: спрятать полосу прокрутки после паузы (одноразовый)
+const T_SBAR: usize = 2;
+/// частота захвата фона в покое и при перетаскивании
+const IDLE_FPS: u32 = 4;
+const DRAG_FPS: u32 = 60;
+
+// Раскладка в логических пикселях панели (умножаются на dpi).
+const PW: f32 = 720.0;
+const PH: f32 = 520.0;
+/// запас вокруг панели под тень шейдера
+const MARGIN: f32 = 26.0;
+const RADIUS: f32 = 22.0;
+/// зона перетаскивания сверху
+const HEADER: f32 = 48.0;
+/// правый край сайдбара
+const SIDE_R: f32 = 204.0;
+const SIDE_TOP: f32 = 64.0;
+const SIDE_STEP: f32 = 34.0;
+const SIDE_ITEM_H: f32 = 30.0;
+/// поле контента
+const CL: f32 = 224.0;
+const CR: f32 = PW - 22.0;
+const VIEW_TOP: f32 = 52.0;
+const ROW_H: f32 = 44.0;
+const ROW_CAP_H: f32 = 56.0;
+const PADX: f32 = 14.0;
+const GROUP_GAP: f32 = 20.0;
+const SL_W: f32 = 172.0;
+const VAL_W: f32 = 60.0;
+/// светофор: кружки 12 px через 20 px, как в macOS
+const LIGHT_X0: f32 = 26.0;
+const LIGHT_Y: f32 = 26.0;
+const LIGHT_GAP: f32 = 20.0;
+const LIGHT_R: f32 = 6.0;
+const BANNER_H: f32 = 40.0;
+/// выпадающий список: высота капсулы
+const DROP_H: f32 = 24.0;
+/// кружки акцента: шаг и радиус
+const ACC_STEP: f32 = 24.0;
+const ACC_R: f32 = 8.0;
+/// меню выпадающего списка
+const POP_ITEM_H: f32 = 26.0;
+const POP_PAD: f32 = 5.0;
+const POP_R: f32 = 10.0;
+const POP_CHECK_W: f32 = 24.0;
+/// полоса прокрутки (правый край панели)
+const SB_X0: f32 = PW - 13.0;
+const SB_X1: f32 = PW - 3.0;
+/// «жидкость» стекла: матовое, но живое
+const LIQUID: f32 = 0.32;
+
+const BLUE: (f32, f32, f32) = (0.039, 0.518, 1.0);
+const RED: (f32, f32, f32) = (1.0, 0.271, 0.227);
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+// Разделы. Номера постоянные (их передают в open), порядок в сайдбаре свой.
+pub const SECTION_NOTCH: usize = 0;
+pub const SECTION_DOCK: usize = 1;
+pub const SECTION_MENUBAR: usize = 2;
+pub const SECTION_APPEARANCE: usize = 3;
+pub const SECTION_GENERAL: usize = 4;
+const N_SEC: usize = 5;
+const SECTIONS: [&str; N_SEC] = ["Чёлка", "Док", "Строка меню", "Оформление", "Общее"];
+const SECTION_GLYPH: [u16; N_SEC] = [0xE7F4, 0xE8A9, 0xE700, 0xE790, 0xE713];
+/// цвет значков сайдбара (как цветные плашки в настройках macOS)
+const SECTION_TINT: [(f32, f32, f32); N_SEC] = [(0.369, 0.361, 0.902), BLUE, (0.18, 0.62, 0.86), (0.93, 0.36, 0.52), (0.50, 0.50, 0.54)];
+/// порядок разделов в сайдбаре сверху вниз
+const SIDEBAR: [usize; N_SEC] = [SECTION_NOTCH, SECTION_MENUBAR, SECTION_DOCK, SECTION_APPEARANCE, SECTION_GENERAL];
+const BANNER_TEXT: &str = "Применится после перезапуска";
+
+thread_local! {
+    static STATE: RefCell<Option<St>> = const { RefCell::new(None) };
+    static CLASS_OK: Cell<bool> = const { Cell::new(false) };
+    /// фон пришёл, пока состояние было занято
+    static LOST_BACKDROP: Cell<bool> = const { Cell::new(false) };
+    /// просьба перечитать настройки пришла, пока состояние было занято
+    static LOST_RELOAD: Cell<bool> = const { Cell::new(false) };
+    /// значения на момент первого открытия: с ними сравниваем, нужна ли перезагрузка
+    static BASELINE: RefCell<Option<Values>> = const { RefCell::new(None) };
+}
+
+// ---------------- ключи и значения ----------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Id {
+    NotchSize,
+    NotchHover,
+    NotchVolume,
+    NotchVolumeMs,
+    NotchWings,
+    NotchAllScreens,
+    NotchClick,
+    Autostart,
+    Menubar,
+    MenubarAppMenus,
+    MenubarReserve,
+    DockSize,
+    MagOn,
+    DockMag,
+    DockMode,
+    DockSpacing,
+    DockMargin,
+    DockHideMode,
+    DockHideAnim,
+    DockHideDelay,
+    DockMinAnim,
+    DockMinAnimMs,
+    DockLabels,
+    DockBounce,
+    DockDots,
+    DockRunning,
+    DockLock,
+    DockPreview,
+    DockPreviewSize,
+    DockPreviewDelay,
+    DockReserve,
+    DockHideTaskbar,
+    DockVisible,
+    DockLiquid,
+    Accent,
+    OpenFolder,
+    Restart,
+    Exit,
+    BannerRestart,
+}
+const N_ID: usize = 39;
+const _: () = assert!(Id::BannerRestart as usize == N_ID - 1);
+
+const ALL: [Id; N_ID] = {
+    use Id::*;
+    [
+        NotchSize, NotchHover, NotchVolume, NotchVolumeMs, NotchWings, NotchAllScreens, NotchClick, Autostart, Menubar, MenubarAppMenus, MenubarReserve, DockSize, MagOn, DockMag,
+        DockMode, DockSpacing, DockMargin, DockHideMode, DockHideAnim, DockHideDelay, DockMinAnim, DockMinAnimMs, DockLabels, DockBounce, DockDots, DockRunning, DockLock, DockPreview, DockPreviewSize, DockPreviewDelay,
+        DockReserve, DockHideTaskbar, DockVisible, DockLiquid, Accent, OpenFolder, Restart, Exit, BannerRestart,
+    ]
+};
+
+impl Id {
+    fn idx(self) -> usize {
+        self as usize
+    }
+    fn is_dock(self) -> bool {
+        (Id::DockSize.idx()..=Id::DockLiquid.idx()).contains(&self.idx())
+    }
+}
+
+/// Вариант выбора: значение в файле, текст в меню, текст в капсуле.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Opt {
+    val: &'static str,
+    menu: &'static str,
+    short: &'static str,
+}
+
+const fn opt(val: &'static str, menu: &'static str, short: &'static str) -> Opt {
+    Opt { val, menu, short }
+}
+
+const DOCK_MODES: [Opt; 4] = [
+    opt("auto", "Авто", "Авто"),
+    opt("all", "Все экраны", "Все экраны"),
+    opt("primary", "Только основной", "Только основной"),
+    opt("off", "Выключен", "Выключен"),
+];
+const DOCK_OFF: usize = 3;
+const HIDE_MODES: [Opt; 3] = [
+    opt("always", "Всегда показывать", "Всегда показывать"),
+    opt("auto", "Автоматически скрывать", "Автоматически скрывать"),
+    opt("smart", "Умное скрытие (когда окно заходит на док)", "Умное скрытие"),
+];
+const HIDE_ANIMS: [Opt; 2] = [opt("slide", "Выезд", "Выезд"), opt("fade", "Растворение", "Растворение")];
+const MIN_ANIMS: [Opt; 3] = [opt("genie", "Джинн", "Джинн"), opt("scale", "Масштаб", "Масштаб"), opt("system", "Системная", "Системная")];
+const MIN_ANIM_SYSTEM: usize = 2;
+
+/// Цвета акцента как в macOS (тёмная тема): значение в файле, название, цвет. Порядок как в «Оформлении» macOS.
+const ACCENTS: [(&str, &str, (f32, f32, f32)); 9] = [
+    ("multicolor", "Разноцветный", BLUE),
+    ("blue", "Синий", BLUE),
+    ("purple", "Фиолетовый", (0.749, 0.353, 0.949)),
+    ("pink", "Розовый", (1.0, 0.216, 0.373)),
+    ("red", "Красный", RED),
+    ("orange", "Оранжевый", (1.0, 0.624, 0.039)),
+    ("yellow", "Жёлтый", (1.0, 0.839, 0.039)),
+    ("green", "Зелёный", (0.188, 0.820, 0.345)),
+    ("graphite", "Графит", (0.596, 0.596, 0.616)),
+];
+const ACCENT_DEFAULT: usize = 1;
+/// клинья разноцветного кружка
+const RAINBOW: [(f32, f32, f32); 7] = [(1.0, 0.271, 0.227), (1.0, 0.624, 0.039), (1.0, 0.839, 0.039), (0.188, 0.820, 0.345), BLUE, (0.749, 0.353, 0.949), (1.0, 0.216, 0.373)];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Unit {
+    Pct,
+    Ms,
+    Sec,
+    Px,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Action,
+    Toggle(bool),
+    Slider { lo: f32, hi: f32, step: f32, def: f32, unit: Unit },
+    Choice(&'static [Opt], usize),
+    Accent,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Spec {
+    key: &'static str,
+    kind: Kind,
+    /// применяется только после перезапуска
+    restart: bool,
+}
+
+fn spec(id: Id) -> Spec {
+    use Id::*;
+    let tg = |key: &'static str, d: bool| Spec { key, kind: Kind::Toggle(d), restart: false };
+    let sl = |key: &'static str, lo: f32, hi: f32, step: f32, def: f32, unit: Unit| Spec { key, kind: Kind::Slider { lo, hi, step, def, unit }, restart: false };
+    let ch = |key: &'static str, opts: &'static [Opt], def: usize| Spec { key, kind: Kind::Choice(opts, def), restart: false };
+    match id {
+        NotchSize => sl("size", 0.85, 1.15, 0.05, 1.0, Unit::Pct),
+        NotchHover => sl("notch_hover_ms", 0.0, 600.0, 50.0, 250.0, Unit::Ms),
+        NotchVolume => tg("notch_volume", true),
+        NotchVolumeMs => sl("notch_volume_ms", 1000.0, 4000.0, 100.0, 1800.0, Unit::Sec),
+        NotchWings => tg("notch_wings", true),
+        NotchAllScreens => Spec { restart: true, ..tg("notch_all_screens", true) },
+        NotchClick => tg("notch_clickthrough", true),
+        // автозапуск живёт в реестре, не в файле
+        Autostart => tg("", false),
+        Menubar => Spec { restart: true, ..tg("menubar", true) },
+        MenubarAppMenus => tg("menubar_app_menus", true),
+        MenubarReserve => tg("menubar_reserve", true),
+        DockSize => sl("dock_size", 28.0, 80.0, 2.0, 42.0, Unit::Px),
+        MagOn => tg("dock_mag_on", true),
+        // нижняя граница и умолчание зависят от размера значков (см. Values)
+        DockMag => sl("dock_mag", 28.0, 128.0, 2.0, 74.0, Unit::Px),
+        DockMode => Spec { restart: true, ..ch("dock_mode", &DOCK_MODES, 0) },
+        DockSpacing => sl("dock_spacing", 0.0, 24.0, 1.0, 6.0, Unit::Px),
+        DockMargin => sl("dock_margin", 0.0, 40.0, 1.0, 6.0, Unit::Px),
+        DockHideMode => ch("dock_hide_mode", &HIDE_MODES, 0),
+        DockHideAnim => ch("dock_hide_anim", &HIDE_ANIMS, 0),
+        DockHideDelay => sl("dock_hide_delay_ms", 0.0, 1000.0, 50.0, 200.0, Unit::Ms),
+        DockMinAnim => ch("dock_min_anim", &MIN_ANIMS, 0),
+        DockMinAnimMs => sl("dock_min_anim_ms", 200.0, 1000.0, 50.0, 500.0, Unit::Ms),
+        DockLabels => tg("dock_labels", true),
+        DockBounce => tg("dock_bounce", true),
+        DockDots => tg("dock_dots", true),
+        DockRunning => tg("dock_show_running", true),
+        DockLock => tg("dock_lock_icons", false),
+        DockPreview => tg("dock_preview", true),
+        DockPreviewSize => sl("dock_preview_size", 120.0, 360.0, 10.0, 220.0, Unit::Px),
+        DockPreviewDelay => sl("dock_preview_delay_ms", 0.0, 1000.0, 50.0, 350.0, Unit::Ms),
+        DockReserve => tg("dock_reserve", true),
+        DockHideTaskbar => tg("dock_hide_taskbar", true),
+        DockVisible => tg("dock_visible", false),
+        DockLiquid => tg("dock_liquid", true),
+        Accent => Spec { key: "ui_accent", kind: Kind::Accent, restart: false },
+        OpenFolder | Restart | Exit | BannerRestart => Spec { key: "", kind: Kind::Action, restart: false },
+    }
+}
+
+/// Варианты, которые показываем сегментами (остальные выборы: выпадающим списком).
+fn is_seg(id: Id) -> bool {
+    id == Id::DockHideAnim
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Values {
+    /// значение каждого контрола: переключатель 0/1, слайдер число, выбор номер варианта
+    v: [f32; N_ID],
+    /// dock_mag записан явно (иначе он следует за размером значков)
+    mag_set: bool,
+}
+
+impl Values {
+    fn load(get: &dyn Fn(&str) -> Option<String>, autostart: bool) -> Values {
+        let num = |k: &str| get(k).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite());
+        // флаги читаем так же, как модули: «по умолчанию вкл» выключает только "0", «по умолчанию выкл» включает только "1"
+        let flag = |k: &str, d: bool| match get(k) {
+            Some(v) => {
+                if d {
+                    v.trim() != "0"
+                } else {
+                    v.trim() == "1"
+                }
+            }
+            None => d,
+        };
+        let mut v = [0.0f32; N_ID];
+        for id in ALL {
+            let sp = spec(id);
+            v[id.idx()] = match sp.kind {
+                Kind::Toggle(_) if id == Id::Autostart => autostart as i32 as f32,
+                Kind::Toggle(d) => flag(sp.key, d) as i32 as f32,
+                Kind::Slider { lo, hi, def, .. } => num(sp.key).unwrap_or(def).clamp(lo, hi),
+                Kind::Choice(opts, d) => {
+                    // старый ключ «dock» тоже понимаем
+                    let raw = if id == Id::DockMode { get("dock_mode").or_else(|| get("dock")) } else { get(sp.key) };
+                    raw.and_then(|r| opts.iter().position(|o| o.val == r.trim())).unwrap_or(d) as f32
+                }
+                Kind::Accent => get(sp.key).and_then(|r| ACCENTS.iter().position(|a| a.0 == r.trim())).unwrap_or(ACCENT_DEFAULT) as f32,
+                Kind::Action => 0.0,
+            };
+        }
+        let ds = v[Id::DockSize.idx()];
+        let mag = num("dock_mag");
+        v[Id::DockMag.idx()] = mag.unwrap_or(ds * 1.75).clamp(ds, 128.0);
+        Values { v, mag_set: mag.is_some() }
+    }
+
+    fn get(&self, id: Id) -> f32 {
+        self.v[id.idx()]
+    }
+
+    fn on(&self, id: Id) -> bool {
+        self.v[id.idx()] > 0.5
+    }
+
+    fn choice(&self, id: Id) -> usize {
+        self.v[id.idx()].round().max(0.0) as usize
+    }
+
+    /// Ключи, которые применяются только при запуске.
+    fn restart_key(&self) -> Vec<i32> {
+        ALL.iter().filter(|&&id| spec(id).restart).map(|&id| (self.get(id) * 100.0).round() as i32).collect()
+    }
+
+    fn toggle(&self, id: Id) -> Option<bool> {
+        matches!(spec(id).kind, Kind::Toggle(_)).then(|| self.on(id))
+    }
+
+    fn set_toggle(&mut self, id: Id, on: bool) {
+        if matches!(spec(id).kind, Kind::Toggle(_)) {
+            self.v[id.idx()] = on as i32 as f32;
+        }
+    }
+
+    fn n_choices(id: Id) -> usize {
+        match spec(id).kind {
+            Kind::Choice(opts, _) => opts.len(),
+            Kind::Accent => ACCENTS.len(),
+            _ => 0,
+        }
+    }
+
+    /// Выбрать вариант i. true, если изменилось.
+    fn set_choice(&mut self, id: Id, i: usize) -> bool {
+        let n = Self::n_choices(id);
+        if n == 0 || i >= n || self.choice(id) == i {
+            return false;
+        }
+        self.v[id.idx()] = i as f32;
+        true
+    }
+
+    /// Можно ли сейчас менять контрол (иначе строка приглушена).
+    fn enabled(&self, id: Id) -> bool {
+        use Id::*;
+        let dock_on = self.choice(DockMode) != DOCK_OFF;
+        match id {
+            NotchVolumeMs => self.on(NotchVolume),
+            MenubarAppMenus | MenubarReserve => self.on(Menubar),
+            DockMode => true,
+            DockMag => dock_on && self.on(MagOn),
+            DockHideAnim | DockHideDelay => dock_on && self.choice(DockHideMode) != 0,
+            DockPreviewSize | DockPreviewDelay => dock_on && self.on(DockPreview),
+            // сворачивание работает и без дока (летит к низу экрана)
+            DockMinAnim => true,
+            DockMinAnimMs => self.choice(DockMinAnim) != MIN_ANIM_SYSTEM,
+            _ if id.is_dock() => dock_on,
+            _ => true,
+        }
+    }
+
+    /// (мин, макс, шаг) слайдера
+    fn range(&self, id: Id) -> (f32, f32, f32) {
+        match spec(id).kind {
+            Kind::Slider { .. } if id == Id::DockMag => (self.get(Id::DockSize), 128.0, 2.0),
+            Kind::Slider { lo, hi, step, .. } => (lo, hi, step),
+            _ => (0.0, 1.0, 1.0),
+        }
+    }
+
+    fn slider(&self, id: Id) -> f32 {
+        let (lo, hi, _) = self.range(id);
+        self.get(id).clamp(lo, hi)
+    }
+
+    fn slider_t(&self, id: Id) -> f32 {
+        let (lo, hi, _) = self.range(id);
+        if hi - lo < 1e-6 {
+            return 1.0;
+        }
+        ((self.slider(id) - lo) / (hi - lo)).clamp(0.0, 1.0)
+    }
+
+    /// Поставить значение по доле дорожки 0..1 (с шагом). true, если изменилось.
+    fn set_slider_t(&mut self, id: Id, t: f32) -> bool {
+        let (lo, hi, step) = self.range(id);
+        let raw = lo + t.clamp(0.0, 1.0) * (hi - lo);
+        let v = (lo + ((raw - lo) / step).round() * step).clamp(lo, hi);
+        // убрать хвосты вроде 0.90000004
+        let v = (v * 1000.0).round() / 1000.0;
+        if (self.slider(id) - v).abs() < 1e-4 {
+            return false;
+        }
+        match id {
+            Id::DockSize => {
+                self.v[id.idx()] = v;
+                let m = self.get(Id::DockMag);
+                self.v[Id::DockMag.idx()] = if self.mag_set { m.clamp(v, 128.0) } else { (v * 1.75).clamp(v, 128.0) };
+            }
+            Id::DockMag => {
+                self.v[id.idx()] = v;
+                self.mag_set = true;
+            }
+            _ => self.v[id.idx()] = v,
+        }
+        true
+    }
+
+    fn slider_text(&self, id: Id) -> String {
+        let v = self.slider(id);
+        let unit = match spec(id).kind {
+            Kind::Slider { unit, .. } => unit,
+            _ => Unit::Px,
+        };
+        match unit {
+            Unit::Pct => format!("{}%", (v * 100.0).round() as i32),
+            Unit::Ms => format!("{} мс", v.round() as i32),
+            Unit::Sec => format!("{:.1} с", v / 1000.0).replace('.', ","),
+            Unit::Px => format!("{} px", v.round() as i32),
+        }
+    }
+
+    /// Значение слайдера для файла.
+    fn slider_store(&self, id: Id) -> String {
+        if id == Id::NotchSize {
+            fmt_num(self.slider(id))
+        } else {
+            (self.slider(id).round() as i32).to_string()
+        }
+    }
+}
+
+/// Число для файла настроек без лишних нулей: 1, 0.9, 1.05.
+fn fmt_num(v: f32) -> String {
+    let s = format!("{:.2}", v);
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s.is_empty() || s == "-" {
+        "0".into()
+    } else {
+        s.to_string()
+    }
+}
+
+fn flag_str(b: bool) -> &'static str {
+    if b {
+        "1"
+    } else {
+        "0"
+    }
+}
+
+/// Записать настройку контрола id и сообщить модулям.
+fn persist(id: Id, v: &Values) {
+    let sp = spec(id);
+    match id {
+        Id::Autostart => {
+            autostart_set(v.on(id));
+            return;
+        }
+        Id::DockSize => {
+            store_set(sp.key, &v.slider_store(id));
+            if v.mag_set {
+                store_set("dock_mag", &v.slider_store(Id::DockMag));
+            }
+        }
+        Id::DockMode => {
+            // и старый ключ «dock», пока его читает док
+            let val = DOCK_MODES[v.choice(id).min(DOCK_MODES.len() - 1)].val;
+            store_set("dock_mode", val);
+            store_set("dock", val);
+        }
+        _ => match sp.kind {
+            Kind::Toggle(_) => store_set(sp.key, flag_str(v.on(id))),
+            Kind::Slider { .. } => store_set(sp.key, &v.slider_store(id)),
+            Kind::Choice(opts, _) => store_set(sp.key, opts[v.choice(id).min(opts.len() - 1)].val),
+            Kind::Accent => store_set(sp.key, ACCENTS[v.choice(id).min(ACCENTS.len() - 1)].0),
+            Kind::Action => return,
+        },
+    }
+    notify_changed();
+}
+
+// ---------------- хранилище (в тестах: отдельный временный файл) ----------------
+
+#[cfg(not(test))]
+fn store_get(key: &str) -> Option<String> {
+    crate::setting(key)
+}
+
+#[cfg(not(test))]
+fn store_set(key: &str, value: &str) {
+    crate::set_setting(key, value)
+}
+
+#[cfg(not(test))]
+fn notify_changed() {
+    crate::settings_changed();
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PATH: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
+    static TEST_NOTIFY: Cell<u32> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+fn notify_changed() {
+    TEST_NOTIFY.with(|n| n.set(n.get() + 1));
+}
+
+/// Путь настроек в тестах: переопределённый или временный, но никогда не настоящий.
+#[cfg(test)]
+fn test_path() -> std::path::PathBuf {
+    TEST_PATH
+        .with(|p| p.borrow().clone())
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("aquashell_settings_test_{}.txt", std::process::id())))
+}
+
+#[cfg(test)]
+fn store_get(key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(test_path()).ok()?;
+    text.lines().find_map(|l| {
+        let (k, v) = l.split_once('=')?;
+        (k.trim() == key).then(|| v.trim().to_string())
+    })
+}
+
+/// Та же логика, что crate::set_setting, но в тестовый файл.
+#[cfg(test)]
+fn store_set(key: &str, value: &str) {
+    let path = test_path();
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> = text
+        .lines()
+        .filter(|l| l.split_once('=').map(|(k, _)| k.trim() != key).unwrap_or(!l.trim().is_empty()))
+        .map(|l| l.to_string())
+        .collect();
+    lines.push(format!("{key}={value}"));
+    let _ = std::fs::write(path, lines.join("\n") + "\n");
+}
+
+// ---------------- автозапуск (реестр через reg.exe, в фоне) ----------------
+
+#[cfg(not(test))]
+const RUN_KEY: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+/// Последнее известное состояние автозапуска: 0 = ещё не знаем, 1 = выкл, 2 = вкл.
+/// reg.exe работает десятки мс, поэтому при открытии окна его не ждём.
+#[cfg(not(test))]
+static AUTOSTART: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(not(test))]
+fn reg(args: &[&str]) -> bool {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("reg")
+        .args(args)
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW: без окна консоли
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(test))]
+fn autostart_cached() -> Option<bool> {
+    match AUTOSTART.load(Ordering::Acquire) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// Узнать состояние в фоне и прислать окну WM_SET_AUTOSTART.
+#[cfg(not(test))]
+fn autostart_query_async(hwnd: HWND) {
+    let h = hwnd.0 as isize;
+    let spawned = std::thread::Builder::new().name("autostart-query".into()).spawn(move || {
+        let on = reg(&["query", RUN_KEY, "/v", "AquaShell"]);
+        // запись могла успеть раньше (пользователь щёлкнул): её не затираем
+        let _ = AUTOSTART.compare_exchange(0, if on { 2 } else { 1 }, Ordering::AcqRel, Ordering::Acquire);
+        let on = AUTOSTART.load(Ordering::Acquire) == 2;
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut _)), WM_SET_AUTOSTART, WPARAM(on as usize), LPARAM(0));
+        }
+    });
+    if spawned.is_err() {
+        crate::log("настройки: поток автозапуска не создан");
+    }
+}
+
+#[cfg(not(test))]
+fn autostart_set(on: bool) {
+    AUTOSTART.store(if on { 2 } else { 1 }, Ordering::Release);
+    // reg.exe работает десятки мс: не держим UI-поток
+    let spawned = std::thread::Builder::new().name("autostart".into()).spawn(move || {
+        let ok = if on {
+            match std::env::current_exe() {
+                Ok(exe) => {
+                    let val = format!("\"{}\"", exe.display());
+                    reg(&["add", RUN_KEY, "/v", "AquaShell", "/t", "REG_SZ", "/d", &val, "/f"])
+                }
+                Err(_) => false,
+            }
+        } else {
+            reg(&["delete", RUN_KEY, "/v", "AquaShell", "/f"])
+        };
+        crate::log(&format!("настройки: автозапуск {}: {}", if on { "вкл" } else { "выкл" }, if ok { "ок" } else { "ошибка" }));
+    });
+    if spawned.is_err() {
+        crate::log("настройки: поток автозапуска не создан");
+    }
+}
+
+#[cfg(test)]
+fn autostart_cached() -> Option<bool> {
+    Some(store_get("test_autostart").as_deref() == Some("1"))
+}
+
+#[cfg(test)]
+fn autostart_query_async(_hwnd: HWND) {}
+
+#[cfg(test)]
+fn autostart_set(on: bool) {
+    store_set("test_autostart", flag_str(on));
+}
+
+fn open_folder() {
+    let Ok(base) = std::env::var("LOCALAPPDATA") else { return };
+    let dir = format!("{base}\\AquaShell");
+    let _ = std::fs::create_dir_all(&dir);
+    if let Err(e) = std::process::Command::new("explorer.exe").arg(&dir).spawn() {
+        crate::log(&format!("настройки: Проводник не открылся: {e}"));
+    }
+}
+
+// ---------------- раскладка ----------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tone {
+    Plain,
+    Danger,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Ctl {
+    Toggle(Id),
+    Slider(Id),
+    Seg(Id),
+    Drop(Id),
+    Accent(Id),
+    Button(Id, &'static str, Tone),
+    Link(Id, &'static str),
+    Value(&'static str),
+}
+
+impl Ctl {
+    fn id(&self) -> Option<Id> {
+        match *self {
+            Ctl::Toggle(i) | Ctl::Slider(i) | Ctl::Seg(i) | Ctl::Drop(i) | Ctl::Accent(i) | Ctl::Button(i, ..) | Ctl::Link(i, _) => Some(i),
+            Ctl::Value(_) => None,
+        }
+    }
+}
+
+struct Row {
+    y: f32,
+    h: f32,
+    label: &'static str,
+    caption: Option<&'static str>,
+    ctl: Ctl,
+}
+
+#[derive(Default)]
+struct Lay {
+    /// подложки карточек (верх, низ)
+    groups: Vec<(f32, f32)>,
+    /// подзаголовки над карточками
+    heads: Vec<(f32, &'static str)>,
+    /// мелкие пояснения под карточками
+    notes: Vec<(f32, &'static str)>,
+    rows: Vec<Row>,
+    bottom: f32,
+}
+
+struct Builder {
+    y: f32,
+    start: f32,
+    lay: Lay,
+}
+
+impl Builder {
+    fn new() -> Self {
+        Builder { y: VIEW_TOP + 8.0, start: 0.0, lay: Lay::default() }
+    }
+    /// карточка с подзаголовком
+    fn card(&mut self, head: Option<&'static str>) {
+        if let Some(t) = head {
+            self.lay.heads.push((self.y, t));
+            self.y += 24.0;
+        }
+        self.start = self.y;
+    }
+    fn row(&mut self, label: &'static str, caption: Option<&'static str>, ctl: Ctl) {
+        let h = if caption.is_some() { ROW_CAP_H } else { ROW_H };
+        self.lay.rows.push(Row { y: self.y, h, label, caption, ctl });
+        self.y += h;
+    }
+    fn end(&mut self) {
+        self.lay.groups.push((self.start, self.y));
+        self.y += GROUP_GAP;
+    }
+    /// пояснение под только что закрытой карточкой
+    fn note(&mut self, t: &'static str) {
+        self.y -= GROUP_GAP;
+        self.lay.notes.push((self.y + 6.0, t));
+        self.y += 6.0 + 16.0 + GROUP_GAP;
+    }
+    fn done(mut self) -> Lay {
+        self.lay.bottom = self.y - GROUP_GAP;
+        self.lay
+    }
+}
+
+fn layout(section: usize) -> Lay {
+    use Id::*;
+    let mut b = Builder::new();
+    match section {
+        SECTION_NOTCH => {
+            b.card(None);
+            b.row("Размер", None, Ctl::Slider(NotchSize));
+            b.row("Задержка раскрытия", Some("Сколько держать курсор над чёлкой"), Ctl::Slider(NotchHover));
+            b.end();
+            b.card(Some("Содержимое"));
+            b.row("Показывать громкость", None, Ctl::Toggle(NotchVolume));
+            b.row("Время показа громкости", None, Ctl::Slider(NotchVolumeMs));
+            b.row("Музыка в свёрнутой чёлке", Some("Обложка и полоски по бокам"), Ctl::Toggle(NotchWings));
+            b.end();
+            b.card(Some("Экраны и мышь"));
+            b.row("Чёлка на всех экранах", None, Ctl::Toggle(NotchAllScreens));
+            b.row("Пропускать клики к окнам под чёлкой", Some("Свёрнутая чёлка не мешает нажимать на окна"), Ctl::Toggle(NotchClick));
+            b.end();
+            b.card(Some("Система"));
+            b.row("Запускать вместе с Windows", None, Ctl::Toggle(Autostart));
+            b.end();
+        }
+        SECTION_DOCK => {
+            b.card(None);
+            b.row("Размер значков", None, Ctl::Slider(DockSize));
+            b.row("Увеличение под курсором", None, Ctl::Toggle(MagOn));
+            b.row("Размер увеличения", None, Ctl::Slider(DockMag));
+            b.end();
+            b.card(Some("Расположение"));
+            b.row("На каких экранах", None, Ctl::Drop(DockMode));
+            b.row("Расстояние между значками", None, Ctl::Slider(DockSpacing));
+            b.row("Отступ от края экрана", None, Ctl::Slider(DockMargin));
+            b.end();
+            b.note("Авто: не ставить на экран, где работает док MyDockFinder");
+            b.card(Some("Скрытие"));
+            b.row("Скрывать док", None, Ctl::Drop(DockHideMode));
+            b.row("Анимация", None, Ctl::Seg(DockHideAnim));
+            b.row("Задержка скрытия", None, Ctl::Slider(DockHideDelay));
+            b.end();
+            b.card(Some("Сворачивание окон"));
+            b.row("Анимация сворачивания", Some("Окно улетает в свой значок в доке"), Ctl::Drop(DockMinAnim));
+            b.row("Длительность", None, Ctl::Slider(DockMinAnimMs));
+            b.end();
+            b.card(Some("Значки"));
+            b.row("Подписи при наведении", Some("Название программы над значком"), Ctl::Toggle(DockLabels));
+            b.row("Прыжки при запуске", None, Ctl::Toggle(DockBounce));
+            b.row("Точки под запущенными", None, Ctl::Toggle(DockDots));
+            b.row("Незакреплённые запущенные", Some("Программы с окнами, которых нет в доке"), Ctl::Toggle(DockRunning));
+            b.row("Заблокировать перемещение значков", Some("Бросать файлы на значки и в корзину можно"), Ctl::Toggle(DockLock));
+            b.end();
+            b.card(Some("Превью окон"));
+            b.row("Превью при наведении", None, Ctl::Toggle(DockPreview));
+            b.row("Размер превью", None, Ctl::Slider(DockPreviewSize));
+            b.row("Задержка превью", None, Ctl::Slider(DockPreviewDelay));
+            b.end();
+            b.card(Some("Окна и система"));
+            b.row("Окна не заходят под док", Some("Как с панелью задач"), Ctl::Toggle(DockReserve));
+            b.row("Прятать панель задач Windows", None, Ctl::Toggle(DockHideTaskbar));
+            b.row("Видно на скриншотах", Some("Стекло берёт обои, зато док виден на снимках экрана"), Ctl::Toggle(DockVisible));
+            b.row("Жидкое стекло при наведении", None, Ctl::Toggle(DockLiquid));
+            b.end();
+        }
+        SECTION_MENUBAR => {
+            b.card(None);
+            b.row("Строка меню", Some("Полоса сверху экрана, как в macOS"), Ctl::Toggle(Menubar));
+            b.row("Меню программ в строке", Some("Пункты меню активной программы"), Ctl::Toggle(MenubarAppMenus));
+            b.row("Окна не заходят под строку", None, Ctl::Toggle(MenubarReserve));
+            b.end();
+        }
+        SECTION_APPEARANCE => {
+            b.card(None);
+            // подпись под названием: имя выбранного цвета (рисуется на лету)
+            b.row("Цвет акцента", Some(""), Ctl::Accent(Accent));
+            b.end();
+            b.note("Цвет переключателей, ползунков и выделения");
+        }
+        _ => {
+            b.card(None);
+            b.row("Версия", None, Ctl::Value(VERSION));
+            b.row("Файл настроек", Some("%LOCALAPPDATA%\\AquaShell"), Ctl::Link(OpenFolder, "Открыть папку"));
+            b.end();
+            b.card(Some("Управление"));
+            b.row("Перезапустить AquaShell", Some("Применить все изменения"), Ctl::Button(Restart, "Перезапустить", Tone::Plain));
+            b.row("Завершить AquaShell", Some("Закрыть чёлку и док"), Ctl::Button(Exit, "Выход", Tone::Danger));
+            b.end();
+        }
+    }
+    b.done()
+}
+
+/// Ширины без измерения текста (тесты и запасной вариант).
+fn default_bw() -> [f32; N_ID] {
+    let mut b = [110.0f32; N_ID];
+    b[Id::DockHideAnim.idx()] = 190.0;
+    b[Id::DockMode.idx()] = 150.0;
+    b[Id::DockHideMode.idx()] = 190.0;
+    b
+}
+
+/// Прямоугольник контрола в координатах контента (без прокрутки). bw: ширины кнопок, капсул и сегментов.
+fn ctl_rect(row: &Row, bw: &[f32; N_ID]) -> D2D_RECT_F {
+    let cy = row.y + row.h / 2.0;
+    let r = CR - PADX;
+    match row.ctl {
+        Ctl::Toggle(_) => rect(r - 36.0, cy - 10.0, r, cy + 10.0),
+        Ctl::Slider(_) => rect(r - VAL_W - SL_W, cy - 2.0, r - VAL_W, cy + 2.0),
+        Ctl::Seg(id) => rect(r - bw[id.idx()], cy - 13.0, r, cy + 13.0),
+        Ctl::Drop(id) => rect(r - bw[id.idx()], cy - DROP_H / 2.0, r, cy + DROP_H / 2.0),
+        Ctl::Accent(_) => rect(r - ACC_STEP * ACCENTS.len() as f32, cy - ACC_STEP / 2.0, r, cy + ACC_STEP / 2.0),
+        Ctl::Button(id, ..) => rect(r - bw[id.idx()], cy - 13.0, r, cy + 13.0),
+        Ctl::Link(id, _) => rect(r - bw[id.idx()], cy - 10.0, r, cy + 10.0),
+        Ctl::Value(_) => rect(r - 120.0, cy - 10.0, r, cy + 10.0),
+    }
+}
+
+fn inside(rc: D2D_RECT_F, x: f32, y: f32) -> bool {
+    x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
+}
+
+fn inflate(rc: D2D_RECT_F, dx: f32, dy: f32) -> D2D_RECT_F {
+    rect(rc.left - dx, rc.top - dy, rc.right + dx, rc.bottom + dy)
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Hit {
+    Light(usize),
+    Side(usize),
+    Ctl(Id),
+    /// пункт открытого меню выпадающего списка (None: отступ меню)
+    Pop(Option<usize>),
+    /// мимо открытого меню
+    PopOut,
+    Scrollbar,
+}
+
+fn light_center(i: usize) -> (f32, f32) {
+    (LIGHT_X0 + i as f32 * LIGHT_GAP, LIGHT_Y)
+}
+
+fn lights_zone() -> D2D_RECT_F {
+    rect(LIGHT_X0 - 12.0, LIGHT_Y - 12.0, LIGHT_X0 + 2.0 * LIGHT_GAP + 12.0, LIGHT_Y + 12.0)
+}
+
+/// Пункт сайдбара по месту сверху вниз.
+fn side_item(pos: usize) -> D2D_RECT_F {
+    let y = SIDE_TOP + pos as f32 * SIDE_STEP;
+    rect(16.0, y, SIDE_R - 8.0, y + SIDE_ITEM_H)
+}
+
+/// Место раздела в сайдбаре.
+fn side_pos(section: usize) -> usize {
+    SIDEBAR.iter().position(|&s| s == section).unwrap_or(0)
+}
+
+/// Зона перетаскивания окна (логические координаты панели).
+fn is_caption(x: f32, y: f32) -> bool {
+    x >= 0.0 && x < PW && y >= 0.0 && y < HEADER && !inside(lights_zone(), x, y)
+}
+
+fn hit_test(lay: &Lay, x: f32, y: f32, scroll: f32, bw: &[f32; N_ID], banner: Option<D2D_RECT_F>) -> Option<Hit> {
+    if let Some(b) = banner {
+        if inside(b, x, y) {
+            let br = banner_button(b, bw);
+            return inside(inflate(br, 2.0, 4.0), x, y).then_some(Hit::Ctl(Id::BannerRestart));
+        }
+    }
+    for i in 0..3 {
+        let (cx, cy) = light_center(i);
+        if (x - cx).powi(2) + (y - cy).powi(2) <= (LIGHT_R + 3.0).powi(2) {
+            return Some(Hit::Light(i));
+        }
+    }
+    for (pos, &sec) in SIDEBAR.iter().enumerate() {
+        if inside(side_item(pos), x, y) {
+            return Some(Hit::Side(sec));
+        }
+    }
+    if x < SIDE_R + 4.0 || !(VIEW_TOP..PH - 6.0).contains(&y) {
+        return None;
+    }
+    let cy = y + scroll;
+    for row in &lay.rows {
+        let Some(id) = row.ctl.id() else { continue };
+        let rc = ctl_rect(row, bw);
+        let zone = match row.ctl {
+            // переключатель: вся строка
+            Ctl::Toggle(_) => rect(CL, row.y, CR, row.y + row.h),
+            Ctl::Slider(_) => rect(rc.left - 10.0, rc.top - 12.0, rc.right + 10.0, rc.bottom + 12.0),
+            Ctl::Accent(_) => inflate(rc, 2.0, 0.0),
+            _ => inflate(rc, 2.0, 2.0),
+        };
+        if inside(zone, x, cy) {
+            return Some(Hit::Ctl(id));
+        }
+    }
+    None
+}
+
+fn banner_button(b: D2D_RECT_F, bw: &[f32; N_ID]) -> D2D_RECT_F {
+    let w = bw[Id::BannerRestart.idx()];
+    let cy = (b.top + b.bottom) / 2.0;
+    rect(b.right - 6.0 - w, cy - 14.0, b.right - 6.0, cy + 14.0)
+}
+
+fn banner_rect(bw: &[f32; N_ID], text_w: f32) -> D2D_RECT_F {
+    let w = 14.0 + 16.0 + 8.0 + text_w + 14.0 + bw[Id::BannerRestart.idx()] + 6.0;
+    rect(CR - w, PH - 16.0 - BANNER_H, CR, PH - 16.0)
+}
+
+/// Номер ячейки из n равных по x (сегменты, кружки акцента).
+fn seg_index(rc: D2D_RECT_F, x: f32, n: usize) -> usize {
+    let n = n.max(1);
+    let w = (rc.right - rc.left) / n as f32;
+    (((x - rc.left) / w).floor().max(0.0) as usize).min(n - 1)
+}
+
+fn accent_center(rc: D2D_RECT_F, i: usize) -> (f32, f32) {
+    (rc.left + ACC_STEP / 2.0 + i as f32 * ACC_STEP, (rc.top + rc.bottom) / 2.0)
+}
+
+/// Меню выпадающего списка (координаты панели, без прокрутки).
+#[derive(Clone, Copy, Debug)]
+struct Popup {
+    id: Id,
+    rc: D2D_RECT_F,
+    n: usize,
+    hover: Option<usize>,
+    /// точка, из которой меню вырастает
+    anchor: (f32, f32),
+    closing: bool,
+}
+
+impl Popup {
+    fn item_top(&self, i: usize) -> f32 {
+        self.rc.top + POP_PAD + i as f32 * POP_ITEM_H
+    }
+    fn item_at(&self, x: f32, y: f32) -> Option<usize> {
+        if x < self.rc.left + POP_PAD || x >= self.rc.right - POP_PAD {
+            return None;
+        }
+        let k = ((y - self.rc.top - POP_PAD) / POP_ITEM_H).floor();
+        (k >= 0.0 && (k as usize) < self.n).then_some(k as usize)
+    }
+}
+
+/// Где показать меню: выбранный пункт ложится на капсулу (как в macOS), меню не вылезает за панель.
+/// cap: капсула в координатах панели, w: ширина меню.
+fn popup_rect(cap: D2D_RECT_F, n: usize, sel: usize, w: f32) -> D2D_RECT_F {
+    let h = 2.0 * POP_PAD + n as f32 * POP_ITEM_H;
+    let cy = (cap.top + cap.bottom) / 2.0;
+    let y0 = (cy - POP_PAD - (sel as f32 + 0.5) * POP_ITEM_H).clamp(10.0, (PH - 10.0 - h).max(10.0));
+    // текст пунктов начинается там же, где текст капсулы
+    let mut x0 = cap.left - POP_PAD - POP_CHECK_W + 10.0;
+    if x0 + w > PW - 10.0 {
+        x0 = PW - 10.0 - w;
+    }
+    let x0 = x0.max(SIDE_R + 6.0);
+    rect(x0, y0, x0 + w, y0 + h)
+}
+
+// ---------------- ресурсы отрисовки ----------------
+
+struct Fonts {
+    title: IDWriteTextFormat,
+    text: IDWriteTextFormat,
+    text_r: IDWriteTextFormat,
+    small: IDWriteTextFormat,
+    small_b: IDWriteTextFormat,
+    seg: IDWriteTextFormat,
+    btn: IDWriteTextFormat,
+    badge: IDWriteTextFormat,
+    icon: IDWriteTextFormat,
+}
+
+/// Фон первого кадра.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Bg {
+    /// снимок экрана под (ещё скрытым) окном: совпадает с тем, что потом даст захват
+    Screen,
+    /// обои монитора (режим «видно на скриншотах», пересборка, превью)
+    Wallpaper,
+}
+
+/// Замеры открытия, мс.
+#[derive(Default, Debug, Clone, Copy)]
+struct Times {
+    load: f64,
+    gfx: f64,
+    glass: f64,
+    bg: f64,
+    res: f64,
+}
+
+fn ms_since(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
+}
+
+struct Res {
+    g: Gfx,
+    glass: Option<DockGlass>,
+    backdrop: Option<Backdrop>,
+    brush: ID2D1SolidColorBrush,
+    /// кромка и блик: белый сверху ярче, снизу слабее (точки ставим под элемент)
+    rim: ID2D1LinearGradientBrush,
+    /// светофор: лёгкий вертикальный градиент на каждый цвет
+    lights: [ID2D1LinearGradientBrush; 3],
+    /// круглые концы линий (значки светофора, стрелки, галочка)
+    round: ID2D1StrokeStyle,
+    /// маска прокрутки: контент мягко уходит под шапку и низ
+    fade: ID2D1Brush,
+    panel: ID2D1PathGeometry1,
+    f: Fonts,
+    bw: [f32; N_ID],
+    /// ширина самого длинного пункта меню выпадающего списка
+    pop_w: [f32; N_ID],
+    banner_tw: f32,
+}
+
+fn icon_family() -> PCWSTR {
+    // Segoe Fluent Icons есть в Windows 11; иначе MDL2 (те же коды значков)
+    let path = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()) + "\\Fonts\\SegoeIcons.ttf";
+    if std::path::Path::new(&path).exists() {
+        w!("Segoe Fluent Icons")
+    } else {
+        w!("Segoe MDL2 Assets")
+    }
+}
+
+fn text_format(dw: &IDWriteFactory, family: PCWSTR, weight: DWRITE_FONT_WEIGHT, size: f32, align: DWRITE_TEXT_ALIGNMENT) -> Result<IDWriteTextFormat> {
+    unsafe {
+        let f = dw.CreateTextFormat(family, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("ru-ru"))?;
+        f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        f.SetTextAlignment(align)?;
+        let sign = dw.CreateEllipsisTrimmingSign(&f)?;
+        let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+        f.SetTrimming(&trim, &sign)?;
+        Ok(f)
+    }
+}
+
+fn measure(dw: &IDWriteFactory, f: &IDWriteTextFormat, s: &str) -> f32 {
+    let t: Vec<u16> = s.encode_utf16().collect();
+    unsafe {
+        let Ok(l) = dw.CreateTextLayout(&t, f, 4000.0, 100.0) else { return s.chars().count() as f32 * 7.5 };
+        let mut m = DWRITE_TEXT_METRICS::default();
+        if l.GetMetrics(&mut m).is_ok() {
+            m.widthIncludingTrailingWhitespace.ceil()
+        } else {
+            s.chars().count() as f32 * 7.5
+        }
+    }
+}
+
+/// Контур панели как в шейдере: скругление суперэллипсом степени 4 (непрерывная кривизна).
+fn squircle(factory: &ID2D1Factory1, rc: D2D_RECT_F, r: f32) -> Result<ID2D1PathGeometry1> {
+    unsafe {
+        let geo = factory.CreatePathGeometry()?;
+        let sink = geo.Open()?;
+        let corners = [
+            (rc.right - r, rc.top + r, -std::f32::consts::FRAC_PI_2),
+            (rc.right - r, rc.bottom - r, 0.0),
+            (rc.left + r, rc.bottom - r, std::f32::consts::FRAC_PI_2),
+            (rc.left + r, rc.top + r, std::f32::consts::PI),
+        ];
+        let n = 14;
+        let mut pts = Vec::with_capacity(4 * (n + 1));
+        for (cx, cy, a0) in corners {
+            for i in 0..=n {
+                let a = a0 + std::f32::consts::FRAC_PI_2 * i as f32 / n as f32;
+                let (sn, cs) = a.sin_cos();
+                let x = cx + r * cs.signum() * cs.abs().sqrt();
+                let y = cy + r * sn.signum() * sn.abs().sqrt();
+                pts.push(Vector2 { x, y });
+            }
+        }
+        sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddLines(&pts[1..]);
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        Ok(geo)
+    }
+}
+
+fn gradient(d: &ID2D1DeviceContext, stops: &[D2D1_GRADIENT_STOP], y0: f32, y1: f32) -> Result<ID2D1LinearGradientBrush> {
+    unsafe {
+        let coll = d.CreateGradientStopCollection(
+            stops,
+            D2D1_COLOR_SPACE_SRGB,
+            D2D1_COLOR_SPACE_SRGB,
+            D2D1_BUFFER_PRECISION_8BPC_UNORM,
+            D2D1_EXTEND_MODE_CLAMP,
+            D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT,
+        )?;
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { x: 0.0, y: y0 }, endPoint: Vector2 { x: 0.0, y: y1 } };
+        d.CreateLinearGradientBrush(&props, None, &coll)
+    }
+}
+
+fn stop(position: f32, c: D2D1_COLOR_F) -> D2D1_GRADIENT_STOP {
+    D2D1_GRADIENT_STOP { position, color: c }
+}
+
+/// Размер окна в физических пикселях для масштаба s.
+fn win_size(s: f32) -> (i32, i32) {
+    (((PW + 2.0 * MARGIN) * s).round() as i32, ((PH + 2.0 * MARGIN) * s).round() as i32)
+}
+
+fn window_rect(hwnd: HWND) -> RECT {
+    let mut wr = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut wr);
+    }
+    wr
+}
+
+/// Цвета светофора macOS: заливка (#FF5F57, #FEBC2E, #28C840), ободок, значок.
+const LIGHT_COLORS: [((f32, f32, f32), (f32, f32, f32), (f32, f32, f32)); 3] = [
+    ((1.0, 0.373, 0.341), (0.886, 0.275, 0.247), (0.302, 0.0, 0.0)),
+    ((0.996, 0.737, 0.180), (0.882, 0.631, 0.086), (0.600, 0.341, 0.0)),
+    ((0.157, 0.784, 0.251), (0.102, 0.671, 0.161), (0.0, 0.396, 0.0)),
+];
+
+impl Res {
+    /// Графика окна и фон первого кадра. Захват (Backdrop) здесь не запускается: см. start_backdrop.
+    fn new(hwnd: HWND, s: f32, mon: RECT, bg: Bg, t: &mut Times) -> Result<Res> {
+        let (w, h) = win_size(s);
+        let t0 = Instant::now();
+        let g = Gfx::new(hwnd, w as u32, h as u32)?;
+        t.gfx = ms_since(t0);
+        let t0 = Instant::now();
+        let glass = match DockGlass::new(&g) {
+            Ok(gl) => Some(gl),
+            Err(e) => {
+                crate::log(&format!("настройки: стекло недоступно, рисую простую панель: {e}"));
+                None
+            }
+        };
+        t.glass = ms_since(t0);
+        let t0 = Instant::now();
+        if let Some(gl) = &glass {
+            let wr = window_rect(hwnd);
+            let ok = bg == Bg::Screen && gl.backdrop_from_screen(&g, wr.left, wr.top);
+            if !ok {
+                gl.backdrop_from_wallpaper(&g, mon, wr);
+            }
+        }
+        t.bg = ms_since(t0);
+        let t0 = Instant::now();
+        let d = &g.d2d;
+        let brush = unsafe { d.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 1.0), None)? };
+        let rim = gradient(d, &[stop(0.0, color(1.0, 1.0, 1.0, 0.24)), stop(0.5, color(1.0, 1.0, 1.0, 0.07)), stop(1.0, color(1.0, 1.0, 1.0, 0.04))], 0.0, 1.0)?;
+        let light = |i: usize| -> Result<ID2D1LinearGradientBrush> {
+            let (c, _, _) = LIGHT_COLORS[i];
+            let top = rgb(lighten(c, 0.10), 1.0);
+            let bot = color(c.0 * 0.93, c.1 * 0.93, c.2 * 0.93, 1.0);
+            gradient(d, &[stop(0.0, top), stop(0.55, rgb(c, 1.0)), stop(1.0, bot)], 0.0, 1.0)
+        };
+        let lights = [light(0)?, light(1)?, light(2)?];
+        let round: ID2D1StrokeStyle = unsafe {
+            let p = D2D1_STROKE_STYLE_PROPERTIES1 {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                dashCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                miterLimit: 1.0,
+                dashStyle: D2D1_DASH_STYLE_SOLID,
+                dashOffset: 0.0,
+                transformType: D2D1_STROKE_TRANSFORM_TYPE_NORMAL,
+            };
+            g.d2d_factory.CreateStrokeStyle(&p, None)?.cast()?
+        };
+        let span = PH - 4.0 - VIEW_TOP;
+        let fade: ID2D1Brush = gradient(
+            d,
+            &[
+                stop(0.0, color(0.0, 0.0, 0.0, 0.0)),
+                stop(6.0 / span, color(0.0, 0.0, 0.0, 1.0)),
+                stop((span - 14.0) / span, color(0.0, 0.0, 0.0, 1.0)),
+                stop(1.0, color(0.0, 0.0, 0.0, 0.0)),
+            ],
+            VIEW_TOP,
+            PH - 4.0,
+        )?
+        .cast()?;
+        let panel = squircle(&g.d2d_factory, rect(0.0, 0.0, PW, PH), RADIUS)?;
+        let dw = &g.dwrite;
+        let text = w!("Segoe UI Variable Text");
+        let icons = icon_family();
+        let lead = DWRITE_TEXT_ALIGNMENT_LEADING;
+        let center = DWRITE_TEXT_ALIGNMENT_CENTER;
+        let f = Fonts {
+            title: text_format(dw, w!("Segoe UI Variable Display"), DWRITE_FONT_WEIGHT_SEMI_BOLD, 20.0, lead)?,
+            text: text_format(dw, text, DWRITE_FONT_WEIGHT_NORMAL, 13.0, lead)?,
+            text_r: text_format(dw, text, DWRITE_FONT_WEIGHT_NORMAL, 13.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
+            small: text_format(dw, text, DWRITE_FONT_WEIGHT_NORMAL, 11.0, lead)?,
+            small_b: text_format(dw, text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.0, lead)?,
+            seg: text_format(dw, text, DWRITE_FONT_WEIGHT_NORMAL, 12.0, center)?,
+            btn: text_format(dw, text, DWRITE_FONT_WEIGHT_MEDIUM, 13.0, center)?,
+            badge: text_format(dw, icons, DWRITE_FONT_WEIGHT_NORMAL, 12.0, center)?,
+            icon: text_format(dw, icons, DWRITE_FONT_WEIGHT_NORMAL, 14.0, center)?,
+        };
+        let mut bw = default_bw();
+        bw[Id::Restart.idx()] = measure(dw, &f.btn, "Перезапустить") + 30.0;
+        bw[Id::Exit.idx()] = (measure(dw, &f.btn, "Выход") + 30.0).max(bw[Id::Restart.idx()]);
+        bw[Id::BannerRestart.idx()] = measure(dw, &f.btn, "Перезапустить") + 26.0;
+        bw[Id::OpenFolder.idx()] = measure(dw, &f.text, "Открыть папку") + 2.0;
+        let mut pop_w = [200.0f32; N_ID];
+        for id in ALL {
+            if let Kind::Choice(opts, _) = spec(id).kind {
+                if is_seg(id) {
+                    let m = opts.iter().map(|o| measure(dw, &f.seg, o.short)).fold(0.0f32, f32::max);
+                    bw[id.idx()] = ((m + 28.0) * opts.len() as f32).max(70.0 * opts.len() as f32);
+                } else {
+                    let m = opts.iter().map(|o| measure(dw, &f.text, o.short)).fold(0.0f32, f32::max);
+                    bw[id.idx()] = m + 10.0 + 28.0;
+                    pop_w[id.idx()] = opts.iter().map(|o| measure(dw, &f.text, o.menu)).fold(0.0f32, f32::max);
+                }
+            }
+        }
+        let banner_tw = measure(dw, &f.text, BANNER_TEXT);
+        t.res = ms_since(t0);
+        Ok(Res { g, glass, backdrop: None, brush, rim, lights, round, fade, panel, f, bw, pop_w, banner_tw })
+    }
+
+    fn color(&self, c: D2D1_COLOR_F) -> &ID2D1SolidColorBrush {
+        unsafe { self.brush.SetColor(&c) };
+        &self.brush
+    }
+
+    fn fill_rr(&self, rc: D2D_RECT_F, r: f32, c: D2D1_COLOR_F) {
+        let rr = D2D1_ROUNDED_RECT { rect: rc, radiusX: r, radiusY: r };
+        unsafe { self.g.d2d.FillRoundedRectangle(&rr, self.color(c)) };
+    }
+
+    /// Кромка стекла: светлее сверху. lw: толщина (1 физ. пиксель = 1/scale).
+    fn rim_rr(&self, rc: D2D_RECT_F, r: f32, alpha: f32, lw: f32) {
+        if alpha <= 0.003 {
+            return;
+        }
+        let rc = rect(rc.left + lw / 2.0, rc.top + lw / 2.0, rc.right - lw / 2.0, rc.bottom - lw / 2.0);
+        let rr = D2D1_ROUNDED_RECT { rect: rc, radiusX: (r - lw / 2.0).max(0.0), radiusY: (r - lw / 2.0).max(0.0) };
+        unsafe {
+            self.rim.SetStartPoint(Vector2 { x: 0.0, y: rc.top });
+            self.rim.SetEndPoint(Vector2 { x: 0.0, y: rc.bottom });
+            self.rim.SetOpacity(alpha.min(1.0));
+            self.g.d2d.DrawRoundedRectangle(&rr, &self.rim, lw, None);
+        }
+    }
+
+    /// Блик-заливка (тот же градиент): объём сверху.
+    fn sheen_rr(&self, rc: D2D_RECT_F, r: f32, alpha: f32) {
+        if alpha <= 0.003 {
+            return;
+        }
+        let rr = D2D1_ROUNDED_RECT { rect: rc, radiusX: r, radiusY: r };
+        unsafe {
+            self.rim.SetStartPoint(Vector2 { x: 0.0, y: rc.top });
+            self.rim.SetEndPoint(Vector2 { x: 0.0, y: rc.bottom });
+            self.rim.SetOpacity(alpha.min(1.0));
+            self.g.d2d.FillRoundedRectangle(&rr, &self.rim);
+        }
+    }
+
+    /// Мягкая тень под всплывающим элементом (стопка полупрозрачных скруглений).
+    fn shadow_rr(&self, rc: D2D_RECT_F, r: f32, a: f32, steps: i32, dy: f32) {
+        for i in (1..=steps).rev() {
+            let e = i as f32 * 2.0;
+            self.fill_rr(rect(rc.left - e, rc.top - e + dy, rc.right + e, rc.bottom + e + dy), r + e, color(0.0, 0.0, 0.0, 0.035 * a));
+        }
+    }
+
+    fn circle(&self, cx: f32, cy: f32, r: f32, c: D2D1_COLOR_F) {
+        let e = D2D1_ELLIPSE { point: Vector2 { x: cx, y: cy }, radiusX: r, radiusY: r };
+        unsafe { self.g.d2d.FillEllipse(&e, self.color(c)) };
+    }
+
+    fn ring(&self, cx: f32, cy: f32, r: f32, c: D2D1_COLOR_F, w: f32) {
+        let e = D2D1_ELLIPSE { point: Vector2 { x: cx, y: cy }, radiusX: r, radiusY: r };
+        unsafe { self.g.d2d.DrawEllipse(&e, self.color(c), w, None) };
+    }
+
+    fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, c: D2D1_COLOR_F, w: f32) {
+        unsafe { self.g.d2d.DrawLine(Vector2 { x: x0, y: y0 }, Vector2 { x: x1, y: y1 }, self.color(c), w, None) };
+    }
+
+    /// Линия с круглыми концами (значки).
+    fn rline(&self, x0: f32, y0: f32, x1: f32, y1: f32, c: D2D1_COLOR_F, w: f32) {
+        unsafe { self.g.d2d.DrawLine(Vector2 { x: x0, y: y0 }, Vector2 { x: x1, y: y1 }, self.color(c), w, &self.round) };
+    }
+
+    /// Ломаная с круглыми концами и стыками (галочка, шевроны).
+    fn polyline(&self, pts: &[(f32, f32)], c: D2D1_COLOR_F, w: f32) {
+        let Some(geo) = self.path(pts, false) else { return };
+        unsafe { self.g.d2d.DrawGeometry(&geo, self.color(c), w, &self.round) };
+    }
+
+    fn fill_poly(&self, pts: &[(f32, f32)], c: D2D1_COLOR_F) {
+        let Some(geo) = self.path(pts, true) else { return };
+        unsafe { self.g.d2d.FillGeometry(&geo, self.color(c), None) };
+    }
+
+    fn path(&self, pts: &[(f32, f32)], closed: bool) -> Option<ID2D1PathGeometry1> {
+        if pts.len() < 2 {
+            return None;
+        }
+        unsafe {
+            let geo = self.g.d2d_factory.CreatePathGeometry().ok()?;
+            let sink = geo.Open().ok()?;
+            let v: Vec<Vector2> = pts.iter().map(|&(x, y)| Vector2 { x, y }).collect();
+            sink.BeginFigure(v[0], if closed { D2D1_FIGURE_BEGIN_FILLED } else { D2D1_FIGURE_BEGIN_HOLLOW });
+            sink.AddLines(&v[1..]);
+            sink.EndFigure(if closed { D2D1_FIGURE_END_CLOSED } else { D2D1_FIGURE_END_OPEN });
+            sink.Close().ok()?;
+            Some(geo)
+        }
+    }
+
+    /// Клин круга от угла a0 до a1 (радианы, по часовой от оси x).
+    fn wedge(&self, cx: f32, cy: f32, r: f32, a0: f32, a1: f32, c: D2D1_COLOR_F) {
+        unsafe {
+            let Ok(geo) = self.g.d2d_factory.CreatePathGeometry() else { return };
+            let Ok(sink) = geo.Open() else { return };
+            sink.BeginFigure(Vector2 { x: cx, y: cy }, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(Vector2 { x: cx + r * a0.cos(), y: cy + r * a0.sin() });
+            let arc = D2D1_ARC_SEGMENT {
+                point: Vector2 { x: cx + r * a1.cos(), y: cy + r * a1.sin() },
+                size: D2D_SIZE_F { width: r, height: r },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            };
+            sink.AddArc(&arc);
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_err() {
+                return;
+            }
+            self.g.d2d.FillGeometry(&geo, self.color(c), None);
+        }
+    }
+
+    fn text(&self, s: &str, f: &IDWriteTextFormat, rc: D2D_RECT_F, c: D2D1_COLOR_F) {
+        let t: Vec<u16> = s.encode_utf16().collect();
+        unsafe { self.g.d2d.DrawText(&t, f, &rc, self.color(c), D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL) };
+    }
+
+    fn glyph(&self, g: u16, f: &IDWriteTextFormat, rc: D2D_RECT_F, c: D2D1_COLOR_F) {
+        unsafe { self.g.d2d.DrawText(&[g], f, &rc, self.color(c), D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL) };
+    }
+}
+
+fn white(a: f32) -> D2D1_COLOR_F {
+    color(1.0, 1.0, 1.0, a)
+}
+
+fn rgb(c: (f32, f32, f32), a: f32) -> D2D1_COLOR_F {
+    color(c.0, c.1, c.2, a)
+}
+
+fn mix(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
+    let t = t.clamp(0.0, 1.0);
+    color(lerp(a.r, b.r, t), lerp(a.g, b.g, t), lerp(a.b, b.b, t), lerp(a.a, b.a, t))
+}
+
+fn lighten(c: (f32, f32, f32), k: f32) -> (f32, f32, f32) {
+    (lerp(c.0, 1.0, k), lerp(c.1, 1.0, k), lerp(c.2, 1.0, k))
+}
+
+fn xform(sk: f32, ox: f32, oy: f32) -> Matrix3x2 {
+    Matrix3x2 { m11: sk, m12: 0.0, m21: 0.0, m22: sk, m31: ox, m32: oy }
+}
+
+/// Пружина с новыми параметрами, но с той же позицией и скоростью (без рывка).
+fn retune(sp: &Spring, response: f32, damping: f32, target: f32) -> Spring {
+    let mut n = Spring::unit(sp.value, response, damping);
+    n.velocity = sp.velocity;
+    n.target = target;
+    n
+}
+
+/// Цвет акцента для самого окна настроек (разноцветный = синий, как в macOS).
+fn accent_rgb(i: usize) -> (f32, f32, f32) {
+    ACCENTS.get(i).map(|a| a.2).unwrap_or(BLUE)
+}
+
+// ---------------- состояние окна ----------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum After {
+    Nothing,
+    Quit,
+    Restart,
+}
+
+/// Действия, которые нельзя делать, пока занят RefCell (они синхронно шлют сообщения окну).
+#[derive(Default)]
+struct Post {
+    capture: Option<bool>,
+    minimize: bool,
+    center: bool,
+    rebuild: bool,
+    open_folder: bool,
+    start_backdrop: bool,
+    destroy: bool,
+}
+
+struct St {
+    hwnd: HWND,
+    s: f32,
+    hmon: HMONITOR,
+    mon: RECT,
+    win_w: i32,
+    win_h: i32,
+    res: Option<Res>,
+    visible_mode: bool,
+    /// захват фона ещё не запущен: запустим после анимации появления (или сразу при перемещении окна)
+    backdrop_pending: bool,
+    /// захвата нет совсем: при перемещении фон из обоев
+    bg_wallpaper: bool,
+    vals: Values,
+    section: usize,
+    lay: Lay,
+    // пружины
+    op: Spring,
+    sc: Spring,
+    side_y: Spring,
+    side_hover: [Spring; N_SEC],
+    content_a: Spring,
+    hov: [Spring; N_ID],
+    press: [Spring; N_ID],
+    /// переключатель 0/1; сегменты и кружки акцента: номер выбранного
+    knob: [Spring; N_ID],
+    slide: [Spring; N_ID],
+    /// 1 = контрол доступен, 0 = приглушён
+    en: [Spring; N_ID],
+    /// цвет акцента (r, g, b): меняется плавно
+    acc: [Spring; 3],
+    lights: Spring,
+    scroll: Spring,
+    banner: Spring,
+    sbar: Spring,
+    pop: Spring,
+    pop_hl_y: Spring,
+    pop_hl_a: Spring,
+    popup: Option<Popup>,
+    // ввод
+    mouse: Option<(f32, f32)>,
+    hover: Option<Hit>,
+    pressed: Option<Hit>,
+    drag: Option<Id>,
+    /// перетаскивание бегунка прокрутки: (y мыши в начале, прокрутка в начале)
+    sb_drag: Option<(f32, f32)>,
+    sbar_timer: bool,
+    tracking: bool,
+    active: bool,
+    minimized: bool,
+    in_move: bool,
+    closing: bool,
+    after: After,
+    need_frame: bool,
+    backdrop_fresh: bool,
+    last_pos: (i32, i32),
+    last_frame: Instant,
+    opened: Instant,
+}
+
+impl St {
+    /// capture: потом запустить захват WGC (в тестах false: только фон первого кадра).
+    #[allow(clippy::too_many_arguments)]
+    fn new(hwnd: HWND, s: f32, hmon: HMONITOR, mon: RECT, section: usize, bg: Bg, capture: bool, t: &mut Times) -> Result<St> {
+        let t0 = Instant::now();
+        let cached = autostart_cached();
+        let vals = Values::load(&store_get, cached.unwrap_or(false));
+        t.load = ms_since(t0);
+        let visible_mode = vals.on(Id::DockVisible);
+        let bg = if visible_mode { Bg::Wallpaper } else { bg };
+        let res = Res::new(hwnd, s, mon, bg, t)?;
+        let (win_w, win_h) = win_size(s);
+        let section = section.min(N_SEC - 1);
+        let wr = window_rect(hwnd);
+        let a = accent_rgb(vals.choice(Id::Accent));
+        let mut st = St {
+            hwnd,
+            s,
+            hmon,
+            mon,
+            win_w,
+            win_h,
+            res: Some(res),
+            visible_mode,
+            backdrop_pending: capture && !visible_mode,
+            bg_wallpaper: visible_mode || !capture,
+            vals,
+            section,
+            lay: layout(section),
+            // первый кадр уже видимый: появление начинается не с пустоты
+            op: Spring::unit(0.80, 0.28, 0.92),
+            sc: Spring::unit(0.975, 0.30, 0.86),
+            side_y: Spring::apple(side_item(side_pos(section)).top, 0.34, 0.80),
+            side_hover: [Spring::unit(0.0, 0.18, 1.0); N_SEC],
+            content_a: Spring::unit(1.0, 0.24, 0.92),
+            hov: [Spring::unit(0.0, 0.18, 1.0); N_ID],
+            press: [Spring::unit(0.0, 0.14, 0.72); N_ID],
+            knob: [Spring::unit(0.0, 0.30, 0.74); N_ID],
+            slide: [Spring::unit(0.0, 0.16, 0.95); N_ID],
+            en: [Spring::unit(1.0, 0.25, 1.0); N_ID],
+            acc: [Spring::unit(a.0, 0.35, 1.0), Spring::unit(a.1, 0.35, 1.0), Spring::unit(a.2, 0.35, 1.0)],
+            lights: Spring::unit(0.0, 0.16, 1.0),
+            scroll: Spring::apple(0.0, 0.30, 1.0),
+            banner: Spring::unit(0.0, 0.36, 0.82),
+            sbar: Spring::unit(0.0, 0.20, 1.0),
+            pop: Spring::unit(0.0, 0.22, 0.92),
+            pop_hl_y: Spring::apple(0.0, 0.16, 1.0),
+            pop_hl_a: Spring::unit(0.0, 0.14, 1.0),
+            popup: None,
+            mouse: None,
+            hover: None,
+            pressed: None,
+            drag: None,
+            sb_drag: None,
+            sbar_timer: false,
+            tracking: false,
+            active: true,
+            minimized: false,
+            in_move: false,
+            closing: false,
+            after: After::Nothing,
+            need_frame: true,
+            backdrop_fresh: true,
+            last_pos: (wr.left, wr.top),
+            last_frame: Instant::now(),
+            opened: Instant::now(),
+        };
+        BASELINE.with(|b| {
+            let mut b = b.borrow_mut();
+            if b.is_none() {
+                *b = Some(vals);
+            }
+        });
+        st.sync(true);
+        st.op.set(1.0);
+        st.sc.set(1.0);
+        if cached.is_none() {
+            autostart_query_async(hwnd);
+        }
+        Ok(st)
+    }
+
+    fn bw(&self) -> [f32; N_ID] {
+        self.res.as_ref().map(|r| r.bw).unwrap_or_else(default_bw)
+    }
+
+    fn accent(&self) -> (f32, f32, f32) {
+        (self.acc[0].value.clamp(0.0, 1.0), self.acc[1].value.clamp(0.0, 1.0), self.acc[2].value.clamp(0.0, 1.0))
+    }
+
+    fn banner_needed(&self) -> bool {
+        BASELINE.with(|b| b.borrow().as_ref().map(|v| v.restart_key() != self.vals.restart_key()).unwrap_or(false))
+    }
+
+    fn banner_rect(&self) -> D2D_RECT_F {
+        let tw = self.res.as_ref().map(|r| r.banner_tw).unwrap_or(190.0);
+        banner_rect(&self.bw(), tw)
+    }
+
+    fn max_scroll(&self) -> f32 {
+        let pad = if self.banner.target > 0.5 { 16.0 + BANNER_H + 12.0 } else { 16.0 };
+        (self.lay.bottom + pad - PH).max(0.0)
+    }
+
+    /// Полоса прокрутки: (дорожка, верх бегунка, высота бегунка). None: прокручивать нечего.
+    fn sb_geom(&self) -> Option<(D2D_RECT_F, f32, f32)> {
+        let ms = self.max_scroll();
+        if ms <= 0.5 {
+            return None;
+        }
+        let (y0, y1) = (VIEW_TOP + 6.0, PH - 10.0);
+        let th = y1 - y0;
+        let view = PH - VIEW_TOP;
+        let h = (th * view / (view + ms)).clamp(28.0, th);
+        let t = (self.scroll.value / ms).clamp(0.0, 1.0);
+        Some((rect(SB_X0, y0, SB_X1, y1), y0 + t * (th - h), h))
+    }
+
+    /// Цели пружин по текущим значениям. snap: сразу, без анимации.
+    fn sync(&mut self, snap: bool) {
+        let set = |sp: &mut Spring, v: f32| if snap { sp.snap(v) } else { sp.set(v) };
+        for id in ALL {
+            let i = id.idx();
+            match spec(id).kind {
+                Kind::Toggle(_) => set(&mut self.knob[i], if self.vals.on(id) { 1.0 } else { 0.0 }),
+                Kind::Slider { .. } => {
+                    let t = self.vals.slider_t(id);
+                    set(&mut self.slide[i], t);
+                }
+                Kind::Choice(..) | Kind::Accent => set(&mut self.knob[i], self.vals.choice(id) as f32),
+                Kind::Action => {}
+            }
+            set(&mut self.en[i], if self.vals.enabled(id) { 1.0 } else { 0.0 });
+        }
+        let a = accent_rgb(self.vals.choice(Id::Accent));
+        for (sp, v) in self.acc.iter_mut().zip([a.0, a.1, a.2]) {
+            set(sp, v);
+        }
+        let b = if self.banner_needed() { 1.0 } else { 0.0 };
+        set(&mut self.banner, b);
+        let ms = self.max_scroll();
+        if self.scroll.target > ms {
+            self.scroll.set(ms);
+        }
+    }
+
+    fn set_section(&mut self, i: usize) {
+        let i = i.min(N_SEC - 1);
+        if i == self.section {
+            return;
+        }
+        self.popup = None;
+        self.pop.snap(0.0);
+        self.section = i;
+        self.lay = layout(i);
+        self.side_y.set(side_item(side_pos(i)).top);
+        self.content_a.snap(0.0);
+        self.content_a.set(1.0);
+        self.scroll.snap(0.0);
+        self.hover = None;
+        self.pressed = None;
+        self.drag = None;
+        self.sb_drag = None;
+        // длинный раздел: на миг показываем полосу прокрутки, как macOS
+        if self.max_scroll() > 0.0 {
+            self.sbar.set(1.0);
+        } else {
+            self.sbar.snap(0.0);
+        }
+        self.need_frame = true;
+    }
+
+    fn reopen(&mut self, section: usize) {
+        if self.closing {
+            self.closing = false;
+            self.after = After::Nothing;
+            self.op = retune(&self.op, 0.28, 0.92, 1.0);
+            self.sc = retune(&self.sc, 0.30, 0.86, 1.0);
+        }
+        self.set_section(section);
+        self.need_frame = true;
+    }
+
+    fn close(&mut self, after: After, post: &mut Post) {
+        if self.closing {
+            return;
+        }
+        self.closing = true;
+        self.after = after;
+        self.op = retune(&self.op, 0.20, 1.0, 0.0);
+        self.sc = retune(&self.sc, 0.20, 1.0, 0.97);
+        self.drag = None;
+        self.sb_drag = None;
+        self.pressed = None;
+        self.close_popup();
+        post.capture = Some(false);
+        self.need_frame = true;
+    }
+
+    /// Перечитать настройки (их могли поменять док или чёлка). Свои же записи ничего не меняют.
+    fn reload(&mut self) {
+        if self.drag.is_some() || self.closing {
+            return;
+        }
+        let nv = Values::load(&store_get, self.vals.on(Id::Autostart));
+        if nv != self.vals {
+            self.vals = nv;
+            self.sync(false);
+            self.need_frame = true;
+        }
+    }
+
+    fn springs(&self) -> impl Iterator<Item = &Spring> {
+        [&self.op, &self.sc, &self.side_y, &self.content_a, &self.lights, &self.scroll, &self.banner, &self.sbar, &self.pop, &self.pop_hl_y, &self.pop_hl_a]
+            .into_iter()
+            .chain(self.side_hover.iter())
+            .chain(self.hov.iter())
+            .chain(self.press.iter())
+            .chain(self.knob.iter())
+            .chain(self.slide.iter())
+            .chain(self.en.iter())
+            .chain(self.acc.iter())
+    }
+
+    fn springs_mut(&mut self) -> impl Iterator<Item = &mut Spring> {
+        [
+            &mut self.op,
+            &mut self.sc,
+            &mut self.side_y,
+            &mut self.content_a,
+            &mut self.lights,
+            &mut self.scroll,
+            &mut self.banner,
+            &mut self.sbar,
+            &mut self.pop,
+            &mut self.pop_hl_y,
+            &mut self.pop_hl_a,
+        ]
+        .into_iter()
+        .chain(self.side_hover.iter_mut())
+        .chain(self.hov.iter_mut())
+        .chain(self.press.iter_mut())
+        .chain(self.knob.iter_mut())
+        .chain(self.slide.iter_mut())
+        .chain(self.en.iter_mut())
+        .chain(self.acc.iter_mut())
+    }
+
+    fn wants_frames(&self) -> bool {
+        if self.minimized && !self.closing {
+            return false;
+        }
+        self.need_frame || self.backdrop_fresh || self.closing || self.springs().any(|s| !s.settled())
+    }
+
+    /// Логические координаты панели из клиентских (физических) пикселей окна.
+    fn to_logical(&self, x: i32, y: i32) -> (f32, f32) {
+        let sk = self.s * self.sc.value.max(0.5);
+        ((x as f32 - self.win_w as f32 / 2.0) / sk + PW / 2.0, (y as f32 - self.win_h as f32 / 2.0) / sk + PH / 2.0)
+    }
+
+    fn popup_open(&self) -> bool {
+        self.popup.map(|p| !p.closing).unwrap_or(false)
+    }
+
+    fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        if let Some(p) = self.popup.filter(|p| !p.closing) {
+            return Some(if inside(p.rc, x, y) { Hit::Pop(p.item_at(x, y)) } else { Hit::PopOut });
+        }
+        let banner = (self.banner.target > 0.5 && self.banner.value > 0.5).then(|| self.banner_rect());
+        let on_banner = banner.map(|b| inside(b, x, y)).unwrap_or(false);
+        if !on_banner && self.sb_geom().is_some() && (SB_X0 - 1.0..PW).contains(&x) && (VIEW_TOP..PH - 6.0).contains(&y) {
+            return Some(Hit::Scrollbar);
+        }
+        hit_test(&self.lay, x, y, self.scroll.value, &self.bw(), banner)
+    }
+
+    fn row_of(&self, id: Id) -> Option<&Row> {
+        self.lay.rows.iter().find(|r| r.ctl.id() == Some(id))
+    }
+
+    fn set_hover(&mut self, h: Option<Hit>) {
+        if let (Some(Hit::Pop(i)), Some(p)) = (h, self.popup.as_mut()) {
+            if p.hover != i {
+                p.hover = i;
+                if let Some(i) = i {
+                    let top = p.item_top(i);
+                    self.pop_hl_y.set(top);
+                    self.pop_hl_a.set(1.0);
+                } else {
+                    self.pop_hl_a.set(0.0);
+                }
+            }
+        }
+        if h == self.hover {
+            return;
+        }
+        self.hover = h;
+        for (i, sp) in self.side_hover.iter_mut().enumerate() {
+            sp.set(if h == Some(Hit::Side(i)) { 1.0 } else { 0.0 });
+        }
+        for (i, sp) in self.hov.iter_mut().enumerate() {
+            sp.set(if matches!(h, Some(Hit::Ctl(id)) if id.idx() == i) { 1.0 } else { 0.0 });
+        }
+        if h == Some(Hit::Scrollbar) {
+            self.sbar.set(1.0);
+        }
+    }
+
+    /// Слайдер под курсором: значение по x (в координатах панели). Пишем сразу: модули применяют на лету.
+    fn drag_slider(&mut self, id: Id, x: f32) {
+        if !self.vals.enabled(id) {
+            return;
+        }
+        let bw = self.bw();
+        let Some(row) = self.row_of(id) else { return };
+        let rc = ctl_rect(row, &bw);
+        let t = (x - rc.left) / (rc.right - rc.left).max(1.0);
+        if self.vals.set_slider_t(id, t) {
+            persist(id, &self.vals);
+            self.sync(false);
+        }
+        self.need_frame = true;
+    }
+
+    fn set_choice(&mut self, id: Id, i: usize) {
+        if self.vals.set_choice(id, i) {
+            persist(id, &self.vals);
+            self.sync(false);
+        }
+    }
+
+    fn open_popup(&mut self, id: Id) {
+        let Kind::Choice(opts, _) = spec(id).kind else { return };
+        let bw = self.bw();
+        let Some(row) = self.row_of(id) else { return };
+        let mut cap = ctl_rect(row, &bw);
+        cap.top -= self.scroll.value;
+        cap.bottom -= self.scroll.value;
+        let tw = self.res.as_ref().map(|r| r.pop_w[id.idx()]).unwrap_or(200.0);
+        let w = (tw + 2.0 * POP_PAD + POP_CHECK_W + 18.0).max(cap.right - cap.left + 2.0 * POP_PAD);
+        let sel = self.vals.choice(id).min(opts.len() - 1);
+        let rc = popup_rect(cap, opts.len(), sel, w);
+        let p = Popup { id, rc, n: opts.len(), hover: Some(sel), anchor: ((rc.left + rc.right) / 2.0, (cap.top + cap.bottom) / 2.0), closing: false };
+        self.pop_hl_y.snap(p.item_top(sel));
+        self.pop_hl_a.snap(1.0);
+        self.popup = Some(p);
+        self.pop.snap(0.0);
+        self.pop.set(1.0);
+        self.hov[id.idx()].set(0.0);
+        self.need_frame = true;
+    }
+
+    fn close_popup(&mut self) {
+        if let Some(p) = self.popup.as_mut() {
+            if !p.closing {
+                p.closing = true;
+                self.pop = retune(&self.pop, 0.16, 1.0, 0.0);
+                self.need_frame = true;
+            }
+        }
+    }
+
+    fn choose(&mut self, i: usize) {
+        let Some(p) = self.popup else { return };
+        self.set_choice(p.id, i);
+        self.close_popup();
+    }
+
+    fn activate(&mut self, h: Hit, x: f32, post: &mut Post) {
+        match h {
+            Hit::Light(0) => self.close(After::Nothing, post),
+            Hit::Light(1) => post.minimize = true,
+            Hit::Light(_) => {
+                post.center = true;
+                if self.backdrop_pending {
+                    self.backdrop_pending = false;
+                    post.start_backdrop = true;
+                }
+            }
+            Hit::Side(i) => self.set_section(i),
+            Hit::Pop(Some(i)) => self.choose(i),
+            Hit::Pop(None) | Hit::PopOut | Hit::Scrollbar => {}
+            Hit::Ctl(id) => match id {
+                Id::Restart | Id::BannerRestart => self.close(After::Restart, post),
+                Id::Exit => self.close(After::Quit, post),
+                Id::OpenFolder => post.open_folder = true,
+                _ => {
+                    let bw = self.bw();
+                    let rc = self.row_of(id).map(|r| ctl_rect(r, &bw));
+                    match spec(id).kind {
+                        Kind::Choice(opts, _) if is_seg(id) => {
+                            if let Some(rc) = rc {
+                                self.set_choice(id, seg_index(rc, x, opts.len()));
+                            }
+                        }
+                        Kind::Choice(..) => self.open_popup(id),
+                        Kind::Accent => {
+                            if let Some(rc) = rc {
+                                self.set_choice(id, seg_index(rc, x, ACCENTS.len()));
+                            }
+                        }
+                        Kind::Toggle(_) => {
+                            if let Some(on) = self.vals.toggle(id) {
+                                self.vals.set_toggle(id, !on);
+                                persist(id, &self.vals);
+                                self.sync(false);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            },
+        }
+        self.need_frame = true;
+    }
+
+    fn end_drag(&mut self) {
+        if let Some(id) = self.drag.take() {
+            self.press[id.idx()].set(0.0);
+            self.need_frame = true;
+        }
+        self.sb_drag = None;
+    }
+
+    fn scroll_to(&mut self, t: f32, snap: bool) {
+        let t = t.clamp(0.0, self.max_scroll());
+        if snap {
+            self.scroll.snap(t);
+        } else {
+            self.scroll.set(t);
+        }
+        self.sbar.set(1.0);
+        self.need_frame = true;
+    }
+
+    fn frame(&mut self, post: &mut Post) {
+        let now = Instant::now();
+        let mut dt = now.duration_since(self.last_frame).as_secs_f32();
+        // после покоя первый шаг как обычный кадр, а не скачок
+        if dt > 0.1 {
+            dt = 1.0 / 60.0;
+        }
+        let dt = dt.clamp(0.001, 0.05);
+        self.last_frame = now;
+        for sp in self.springs_mut() {
+            sp.step(dt);
+        }
+        if self.closing && (self.op.value <= 0.01 || self.op.settled()) {
+            post.destroy = true;
+            return;
+        }
+        if self.popup.map(|p| p.closing).unwrap_or(false) && (self.pop.value <= 0.02 || self.pop.settled()) {
+            self.popup = None;
+            self.pop.snap(0.0);
+        }
+        // захват фона: когда окно появилось (или его уже двигают)
+        if self.backdrop_pending && (self.in_move || (self.op.settled() && self.sc.settled())) {
+            self.backdrop_pending = false;
+            post.start_backdrop = true;
+        }
+        // полоса прокрутки гаснет после паузы (одноразовый таймер, кадров в покое нет)
+        if self.sbar.target > 0.5 && !self.sbar_timer && self.scroll.settled() && self.sb_drag.is_none() && self.hover != Some(Hit::Scrollbar) {
+            unsafe {
+                SetTimer(Some(self.hwnd), T_SBAR, 900, None);
+            }
+            self.sbar_timer = true;
+        }
+        self.pull_backdrop();
+        self.need_frame = false;
+        self.backdrop_fresh = false;
+        if !self.render(true) {
+            post.destroy = true;
+        }
+    }
+
+    fn pull_backdrop(&mut self) {
+        let wr = window_rect(self.hwnd);
+        let moved = (wr.left, wr.top) != self.last_pos;
+        self.last_pos = (wr.left, wr.top);
+        let Some(res) = self.res.as_mut() else { return };
+        let Some(gl) = res.glass.as_ref() else { return };
+        if let Some(b) = res.backdrop.as_mut() {
+            if self.backdrop_fresh || moved {
+                b.pull(&res.g, gl, wr.left, wr.top);
+            }
+        } else if moved && self.bg_wallpaper && !self.backdrop_pending {
+            // обои: вырезаем область под новым местом окна
+            gl.backdrop_from_wallpaper(&res.g, self.mon, wr);
+        }
+    }
+
+    // ---------------- отрисовка ----------------
+
+    /// Нарисовать кадр. present=false: только в буфер (для превью в тестах). false: отрисовка сломалась.
+    fn render(&self, present: bool) -> bool {
+        let Some(res) = self.res.as_ref() else { return true };
+        let s = self.s;
+        let k = self.sc.value;
+        let op = self.op.value.clamp(0.0, 1.0);
+        let (cw, ch) = (res.g.w as f32, res.g.h as f32);
+        let (cx, cy) = (cw / 2.0, ch / 2.0);
+        let sk = s * k;
+        res.g.clear();
+        if let (Some(gl), true) = (&res.glass, op > 0.003) {
+            let mouse = self.mouse.map(|(x, y)| [cx + (x - PW / 2.0) * sk, cy + (y - PH / 2.0) * sk]).unwrap_or([-1.0, -1.0]);
+            let p = DockParams {
+                view_size: [cw, ch],
+                panel_center: [cx, cy],
+                panel_half: [PW / 2.0 * sk, PH / 2.0 * sk],
+                radius: RADIUS * sk,
+                liquid: LIQUID,
+                time: 0.0,
+                dpi: s,
+                mouse,
+                opacity: op,
+                ..Default::default()
+            };
+            gl.draw(&res.g, &p);
+        }
+        let d = &res.g.d2d;
+        let r = unsafe {
+            d.BeginDraw();
+            d.SetTransform(&Matrix3x2::identity());
+            if op > 0.003 {
+                let base = xform(sk, cx - PW / 2.0 * sk, cy - PH / 2.0 * sk);
+                d.SetTransform(&base);
+                let layered = op < 0.999;
+                if layered {
+                    let lp = D2D1_LAYER_PARAMETERS1 {
+                        contentBounds: rect(-1e6, -1e6, 1e6, 1e6),
+                        geometricMask: ManuallyDrop::new(None),
+                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        maskTransform: Matrix3x2::identity(),
+                        opacity: op,
+                        opacityBrush: ManuallyDrop::new(None),
+                        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                    };
+                    d.PushLayer(&lp, None);
+                }
+                self.draw_body(res, sk, base);
+                if layered {
+                    d.PopLayer();
+                }
+            }
+            d.EndDraw(None, None)
+        };
+        if let Err(e) = r {
+            crate::log(&format!("настройки: EndDraw: {e}"));
+            return false;
+        }
+        if present {
+            res.g.present();
+        }
+        true
+    }
+
+    fn draw_body(&self, res: &Res, sk: f32, base: Matrix3x2) {
+        let d = &res.g.d2d;
+        let lw = 1.0 / sk.max(0.1);
+        unsafe {
+            if res.glass.is_some() {
+                // лёгкое затемнение поверх стекла: белый текст читается и на светлых обоях
+                d.FillGeometry(&res.panel, res.color(color(0.0, 0.0, 0.0, 0.14)), None);
+            } else {
+                d.FillGeometry(&res.panel, res.color(color(0.08, 0.08, 0.10, 0.94)), None);
+            }
+            d.DrawGeometry(&res.panel, res.color(white(0.10)), lw, None);
+        }
+        self.draw_sidebar(res, lw);
+        self.draw_lights(res, lw);
+
+        // заголовок раздела
+        let ca = self.content_a.value.clamp(0.0, 1.0);
+        res.text(SECTIONS[self.section], &res.f.title, rect(CL, 10.0, CR - 120.0, 42.0), white(0.95 * ca));
+
+        // контент с прокруткой: слой с маской, чтобы строки мягко уходили под шапку
+        unsafe {
+            let lp = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: rect(SIDE_R + 2.0, VIEW_TOP, PW, PH - 4.0),
+                geometricMask: ManuallyDrop::new(None),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: ca,
+                opacityBrush: ManuallyDrop::new(Some(res.fade.clone())),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            d.PushLayer(&lp, None);
+            let D2D1_LAYER_PARAMETERS1 { opacityBrush, .. } = lp;
+            drop(ManuallyDrop::into_inner(opacityBrush));
+            let dy = -self.scroll.value + (1.0 - ca) * 8.0;
+            d.SetTransform(&xform(sk, base.m31, base.m32 + dy * sk));
+            self.draw_content(res, lw);
+            d.SetTransform(&base);
+            d.PopLayer();
+        }
+        self.draw_scrollbar(res);
+        self.draw_banner(res, lw);
+        self.draw_popup(res, sk, base, lw);
+    }
+
+    fn draw_sidebar(&self, res: &Res, lw: f32) {
+        let side = rect(8.0, 8.0, SIDE_R, PH - 8.0);
+        res.fill_rr(side, 16.0, white(0.045));
+        res.rim_rr(side, 16.0, 0.75, lw);
+
+        // выбранный пункт: пилюля цвета акцента переезжает пружиной (у неактивного окна серая)
+        let y = self.side_y.value;
+        let pill = rect(16.0, y, SIDE_R - 8.0, y + SIDE_ITEM_H);
+        let acc = self.accent();
+        let fill = if self.active { rgb((acc.0 * 0.82, acc.1 * 0.82, acc.2 * 0.82), 0.92) } else { white(0.10) };
+        res.fill_rr(pill, 9.0, fill);
+        res.sheen_rr(pill, 9.0, 0.35);
+        res.rim_rr(pill, 9.0, 0.6, lw);
+        for (pos, &sec) in SIDEBAR.iter().enumerate() {
+            let rc = side_item(pos);
+            let h = self.side_hover[sec].value;
+            if sec != self.section && h > 0.003 {
+                res.fill_rr(rc, 9.0, white(0.05 * h));
+            }
+            // цветной значок как в настройках macOS
+            let cy = (rc.top + rc.bottom) / 2.0;
+            let badge = rect(rc.left + 8.0, cy - 10.0, rc.left + 28.0, cy + 10.0);
+            res.fill_rr(badge, 6.0, rgb(SECTION_TINT[sec], 1.0));
+            res.sheen_rr(badge, 6.0, 0.9);
+            res.glyph(SECTION_GLYPH[sec], &res.f.badge, badge, white(0.97));
+            let ta = if sec == self.section { 0.98 } else { 0.86 };
+            res.text(SECTIONS[sec], &res.f.text, rect(rc.left + 38.0, rc.top, rc.right - 6.0, rc.bottom), white(ta));
+        }
+        res.text(&format!("AquaShell {VERSION}"), &res.f.small, rect(24.0, PH - 40.0, SIDE_R - 8.0, PH - 20.0), white(0.40));
+    }
+
+    /// Светофор как в macOS: кружки 12 px с лёгким градиентом и тонким ободком; при наведении на группу
+    /// внутри тёмные значки; нажатый темнеет; у неактивного окна все три серые.
+    fn draw_lights(&self, res: &Res, lw: f32) {
+        let d = &res.g.d2d;
+        let hv = self.lights.value.clamp(0.0, 1.0);
+        let lit = if self.active { 1.0 } else { hv };
+        for (i, &(_, rimc, glyphc)) in LIGHT_COLORS.iter().enumerate() {
+            let (cx, cy) = light_center(i);
+            let e = D2D1_ELLIPSE { point: Vector2 { x: cx, y: cy }, radiusX: LIGHT_R, radiusY: LIGHT_R };
+            unsafe {
+                if lit < 0.999 {
+                    d.FillEllipse(&e, res.color(color(0.30, 0.30, 0.32, 1.0)));
+                }
+                if lit > 0.001 {
+                    let b = &res.lights[i];
+                    b.SetStartPoint(Vector2 { x: 0.0, y: cy - LIGHT_R });
+                    b.SetEndPoint(Vector2 { x: 0.0, y: cy + LIGHT_R });
+                    b.SetOpacity(lit);
+                    d.FillEllipse(&e, b);
+                }
+                // тонкий тёмный ободок внутри круга (1 физический пиксель)
+                let er = D2D1_ELLIPSE { point: e.point, radiusX: LIGHT_R - lw / 2.0, radiusY: LIGHT_R - lw / 2.0 };
+                let rc = mix(color(0.0, 0.0, 0.0, 0.28), rgb(rimc, 0.95), lit);
+                d.DrawEllipse(&er, res.color(rc), lw, None);
+            }
+            let pressed = self.pressed == Some(Hit::Light(i)) && self.hover == Some(Hit::Light(i));
+            if pressed {
+                res.circle(cx, cy, LIGHT_R, color(0.0, 0.0, 0.0, 0.24));
+            }
+            if hv > 0.01 {
+                let gc = rgb(glyphc, 0.92 * hv);
+                match i {
+                    0 => {
+                        let a = 2.3;
+                        res.rline(cx - a, cy - a, cx + a, cy + a, gc, 1.15);
+                        res.rline(cx - a, cy + a, cx + a, cy - a, gc, 1.15);
+                    }
+                    1 => res.rline(cx - 2.9, cy, cx + 2.9, cy, gc, 1.3),
+                    _ => {
+                        // две диагональные стрелки-треугольника: к левому верхнему и правому нижнему углу
+                        let (a, b) = (2.9, 0.55);
+                        res.fill_poly(&[(cx - a, cy - a), (cx + b, cy - a), (cx - a, cy + b)], gc);
+                        res.fill_poly(&[(cx + a, cy + a), (cx - b, cy + a), (cx + a, cy - b)], gc);
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_content(&self, res: &Res, lw: f32) {
+        let lay = &self.lay;
+        for &(y0, y1) in &lay.groups {
+            let rc = rect(CL, y0, CR, y1);
+            res.fill_rr(rc, 12.0, white(0.055));
+            res.rim_rr(rc, 12.0, 0.55, lw);
+        }
+        for &(y, t) in &lay.heads {
+            res.text(t, &res.f.small_b, rect(CL + 4.0, y, CR, y + 22.0), white(0.55));
+        }
+        for &(y, t) in &lay.notes {
+            res.text(t, &res.f.small, rect(CL + 4.0, y, CR, y + 16.0), white(0.50));
+        }
+        let bw = res.bw;
+        // строки за пределами видимой области не рисуем
+        let (vis0, vis1) = (self.scroll.value - 20.0, self.scroll.value + PH + 20.0);
+        for row in &lay.rows {
+            let bottom = row.y + row.h;
+            if bottom < vis0 || row.y > vis1 {
+                continue;
+            }
+            // разделитель, если строка не последняя в карточке
+            if !lay.groups.iter().any(|&(_, y1)| (y1 - bottom).abs() < 0.5) {
+                let yy = bottom - lw / 2.0;
+                res.line(CL + PADX, yy, CR, yy, white(0.075), lw);
+            }
+            let am = row.ctl.id().map(|id| 0.35 + 0.65 * self.en[id.idx()].value.clamp(0.0, 1.0)).unwrap_or(1.0);
+            let crc = ctl_rect(row, &bw);
+            let label_r = match row.ctl {
+                Ctl::Slider(_) => crc.left - 16.0,
+                _ => crc.left - 12.0,
+            };
+            let caption = match row.ctl {
+                Ctl::Accent(id) => Some(ACCENTS[self.vals.choice(id).min(ACCENTS.len() - 1)].1),
+                _ => row.caption,
+            };
+            if let Some(cap) = caption {
+                res.text(row.label, &res.f.text, rect(CL + PADX, row.y + 9.0, label_r, row.y + 29.0), white(0.92 * am));
+                res.text(cap, &res.f.small, rect(CL + PADX, row.y + 28.0, label_r, row.y + 46.0), white(0.55 * am));
+            } else {
+                res.text(row.label, &res.f.text, rect(CL + PADX, row.y, label_r, bottom), white(0.92 * am));
+            }
+            match row.ctl {
+                Ctl::Toggle(id) => self.draw_toggle(res, crc, id, am, lw),
+                Ctl::Slider(id) => self.draw_slider(res, crc, id, am, lw),
+                Ctl::Seg(id) => self.draw_seg(res, crc, id, am, lw),
+                Ctl::Drop(id) => self.draw_drop(res, crc, id, am, lw),
+                Ctl::Accent(id) => self.draw_accent(res, crc, id, lw),
+                Ctl::Button(id, label, tone) => self.draw_button(res, crc, id, label, tone, lw),
+                Ctl::Link(id, label) => {
+                    let h = self.hov[id.idx()].value.clamp(0.0, 1.0);
+                    let acc = self.accent();
+                    let c = mix(rgb(acc, 1.0), rgb(lighten(acc, 0.3), 1.0), h);
+                    res.text(label, &res.f.text_r, crc, c);
+                    if h > 0.01 {
+                        let y = crc.bottom - 2.0;
+                        res.line(crc.left + 1.0, y, crc.right, y, rgb(lighten(acc, 0.3), h), lw);
+                    }
+                }
+                Ctl::Value(v) => res.text(v, &res.f.text_r, crc, white(0.55)),
+            }
+        }
+    }
+
+    fn draw_toggle(&self, res: &Res, rc: D2D_RECT_F, id: Id, am: f32, lw: f32) {
+        let i = id.idx();
+        let k = self.knob[i].value;
+        let h = self.hov[i].value.clamp(0.0, 1.0) * am;
+        let p = self.press[i].value.clamp(0.0, 1.2);
+        let acc = lighten(self.accent(), 0.05 * h);
+        let off = white((0.15 + 0.06 * h) * am);
+        let on = rgb(acc, lerp(0.45, 1.0, am));
+        res.fill_rr(rc, 10.0, mix(off, on, k));
+        res.rim_rr(rc, 10.0, (0.5 * (1.0 - k.clamp(0.0, 1.0)) + 0.25) * am, lw);
+        // ручка: при нажатии вытягивается, как в iOS/macOS
+        let kw = 16.0 + 5.0 * p;
+        let left = lerp(rc.left + 2.0, rc.right - 2.0 - kw, k);
+        let cy = (rc.top + rc.bottom) / 2.0;
+        let knob = rect(left, cy - 8.0, left + kw, cy + 8.0);
+        res.fill_rr(rect(knob.left - 0.5, knob.top + 0.2, knob.right + 0.5, knob.bottom + 1.3), 8.5, color(0.0, 0.0, 0.0, 0.22 * am));
+        res.fill_rr(knob, 8.0, white(lerp(0.55, 1.0, am)));
+    }
+
+    fn draw_slider(&self, res: &Res, rc: D2D_RECT_F, id: Id, am: f32, lw: f32) {
+        let i = id.idx();
+        let t = self.slide[i].value.clamp(0.0, 1.0);
+        let h = self.hov[i].value.clamp(0.0, 1.0) * am;
+        let p = self.press[i].value.clamp(0.0, 1.2);
+        let cy = (rc.top + rc.bottom) / 2.0;
+        let x = lerp(rc.left, rc.right, t);
+        res.fill_rr(rc, 2.0, white((0.16 + 0.04 * h) * am));
+        if x > rc.left + 0.5 {
+            res.fill_rr(rect(rc.left, rc.top, x, rc.bottom), 2.0, rgb(self.accent(), am));
+        }
+        // ручка: в покое белая, при перетаскивании становится стеклянной линзой
+        let kw = 20.0 + 10.0 * p;
+        let kh = 20.0 + 2.0 * p - 2.0 * (1.0 - h) * (1.0 - p.min(1.0));
+        let knob = rect(x - kw / 2.0, cy - kh / 2.0, x + kw / 2.0, cy + kh / 2.0);
+        let r = kh / 2.0;
+        res.fill_rr(rect(knob.left - 0.5, knob.top + 0.4, knob.right + 0.5, knob.bottom + 1.6), r + 0.5, color(0.0, 0.0, 0.0, 0.20 * am));
+        let pa = p.min(1.0);
+        res.fill_rr(knob, r, white(lerp(1.0, 0.30, pa) * lerp(0.55, 1.0, am)));
+        if pa > 0.01 {
+            res.sheen_rr(knob, r, 0.9 * pa);
+            res.rim_rr(knob, r, 1.0 * pa, lw * 1.5);
+        }
+        let val = self.vals.slider_text(id);
+        res.text(&val, &res.f.text_r, rect(rc.right + 8.0, cy - 10.0, rc.right + VAL_W, cy + 10.0), white(0.70 * am));
+    }
+
+    fn draw_seg(&self, res: &Res, rc: D2D_RECT_F, id: Id, am: f32, lw: f32) {
+        let i = id.idx();
+        let Kind::Choice(opts, _) = spec(id).kind else { return };
+        let n = opts.len() as f32;
+        let sw = (rc.right - rc.left) / n;
+        let r = (rc.bottom - rc.top) / 2.0;
+        res.fill_rr(rc, r, color(0.0, 0.0, 0.0, 0.16));
+        res.rim_rr(rc, r, 0.35 * am, lw);
+        let p = self.press[i].value.clamp(0.0, 1.2);
+        let sx = rc.left + self.knob[i].value * sw;
+        let inset = 2.0 + 0.8 * p;
+        let pill = rect(sx + inset, rc.top + inset, sx + sw - inset, rc.bottom - inset);
+        let pr = r - inset;
+        res.fill_rr(rect(pill.left, pill.top + 0.8, pill.right, pill.bottom + 1.2), pr, color(0.0, 0.0, 0.0, 0.18 * am));
+        res.fill_rr(pill, pr, white(0.20 * am));
+        res.sheen_rr(pill, pr, 0.6 * am);
+        res.rim_rr(pill, pr, 0.9 * am, lw);
+        let hov_seg = match (self.hover, self.mouse) {
+            (Some(Hit::Ctl(h)), Some((mx, _))) if h == id => Some(seg_index(rc, mx, opts.len())),
+            _ => None,
+        };
+        for (k, o) in opts.iter().enumerate() {
+            let sel = k == self.vals.choice(id);
+            let a = if sel { 0.96 } else if hov_seg == Some(k) { 0.85 } else { 0.62 };
+            let x0 = rc.left + k as f32 * sw;
+            res.text(o.short, &res.f.seg, rect(x0, rc.top, x0 + sw, rc.bottom), white(a * am));
+        }
+    }
+
+    /// Выпадающий список: капсула со значением и двойной стрелкой справа.
+    fn draw_drop(&self, res: &Res, rc: D2D_RECT_F, id: Id, am: f32, lw: f32) {
+        let i = id.idx();
+        let Kind::Choice(opts, _) = spec(id).kind else { return };
+        let h = self.hov[i].value.clamp(0.0, 1.0) * am;
+        let p = self.press[i].value.clamp(0.0, 1.2);
+        let open = self.popup.map(|pp| pp.id == id && !pp.closing).unwrap_or(false);
+        let rc = inflate(rc, -0.8 * p, -0.6 * p);
+        let r = (rc.bottom - rc.top) / 2.0;
+        res.fill_rr(rect(rc.left, rc.top + 0.6, rc.right, rc.bottom + 1.0), r, color(0.0, 0.0, 0.0, 0.14 * am));
+        res.fill_rr(rc, r, white((0.11 + 0.06 * h + if open { 0.05 } else { 0.0 }) * am));
+        res.sheen_rr(rc, r, 0.45 * am);
+        res.rim_rr(rc, r, 0.7 * am, lw);
+        let sel = opts[self.vals.choice(id).min(opts.len() - 1)];
+        res.text(sel.short, &res.f.text, rect(rc.left + 12.0, rc.top, rc.right - 24.0, rc.bottom), white(0.92 * am));
+        // двойная стрелка (вверх и вниз)
+        let cx = rc.right - 14.0;
+        let cy = (rc.top + rc.bottom) / 2.0;
+        let c = white(0.78 * am);
+        res.polyline(&[(cx - 3.0, cy - 1.8), (cx, cy - 4.6), (cx + 3.0, cy - 1.8)], c, 1.3);
+        res.polyline(&[(cx - 3.0, cy + 1.8), (cx, cy + 4.6), (cx + 3.0, cy + 1.8)], c, 1.3);
+    }
+
+    /// Кружки цвета акцента; выбранный в белом кольце (кольцо переезжает пружиной).
+    fn draw_accent(&self, res: &Res, rc: D2D_RECT_F, id: Id, lw: f32) {
+        let hov_i = match (self.hover, self.mouse) {
+            (Some(Hit::Ctl(h)), Some((mx, _))) if h == id => Some(seg_index(rc, mx, ACCENTS.len())),
+            _ => None,
+        };
+        for (k, a) in ACCENTS.iter().enumerate() {
+            let (cx, cy) = accent_center(rc, k);
+            let r = ACC_R + if hov_i == Some(k) { 0.8 } else { 0.0 };
+            if k == 0 {
+                // разноцветный: клинья всех цветов
+                let n = RAINBOW.len();
+                let step = std::f32::consts::TAU / n as f32;
+                for (j, c) in RAINBOW.iter().enumerate() {
+                    let a0 = -std::f32::consts::FRAC_PI_2 + j as f32 * step;
+                    res.wedge(cx, cy, r, a0 - 0.01, a0 + step + 0.01, rgb(*c, 1.0));
+                }
+            } else {
+                res.circle(cx, cy, r, rgb(a.2, 1.0));
+            }
+            // объём: светлее сверху, тонкий тёмный ободок
+            unsafe {
+                let e = D2D1_ELLIPSE { point: Vector2 { x: cx, y: cy }, radiusX: r, radiusY: r };
+                res.rim.SetStartPoint(Vector2 { x: 0.0, y: cy - r });
+                res.rim.SetEndPoint(Vector2 { x: 0.0, y: cy + r });
+                res.rim.SetOpacity(0.7);
+                res.g.d2d.FillEllipse(&e, &res.rim);
+            }
+            res.ring(cx, cy, r - lw / 2.0, color(0.0, 0.0, 0.0, 0.25), lw);
+        }
+        // кольцо выбранного
+        let t = self.knob[id.idx()].value.clamp(0.0, (ACCENTS.len() - 1) as f32);
+        let (x0, cy) = accent_center(rc, 0);
+        res.ring(x0 + t * ACC_STEP, cy, ACC_R + 3.2, white(0.95), 1.8);
+    }
+
+    fn draw_button(&self, res: &Res, rc: D2D_RECT_F, id: Id, label: &str, tone: Tone, lw: f32) {
+        let i = id.idx();
+        let h = self.hov[i].value.clamp(0.0, 1.0);
+        let p = self.press[i].value.clamp(0.0, 1.2);
+        let rc = inflate(rc, -1.6 * p, -1.0 * p);
+        let r = (rc.bottom - rc.top) / 2.0;
+        let (fill, text) = match tone {
+            Tone::Plain => (white(0.11 + 0.07 * h), white(0.92)),
+            Tone::Danger => (rgb(RED, 0.16 + 0.10 * h), rgb((1.0, 0.42, 0.38), 1.0)),
+        };
+        res.fill_rr(rc, r, fill);
+        res.sheen_rr(rc, r, 0.45);
+        res.rim_rr(rc, r, 0.7, lw);
+        res.text(label, &res.f.btn, rc, text);
+    }
+
+    fn draw_scrollbar(&self, res: &Res) {
+        let a = self.sbar.value.clamp(0.0, 1.0);
+        if a < 0.01 {
+            return;
+        }
+        let Some((tr, y, h)) = self.sb_geom() else { return };
+        let wide = self.hover == Some(Hit::Scrollbar) || self.sb_drag.is_some();
+        let w = if wide { 7.0 } else { 5.0 };
+        let x1 = tr.right - 1.0;
+        if wide {
+            res.fill_rr(rect(x1 - w - 1.0, tr.top, x1 + 1.0, tr.bottom), (w + 2.0) / 2.0, white(0.06 * a));
+        }
+        res.fill_rr(rect(x1 - w, y, x1, y + h), w / 2.0, white((if self.sb_drag.is_some() { 0.55 } else { 0.38 }) * a));
+    }
+
+    fn draw_banner(&self, res: &Res, lw: f32) {
+        let a = self.banner.value.clamp(0.0, 1.0);
+        if a < 0.01 {
+            return;
+        }
+        let b0 = self.banner_rect();
+        let dy = (1.0 - a) * 14.0;
+        let b = rect(b0.left, b0.top + dy, b0.right, b0.bottom + dy);
+        let r = BANNER_H / 2.0;
+        res.shadow_rr(b, r, a, 6, 3.0);
+        res.fill_rr(b, r, color(0.07, 0.07, 0.09, 0.82 * a));
+        res.sheen_rr(b, r, 0.35 * a);
+        res.rim_rr(b, r, 0.9 * a, lw);
+        let cy = (b.top + b.bottom) / 2.0;
+        res.glyph(0xE72C, &res.f.icon, rect(b.left + 12.0, cy - 9.0, b.left + 30.0, cy + 9.0), white(0.70 * a));
+        res.text(BANNER_TEXT, &res.f.text, rect(b.left + 38.0, b.top, b.left + 38.0 + res.banner_tw + 4.0, b.bottom), white(0.92 * a));
+        let br = banner_button(b, &res.bw);
+        let i = Id::BannerRestart.idx();
+        let h = self.hov[i].value.clamp(0.0, 1.0);
+        let p = self.press[i].value.clamp(0.0, 1.2);
+        let br = inflate(br, -1.6 * p, -1.0 * p);
+        let rr = (br.bottom - br.top) / 2.0;
+        res.fill_rr(br, rr, rgb(lighten(self.accent(), 0.06 * h), a));
+        res.sheen_rr(br, rr, 0.4 * a);
+        res.text("Перезапустить", &res.f.btn, br, white(a));
+    }
+
+    /// Стеклянное меню выпадающего списка: вырастает из капсулы, выбранный пункт с галочкой.
+    fn draw_popup(&self, res: &Res, sk: f32, base: Matrix3x2, lw: f32) {
+        let Some(p) = self.popup else { return };
+        let a = self.pop.value.clamp(0.0, 1.0);
+        if a < 0.01 {
+            return;
+        }
+        let Kind::Choice(opts, _) = spec(p.id).kind else { return };
+        let d = &res.g.d2d;
+        let k = lerp(0.94, 1.0, a);
+        let m = Matrix3x2 { m11: sk * k, m12: 0.0, m21: 0.0, m22: sk * k, m31: base.m31 + sk * p.anchor.0 * (1.0 - k), m32: base.m32 + sk * p.anchor.1 * (1.0 - k) };
+        unsafe {
+            d.SetTransform(&m);
+            let lp = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: rect(-1e6, -1e6, 1e6, 1e6),
+                geometricMask: ManuallyDrop::new(None),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: a,
+                opacityBrush: ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            d.PushLayer(&lp, None);
+        }
+        let rc = p.rc;
+        res.shadow_rr(rc, POP_R, 1.4, 8, 5.0);
+        // стекло: тёмное полупрозрачное с бликом сверху и светлой кромкой
+        res.fill_rr(rc, POP_R, color(0.11, 0.11, 0.13, 0.90));
+        res.fill_rr(rc, POP_R, white(0.06));
+        res.sheen_rr(rc, POP_R, 0.30);
+        res.rim_rr(rc, POP_R, 1.0, lw);
+        let ha = self.pop_hl_a.value.clamp(0.0, 1.0);
+        if ha > 0.01 {
+            let y = self.pop_hl_y.value;
+            let hl = rect(rc.left + POP_PAD, y, rc.right - POP_PAD, y + POP_ITEM_H);
+            res.fill_rr(hl, 6.0, rgb(self.accent(), 0.95 * ha));
+            res.sheen_rr(hl, 6.0, 0.25 * ha);
+        }
+        let sel = self.vals.choice(p.id);
+        for (i, o) in opts.iter().enumerate() {
+            let y = p.item_top(i);
+            let lit = p.hover == Some(i);
+            if i == sel {
+                let cx = rc.left + POP_PAD + POP_CHECK_W / 2.0;
+                let cy = y + POP_ITEM_H / 2.0;
+                res.polyline(&[(cx - 4.0, cy + 0.2), (cx - 1.2, cy + 3.0), (cx + 4.2, cy - 3.4)], white(0.95), 1.6);
+            }
+            let tx = rc.left + POP_PAD + POP_CHECK_W;
+            res.text(o.menu, &res.f.text, rect(tx, y, rc.right - POP_PAD - 8.0, y + POP_ITEM_H), white(if lit { 1.0 } else { 0.90 }));
+        }
+        unsafe {
+            d.PopLayer();
+            d.SetTransform(&base);
+        }
+    }
+
+    // ---------------- сообщения ----------------
+
+    fn on_message(&mut self, msg: u32, wp: WPARAM, lp: LPARAM, post: &mut Post) -> Option<LRESULT> {
+        let client = || ((lp.0 & 0xFFFF) as u16 as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32);
+        match msg {
+            WM_MOUSEMOVE => {
+                let (x, y) = client();
+                let (lx, ly) = self.to_logical(x, y);
+                self.mouse = Some((lx, ly));
+                if !self.tracking {
+                    let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
+                    unsafe {
+                        let _ = TrackMouseEvent(&mut tme);
+                    }
+                    self.tracking = true;
+                }
+                if self.closing {
+                    return Some(LRESULT(0));
+                }
+                if let Some((y0, s0)) = self.sb_drag {
+                    if let Some((tr, _, h)) = self.sb_geom() {
+                        let span = (tr.bottom - tr.top - h).max(1.0);
+                        let t = s0 + (ly - y0) / span * self.max_scroll();
+                        self.scroll_to(t, true);
+                    }
+                } else if let Some(id) = self.drag {
+                    self.drag_slider(id, lx);
+                } else {
+                    let h = self.hit(lx, ly);
+                    self.set_hover(h);
+                    let in_lights = !self.popup_open() && inside(lights_zone(), lx, ly);
+                    self.lights.set(if in_lights { 1.0 } else { 0.0 });
+                }
+                self.need_frame = true;
+                Some(LRESULT(0))
+            }
+            WM_MOUSELEAVE => {
+                self.tracking = false;
+                if self.drag.is_none() && self.sb_drag.is_none() {
+                    self.mouse = None;
+                    self.set_hover(None);
+                    self.lights.set(0.0);
+                }
+                self.need_frame = true;
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONDOWN => {
+                if self.closing {
+                    return Some(LRESULT(0));
+                }
+                let (x, y) = client();
+                let (lx, ly) = self.to_logical(x, y);
+                let h = self.hit(lx, ly);
+                self.need_frame = true;
+                if self.popup_open() {
+                    // меню открыто: щелчок по пункту выбирает (на отпускании), мимо закрывает
+                    match h {
+                        Some(Hit::Pop(Some(_))) => {
+                            self.pressed = h;
+                            post.capture = Some(true);
+                        }
+                        Some(Hit::Pop(None)) => {}
+                        _ => {
+                            self.close_popup();
+                            self.pressed = None;
+                        }
+                    }
+                    return Some(LRESULT(0));
+                }
+                self.pressed = h;
+                match h {
+                    Some(Hit::Scrollbar) => {
+                        if let Some((tr, ty, th)) = self.sb_geom() {
+                            if !(ty..ty + th).contains(&ly) {
+                                // щелчок по дорожке: бегунок центром под курсор
+                                let span = (tr.bottom - tr.top - th).max(1.0);
+                                let t = ((ly - tr.top - th / 2.0) / span).clamp(0.0, 1.0) * self.max_scroll();
+                                self.scroll_to(t, false);
+                                self.sb_drag = Some((ly, t));
+                            } else {
+                                self.sb_drag = Some((ly, self.scroll.value));
+                            }
+                        }
+                    }
+                    Some(Hit::Ctl(id)) if self.vals.enabled(id) => {
+                        self.press[id.idx()].set(1.0);
+                        if matches!(spec(id).kind, Kind::Slider { .. }) {
+                            self.drag = Some(id);
+                            self.drag_slider(id, lx);
+                        }
+                    }
+                    _ => {}
+                }
+                post.capture = Some(true);
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = client();
+                let (lx, ly) = self.to_logical(x, y);
+                post.capture = Some(false);
+                if self.sb_drag.is_some() || self.drag.is_some() {
+                    self.end_drag();
+                } else if let Some(p) = self.pressed {
+                    if let Hit::Ctl(id) = p {
+                        self.press[id.idx()].set(0.0);
+                    }
+                    if !self.closing && self.hit(lx, ly) == Some(p) {
+                        let ok = match p {
+                            Hit::Ctl(id) => self.vals.enabled(id),
+                            _ => true,
+                        };
+                        if ok {
+                            self.activate(p, lx, post);
+                        }
+                    }
+                }
+                self.pressed = None;
+                // после отпускания подсветка по текущему месту
+                if !self.closing {
+                    let h = self.hit(lx, ly);
+                    self.set_hover(h);
+                }
+                self.need_frame = true;
+                Some(LRESULT(0))
+            }
+            WM_CAPTURECHANGED => {
+                if lp.0 != self.hwnd.0 as isize {
+                    self.end_drag();
+                    if let Some(Hit::Ctl(id)) = self.pressed.take() {
+                        self.press[id.idx()].set(0.0);
+                    }
+                    self.need_frame = true;
+                }
+                Some(LRESULT(0))
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as f32;
+                if self.popup_open() {
+                    self.close_popup();
+                }
+                if self.max_scroll() > 0.0 {
+                    let t = self.scroll.target - delta / 120.0 * 56.0;
+                    self.scroll_to(t, false);
+                }
+                Some(LRESULT(0))
+            }
+            WM_KEYDOWN => {
+                let vk = wp.0 as u16;
+                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                if let Some(p) = self.popup.filter(|p| !p.closing) {
+                    // клавиатура в открытом меню
+                    let cur = p.hover.unwrap_or(self.vals.choice(p.id));
+                    if vk == VK_ESCAPE.0 {
+                        self.close_popup();
+                    } else if vk == VK_UP.0 || vk == VK_DOWN.0 {
+                        let n = if vk == VK_UP.0 { cur.saturating_sub(1) } else { (cur + 1).min(p.n - 1) };
+                        self.set_hover(Some(Hit::Pop(Some(n))));
+                    } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
+                        self.choose(cur);
+                    }
+                    self.need_frame = true;
+                    return Some(LRESULT(0));
+                }
+                let page = PH - VIEW_TOP - 60.0;
+                if vk == VK_ESCAPE.0 || (ctrl && vk == b'W' as u16) {
+                    self.close(After::Nothing, post);
+                } else if vk == VK_UP.0 || (ctrl && vk == VK_TAB.0 && unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0) {
+                    let pos = side_pos(self.section);
+                    self.set_section(SIDEBAR[(pos + N_SEC - 1) % N_SEC]);
+                } else if vk == VK_DOWN.0 || (ctrl && vk == VK_TAB.0) {
+                    let pos = side_pos(self.section);
+                    self.set_section(SIDEBAR[(pos + 1) % N_SEC]);
+                } else if vk == VK_NEXT.0 {
+                    let t = self.scroll.target + page;
+                    self.scroll_to(t, false);
+                } else if vk == VK_PRIOR.0 {
+                    let t = self.scroll.target - page;
+                    self.scroll_to(t, false);
+                } else if vk == VK_HOME.0 {
+                    self.scroll_to(0.0, false);
+                } else if vk == VK_END.0 {
+                    let t = self.max_scroll();
+                    self.scroll_to(t, false);
+                }
+                Some(LRESULT(0))
+            }
+            WM_NCHITTEST => {
+                if self.closing || self.popup_open() {
+                    // при открытом меню шапка не таскает окно: щелчок должен закрыть меню
+                    return Some(LRESULT(HTCLIENT as isize));
+                }
+                let mut pt = POINT { x: client().0, y: client().1 };
+                unsafe {
+                    let _ = ScreenToClient(self.hwnd, &mut pt);
+                }
+                let (lx, ly) = self.to_logical(pt.x, pt.y);
+                let code = if is_caption(lx, ly) { HTCAPTION } else { HTCLIENT };
+                Some(LRESULT(code as isize))
+            }
+            WM_SETCURSOR => {
+                if (lp.0 & 0xFFFF) as u32 == HTCLIENT {
+                    let id = if matches!(self.hover, Some(Hit::Ctl(Id::OpenFolder))) { IDC_HAND } else { IDC_ARROW };
+                    unsafe {
+                        if let Ok(c) = LoadCursorW(None, id) {
+                            let _ = SetCursor(Some(c));
+                        }
+                    }
+                    return Some(LRESULT(1));
+                }
+                None
+            }
+            WM_ACTIVATE => {
+                self.active = (wp.0 & 0xFFFF) as u32 != WA_INACTIVE;
+                if !self.active {
+                    self.close_popup();
+                }
+                self.need_frame = true;
+                None
+            }
+            WM_SIZE => {
+                if wp.0 as u32 == SIZE_MINIMIZED {
+                    self.minimized = true;
+                    self.close_popup();
+                } else if self.minimized {
+                    self.minimized = false;
+                    self.need_frame = true;
+                }
+                None
+            }
+            WM_ENTERSIZEMOVE => {
+                self.in_move = true;
+                if self.backdrop_pending {
+                    self.backdrop_pending = false;
+                    post.start_backdrop = true;
+                }
+                if let Some(b) = self.res.as_ref().and_then(|r| r.backdrop.as_ref()) {
+                    b.set_fps(DRAG_FPS);
+                }
+                unsafe {
+                    SetTimer(Some(self.hwnd), T_DRAG, 15, None);
+                }
+                None
+            }
+            WM_EXITSIZEMOVE => {
+                self.in_move = false;
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), T_DRAG);
+                }
+                if let Some(b) = self.res.as_ref().and_then(|r| r.backdrop.as_ref()) {
+                    b.set_fps(IDLE_FPS);
+                }
+                // перетащили на другой монитор: захват и масштаб под него
+                let hm = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
+                if hm != self.hmon {
+                    post.rebuild = true;
+                }
+                self.backdrop_fresh = true;
+                self.need_frame = true;
+                None
+            }
+            WM_TIMER => {
+                if wp.0 == T_DRAG {
+                    self.backdrop_fresh = true;
+                    self.frame(post);
+                } else if wp.0 == T_SBAR {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), T_SBAR);
+                    }
+                    self.sbar_timer = false;
+                    if self.sb_drag.is_none() && self.hover != Some(Hit::Scrollbar) && self.scroll.settled() {
+                        self.sbar.set(0.0);
+                        self.need_frame = true;
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            WM_MOVE => {
+                self.backdrop_fresh = true;
+                self.need_frame = true;
+                None
+            }
+            WM_DPICHANGED => {
+                // окно уже нужного размера; после перетаскивания пересоберём под новый dpi
+                if !self.in_move {
+                    post.rebuild = true;
+                }
+                Some(LRESULT(0))
+            }
+            WM_DISPLAYCHANGE => {
+                post.rebuild = true;
+                None
+            }
+            WM_APP_BACKDROP => {
+                self.backdrop_fresh = true;
+                Some(LRESULT(0))
+            }
+            WM_SET_AUTOSTART => {
+                let on = wp.0 != 0;
+                if self.vals.on(Id::Autostart) != on {
+                    self.vals.set_toggle(Id::Autostart, on);
+                    let i = Id::Autostart.idx();
+                    // ответ пришёл сразу после открытия: ставим без анимации, как будто знали заранее
+                    if self.opened.elapsed() < Duration::from_millis(350) {
+                        self.knob[i].snap(on as i32 as f32);
+                    } else {
+                        self.knob[i].set(on as i32 as f32);
+                    }
+                    self.need_frame = true;
+                }
+                Some(LRESULT(0))
+            }
+            WM_CLOSE => {
+                self.close(After::Nothing, post);
+                Some(LRESULT(0))
+            }
+            WM_SET_KILL => {
+                post.destroy = true;
+                Some(LRESULT(0))
+            }
+            WM_ERASEBKGND => Some(LRESULT(1)),
+            WM_PAINT => {
+                unsafe {
+                    let mut ps = PAINTSTRUCT::default();
+                    let _ = BeginPaint(self.hwnd, &mut ps);
+                    let _ = EndPaint(self.hwnd, &ps);
+                }
+                self.need_frame = true;
+                Some(LRESULT(0))
+            }
+            _ => None,
+        }
+    }
+}
+
+// ---------------- окно ----------------
+
+fn register_class(hinst: HINSTANCE) -> bool {
+    if CLASS_OK.with(|c| c.get()) {
+        return true;
+    }
+    unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinst,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        if RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+            crate::log("настройки: RegisterClassExW не удался");
+            return false;
+        }
+    }
+    CLASS_OK.with(|c| c.set(true));
+    true
+}
+
+fn monitor_info(hmon: HMONITOR) -> (RECT, RECT, f32) {
+    unsafe {
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let ok = GetMonitorInfoW(hmon, &mut mi).as_bool();
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        let s = (dx as f32 / 96.0).clamp(0.5, 4.0);
+        if ok {
+            (mi.rcMonitor, mi.rcWork, s)
+        } else {
+            let r = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+            (r, r, s)
+        }
+    }
+}
+
+/// Левый верхний угол окна w x h по центру рабочей области, не вылезая за неё.
+fn centered(work: RECT, w: i32, h: i32) -> (i32, i32) {
+    let x = work.left + ((work.right - work.left) - w) / 2;
+    let y = work.top + ((work.bottom - work.top) - h) / 2;
+    (x.max(work.left), y.max(work.top))
+}
+
+/// Открыть окно настроек (если уже открыто: вывести вперёд). section: SECTION_NOTCH, SECTION_DOCK,
+/// SECTION_MENUBAR, SECTION_APPEARANCE, SECTION_GENERAL (0 и 1 как раньше: чёлка и док).
+pub fn open(hinst: HINSTANCE, section: usize) {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open_inner(hinst, section)));
+    match r {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => crate::log(&format!("настройки не открылись: {e}")),
+        Err(_) => {
+            crate::log("паника при открытии настроек");
+            kill_now();
+        }
+    }
+}
+
+fn open_inner(hinst: HINSTANCE, section: usize) -> Result<()> {
+    let t0 = Instant::now();
+    let existing = STATE.with(|c| c.try_borrow_mut().ok().map(|mut g| g.as_mut().map(|st| {
+        st.reopen(section);
+        st.hwnd
+    })));
+    match existing {
+        None => {
+            crate::log("настройки: open вызван изнутри обработчика, пропускаю");
+            return Ok(());
+        }
+        Some(Some(h)) => {
+            unsafe {
+                if IsIconic(h).as_bool() {
+                    let _ = ShowWindow(h, SW_RESTORE);
+                }
+                let _ = ShowWindow(h, SW_SHOW);
+                let _ = SetForegroundWindow(h);
+            }
+            return Ok(());
+        }
+        Some(None) => {}
+    }
+    if !register_class(hinst) {
+        return Ok(());
+    }
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let (mon, work, s) = monitor_info(hmon);
+        let (w, h) = win_size(s);
+        let (x, y) = centered(work, w, h);
+        let hwnd = CreateWindowExW(
+            WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+            CLASS,
+            w!("Настройки AquaShell"),
+            WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU,
+            x,
+            y,
+            w,
+            h,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )?;
+        let pref = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as *const _, std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32);
+        let t_win = ms_since(t0);
+        let mut times = Times::default();
+        let st = match St::new(hwnd, s, hmon, mon, section, Bg::Screen, true, &mut times) {
+            Ok(st) => st,
+            Err(e) => {
+                let _ = DestroyWindow(hwnd);
+                return Err(e);
+            }
+        };
+        // первый кадр, уже видимый, до показа окна: Windows покажет окно сразу с ним
+        let t1 = Instant::now();
+        if !st.render(true) {
+            drop(st);
+            let _ = DestroyWindow(hwnd);
+            return Ok(());
+        }
+        let t_frame = ms_since(t1);
+        STATE.with(|c| {
+            if let Ok(mut g) = c.try_borrow_mut() {
+                *g = Some(st);
+            }
+        });
+        let t1 = Instant::now();
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+        let t_show = ms_since(t1);
+        crate::log(&format!(
+            "настройки: открыто за {:.1} мс (окно {:.1}, чтение {:.1}, графика {:.1}, стекло {:.1}, фон {:.1}, кисти и шрифты {:.1}, первый кадр {:.1}, показ {:.1})",
+            ms_since(t0),
+            t_win,
+            times.load,
+            times.gfx,
+            times.glass,
+            times.bg,
+            times.res,
+            t_frame,
+            t_show
+        ));
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub fn is_open() -> bool {
+    STATE.with(|c| c.try_borrow().map(|g| g.as_ref().map(|st| !st.closing).unwrap_or(false)).unwrap_or(true))
+}
+
+/// Перечитать настройки (зовёт main.rs после crate::settings_changed): окно показывает свежие значения.
+pub fn reload_settings() {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        STATE.with(|c| match c.try_borrow_mut() {
+            Ok(mut g) => {
+                if let Some(st) = g.as_mut() {
+                    st.reload();
+                }
+            }
+            Err(_) => LOST_RELOAD.with(|l| l.set(true)),
+        })
+    }));
+    if r.is_err() {
+        crate::log("паника при перечитывании настроек");
+    }
+}
+
+/// Для общего цикла сообщений: нужны ли кадры анимации.
+pub fn wants_frames() -> bool {
+    if LOST_BACKDROP.with(|c| c.get()) || LOST_RELOAD.with(|c| c.get()) {
+        return true;
+    }
+    STATE.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|st| st.wants_frames())).unwrap_or(false))
+}
+
+/// Нарисовать кадр (вызывается из общего цикла, потом DwmFlush).
+pub fn frame() {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut post = Post::default();
+        let hwnd = STATE.with(|c| {
+            let mut g = c.try_borrow_mut().ok()?;
+            let Some(st) = g.as_mut() else {
+                // окна нет: просьбы перечитать некому выполнять
+                LOST_RELOAD.with(|l| l.set(false));
+                LOST_BACKDROP.with(|l| l.set(false));
+                return None;
+            };
+            if LOST_BACKDROP.with(|l| l.replace(false)) {
+                st.backdrop_fresh = true;
+            }
+            if LOST_RELOAD.with(|l| l.replace(false)) {
+                st.reload();
+            }
+            if st.wants_frames() {
+                st.frame(&mut post);
+            }
+            Some(st.hwnd)
+        });
+        if let Some(h) = hwnd {
+            apply(h, post);
+        }
+    }));
+    if r.is_err() {
+        crate::log("паника в кадре настроек, закрываю");
+        kill_now();
+    }
+}
+
+fn take_state() -> Option<St> {
+    STATE.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take()))
+}
+
+/// Закрыть сразу, без анимации.
+fn kill_now() {
+    if let Some(st) = take_state() {
+        let h = st.hwnd;
+        drop(st);
+        unsafe {
+            let _ = DestroyWindow(h);
+        }
+    }
+}
+
+/// Запустить захват WGC под окном. Ресурсы на это время вынимаем из состояния: Backdrop::start ждёт
+/// разрешения на захват без рамки, и Windows может прислать окну сообщения (они пройдут мимо).
+fn start_backdrop(hwnd: HWND) {
+    let taken = STATE.with(|c| {
+        let mut g = c.try_borrow_mut().ok()?;
+        let st = g.as_mut().filter(|st| st.hwnd == hwnd)?;
+        let res = st.res.take()?;
+        Some((res, st.hmon, st.mon, st.in_move))
+    });
+    let Some((mut res, hmon, mon, in_move)) = taken else { return };
+    if res.glass.is_some() && res.backdrop.is_none() {
+        let t = Instant::now();
+        match Backdrop::start(&res.g, hmon, mon, hwnd) {
+            Ok(b) => {
+                b.set_fps(if in_move { DRAG_FPS } else { IDLE_FPS });
+                res.backdrop = Some(b);
+                crate::log(&format!("настройки: захват фона запущен за {:.1} мс", ms_since(t)));
+            }
+            Err(e) => crate::log(&format!("настройки: захват фона не работает, при перемещении беру обои: {e}")),
+        }
+    }
+    let mut res = Some(res);
+    STATE.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(st) = g.as_mut().filter(|st| st.hwnd == hwnd) {
+                let r = res.take();
+                st.bg_wallpaper = r.as_ref().map(|r| r.backdrop.is_none()).unwrap_or(true);
+                st.res = r;
+                st.backdrop_fresh = true;
+                st.need_frame = true;
+            }
+        }
+    });
+    // окно успело закрыться: ресурсы просто освобождаем
+    drop(res);
+}
+
+/// Пересобрать графику под текущий монитор (другой dpi или другой экран для захвата).
+fn rebuild(hwnd: HWND) {
+    let Some(mut st) = STATE.with(|c| c.try_borrow_mut().ok().and_then(|mut g| if g.as_ref().map(|s| s.hwnd == hwnd).unwrap_or(false) { g.take() } else { None })) else {
+        return;
+    };
+    // старые D3D/DComp ресурсы освобождаем до новых: у окна может быть только одна цель композиции
+    st.res = None;
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let (mon, work, s) = monitor_info(hmon);
+    let (w, h) = win_size(s);
+    let wr = window_rect(hwnd);
+    // центр окна оставляем на месте
+    let (cx, cy) = ((wr.left + wr.right) / 2, (wr.top + wr.bottom) / 2);
+    let x = (cx - w / 2).clamp(work.left - w / 2, work.right - w / 2);
+    let y = (cy - h / 2).max(work.top - (MARGIN * s) as i32);
+    unsafe {
+        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    // окно видно: снимок экрана захватил бы его самого, поэтому до запуска захвата фон из обоев
+    let mut times = Times::default();
+    match Res::new(hwnd, s, mon, Bg::Wallpaper, &mut times) {
+        Ok(res) => {
+            st.res = Some(res);
+            st.s = s;
+            st.hmon = hmon;
+            st.mon = mon;
+            st.win_w = w;
+            st.win_h = h;
+            st.last_pos = (i32::MIN, i32::MIN);
+            st.backdrop_pending = !st.visible_mode;
+            st.bg_wallpaper = st.visible_mode;
+            st.backdrop_fresh = true;
+            st.need_frame = true;
+            STATE.with(|c| {
+                if let Ok(mut g) = c.try_borrow_mut() {
+                    *g = Some(st);
+                }
+            });
+        }
+        Err(e) => {
+            crate::log(&format!("настройки: пересборка графики не удалась: {e}"));
+            drop(st);
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+    }
+}
+
+fn apply(hwnd: HWND, post: Post) {
+    unsafe {
+        match post.capture {
+            Some(true) => {
+                let _ = SetCapture(hwnd);
+            }
+            Some(false) => {
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+            }
+            None => {}
+        }
+        if post.open_folder {
+            open_folder();
+        }
+        if post.minimize {
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        }
+        if post.start_backdrop && !post.destroy {
+            start_backdrop(hwnd);
+        }
+        if post.center {
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let (_, work, _) = monitor_info(hmon);
+            let wr = window_rect(hwnd);
+            let (x, y) = centered(work, wr.right - wr.left, wr.bottom - wr.top);
+            let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        if post.rebuild && !post.destroy {
+            rebuild(hwnd);
+        }
+        if post.destroy {
+            let st = STATE.with(|c| c.try_borrow_mut().ok().and_then(|mut g| if g.as_ref().map(|s| s.hwnd == hwnd).unwrap_or(false) { g.take() } else { None }));
+            let after = st.as_ref().map(|s| s.after).unwrap_or(After::Nothing);
+            let _ = KillTimer(Some(hwnd), T_DRAG);
+            let _ = KillTimer(Some(hwnd), T_SBAR);
+            if GetCapture() == hwnd {
+                let _ = ReleaseCapture();
+            }
+            let _ = DestroyWindow(hwnd);
+            drop(st);
+            match after {
+                After::Quit => PostQuitMessage(0),
+                After::Restart => crate::request_restart(),
+                After::Nothing => {}
+            }
+        }
+    }
+}
+
+fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    if msg == WM_DESTROY {
+        // окно уничтожили снаружи: освобождаем состояние
+        let st = STATE.with(|c| c.try_borrow_mut().ok().and_then(|mut g| if g.as_ref().map(|s| s.hwnd == hwnd).unwrap_or(false) { g.take() } else { None }));
+        drop(st);
+        return None;
+    }
+    let mut post = Post::default();
+    let res = STATE.with(|c| {
+        // повторный вход (сообщение пришло изнутри нашего же обработчика): обычная обработка
+        let Ok(mut g) = c.try_borrow_mut() else {
+            if msg == WM_APP_BACKDROP {
+                LOST_BACKDROP.with(|l| l.set(true));
+            }
+            return None;
+        };
+        match g.as_mut() {
+            Some(st) if st.hwnd == hwnd => st.on_message(msg, wp, lp, &mut post),
+            _ => None,
+        }
+    });
+    apply(hwnd, post);
+    res
+}
+
+extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(hwnd, msg, wp, lp)));
+    match r {
+        Ok(Some(res)) => res,
+        Ok(None) => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        Err(_) => {
+            crate::log("паника в обработчике настроек, закрываю");
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_SET_KILL, WPARAM(0), LPARAM(0));
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+        }
+    }
+}
+
+// ---------------- тесты ----------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::{GUID, HSTRING};
+    use windows::Win32::Graphics::Direct3D11::*;
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+
+    /// Свой временный файл настроек на поток теста.
+    fn temp_store(name: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("aquashell_settings_{name}_{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        TEST_PATH.with(|t| *t.borrow_mut() = Some(p.clone()));
+        p
+    }
+
+    fn notified() -> u32 {
+        TEST_NOTIFY.with(|n| n.get())
+    }
+
+    fn autostart_get_test() -> bool {
+        autostart_cached().unwrap_or(false)
+    }
+
+    #[test]
+    fn settings_values_defaults() {
+        let _path = temp_store("defaults");
+        let v = Values::load(&store_get, autostart_get_test());
+        use Id::*;
+        // чёлка
+        assert_eq!(v.get(NotchSize), 1.0);
+        assert_eq!(v.get(NotchHover), 250.0);
+        assert_eq!(v.get(NotchVolumeMs), 1800.0);
+        assert!(v.on(NotchVolume) && v.on(NotchWings) && v.on(NotchAllScreens) && v.on(NotchClick) && !v.on(Autostart));
+        // строка меню
+        assert!(v.on(Menubar) && v.on(MenubarAppMenus) && v.on(MenubarReserve));
+        // док
+        assert_eq!(v.get(DockSize), 42.0);
+        assert!(v.on(MagOn) && !v.mag_set);
+        assert_eq!(v.get(DockMag), 73.5);
+        assert_eq!(v.slider_text(DockMag), "74 px");
+        assert_eq!(v.choice(DockMode), 0);
+        assert_eq!(v.choice(DockHideMode), 0);
+        assert_eq!(v.choice(DockHideAnim), 0);
+        assert_eq!(v.get(DockHideDelay), 200.0);
+        assert_eq!(MIN_ANIMS[v.choice(DockMinAnim)].val, "genie");
+        assert_eq!(v.get(DockMinAnimMs), 500.0);
+        assert!(v.enabled(DockMinAnimMs));
+        assert_eq!(v.get(DockSpacing), 6.0);
+        assert_eq!(v.get(DockMargin), 6.0);
+        assert!(v.on(DockLabels) && v.on(DockBounce) && v.on(DockDots) && v.on(DockRunning));
+        assert!(v.on(DockReserve), "окна не заходят под док: теперь по умолчанию вкл");
+        assert!(v.on(DockHideTaskbar) && !v.on(DockVisible) && v.on(DockLiquid) && v.on(DockPreview));
+        assert_eq!(v.get(DockPreviewSize), 220.0);
+        assert_eq!(v.get(DockPreviewDelay), 350.0);
+        // оформление
+        assert_eq!(ACCENTS[v.choice(Accent)].0, "blue");
+        // подписи значений
+        assert_eq!(v.slider_text(NotchVolumeMs), "1,8 с");
+        assert_eq!(v.slider_text(NotchHover), "250 мс");
+        assert_eq!(v.slider_text(NotchSize), "100%");
+        // перезапуск нужен только для трёх ключей
+        let restart: Vec<&str> = ALL.iter().filter(|&&id| spec(id).restart).map(|&id| spec(id).key).collect();
+        assert_eq!(restart, vec!["notch_all_screens", "menubar", "dock_mode"]);
+        // у каждого контрола со значением свой ключ, ключи не повторяются
+        let mut keys: Vec<&str> = ALL.iter().map(|&id| spec(id).key).filter(|k| !k.is_empty()).collect();
+        let n = keys.len();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), n, "ключи повторяются");
+        assert_eq!(n, 34);
+    }
+
+    #[test]
+    fn settings_values_write_and_reload() {
+        let path = temp_store("values");
+        let n0 = notified();
+        let v = Values::load(&store_get, false);
+        let mut v2 = v;
+        use Id::*;
+        // размер значков 56: увеличение следует за ним, но не пишется, пока его не трогали
+        assert!(v2.set_slider_t(DockSize, (56.0 - 28.0) / 52.0));
+        persist(DockSize, &v2);
+        assert_eq!(store_get("dock_size").as_deref(), Some("56"));
+        assert_eq!(store_get("dock_mag"), None);
+        assert_eq!(v2.get(DockMag), 98.0);
+        // увеличение явно: 100
+        let (lo, hi, _) = v2.range(DockMag);
+        assert!(v2.set_slider_t(DockMag, (100.0 - lo) / (hi - lo)));
+        persist(DockMag, &v2);
+        assert_eq!(store_get("dock_mag").as_deref(), Some("100"));
+        // размер значков больше увеличения: увеличение подтягивается и записывается
+        v2.v[DockMag.idx()] = 60.0;
+        assert!(v2.set_slider_t(DockSize, 1.0));
+        persist(DockSize, &v2);
+        assert_eq!(store_get("dock_size").as_deref(), Some("80"));
+        assert_eq!(store_get("dock_mag").as_deref(), Some("80"));
+
+        // шаг слайдера и формат числа
+        assert!(v2.set_slider_t(NotchSize, 0.68));
+        persist(NotchSize, &v2);
+        assert_eq!(store_get("size").as_deref(), Some("1.05"));
+        assert_eq!(v2.slider_text(NotchSize), "105%");
+        assert!(v2.set_slider_t(NotchVolumeMs, 1.0));
+        persist(NotchVolumeMs, &v2);
+        assert_eq!(store_get("notch_volume_ms").as_deref(), Some("4000"));
+        assert!(v2.set_slider_t(DockPreviewSize, 0.5));
+        persist(DockPreviewSize, &v2);
+        assert_eq!(store_get("dock_preview_size").as_deref(), Some("240"));
+
+        // выборы: значения в файле, режим дока пишется и в старый ключ
+        assert!(v2.set_choice(DockMode, 2));
+        persist(DockMode, &v2);
+        assert_eq!(store_get("dock_mode").as_deref(), Some("primary"));
+        assert_eq!(store_get("dock").as_deref(), Some("primary"));
+        assert!(v2.set_choice(DockHideMode, 2));
+        persist(DockHideMode, &v2);
+        assert_eq!(store_get("dock_hide_mode").as_deref(), Some("smart"));
+        assert!(v2.set_choice(DockHideAnim, 1));
+        persist(DockHideAnim, &v2);
+        assert_eq!(store_get("dock_hide_anim").as_deref(), Some("fade"));
+        assert!(!v2.set_choice(DockHideAnim, 1), "тот же вариант: без записи");
+        assert!(!v2.set_choice(DockHideAnim, 7), "чужой номер не принимаем");
+        assert!(v2.set_choice(Accent, 2));
+        persist(Accent, &v2);
+        assert_eq!(store_get("ui_accent").as_deref(), Some("purple"));
+
+        // переключатели
+        for (id, key, val) in [(DockVisible, "dock_visible", "1"), (DockReserve, "dock_reserve", "0"), (Menubar, "menubar", "0"), (NotchClick, "notch_clickthrough", "0"), (DockLiquid, "dock_liquid", "0")] {
+            let on = v2.on(id);
+            v2.set_toggle(id, !on);
+            persist(id, &v2);
+            assert_eq!(store_get(key).as_deref(), Some(val), "{key}");
+        }
+        v2.set_toggle(Autostart, true);
+        persist(Autostart, &v2);
+        // каждая запись в файл сообщила модулям (автозапуск живёт в реестре: без сообщения)
+        assert_eq!(notified() - n0, 15);
+
+        // перечитываем файл: всё сохранилось
+        let r = Values::load(&store_get, autostart_get_test());
+        assert_eq!(r, v2);
+        assert_eq!(r.get(NotchSize), 1.05);
+        assert_eq!((r.get(DockSize), r.get(DockMag), r.mag_set), (80.0, 80.0, true));
+        assert!(r.on(DockVisible) && !r.on(DockReserve) && !r.on(Menubar) && r.on(Autostart));
+        assert_ne!(r.restart_key(), v.restart_key());
+        // одна строка на ключ
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        assert_eq!(text.lines().filter(|l| l.starts_with("dock_size=")).count(), 1);
+        assert_eq!(fmt_num(0.9), "0.9");
+        assert_eq!(fmt_num(1.0), "1");
+
+        // только старый ключ «dock»: понимаем его; мусор: умолчания
+        let old = |k: &str| match k {
+            "dock" => Some("off".to_string()),
+            "dock_hide_mode" => Some("weird".to_string()),
+            "ui_accent" => Some("magenta".to_string()),
+            "size" => Some("3".to_string()),
+            _ => None,
+        };
+        let o = Values::load(&old, false);
+        assert_eq!(o.choice(DockMode), DOCK_OFF);
+        assert_eq!(o.choice(DockHideMode), 0);
+        assert_eq!(o.choice(Accent), ACCENT_DEFAULT);
+        assert_eq!(o.get(NotchSize), 1.15);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn settings_enabled_deps() {
+        use Id::*;
+        let mut v = Values::load(&|_| None, false);
+        // скрытие по умолчанию «всегда»: анимация и задержка скрытия приглушены
+        assert!(!v.enabled(DockHideAnim) && !v.enabled(DockHideDelay));
+        v.set_choice(DockHideMode, 1);
+        assert!(v.enabled(DockHideAnim) && v.enabled(DockHideDelay));
+        v.set_toggle(MagOn, false);
+        assert!(!v.enabled(DockMag));
+        v.set_toggle(DockPreview, false);
+        assert!(!v.enabled(DockPreviewSize) && !v.enabled(DockPreviewDelay));
+        v.set_toggle(NotchVolume, false);
+        assert!(!v.enabled(NotchVolumeMs));
+        v.set_toggle(Menubar, false);
+        assert!(!v.enabled(MenubarAppMenus) && !v.enabled(MenubarReserve) && v.enabled(Menubar));
+        // док выключен: всё про док приглушено, кроме самого выбора экранов и сворачивания окон (работает и без дока)
+        v.set_choice(DockMode, DOCK_OFF);
+        assert!(v.enabled(DockMode) && v.enabled(DockMinAnim) && v.enabled(DockMinAnimMs));
+        assert!(ALL.iter().filter(|id| id.is_dock() && !matches!(**id, DockMode | DockMinAnim | DockMinAnimMs)).all(|&id| !v.enabled(id)));
+        // «Системная»: длительность не наша
+        v.set_choice(DockMinAnim, MIN_ANIM_SYSTEM);
+        assert!(!v.enabled(DockMinAnimMs));
+        assert!(v.enabled(NotchSize) && v.enabled(Accent) && v.enabled(Restart));
+    }
+
+    #[test]
+    fn settings_layout_hit() {
+        let bw = default_bw();
+        let lay = layout(SECTION_DOCK);
+        let row = |id: Id| lay.rows.iter().find(|r| r.ctl.id() == Some(id)).expect("строка есть");
+        let center = |rc: D2D_RECT_F| ((rc.left + rc.right) / 2.0, (rc.top + rc.bottom) / 2.0);
+
+        // каждый контрол раздела «Док» есть ровно один раз
+        for id in ALL.iter().filter(|id| id.is_dock()) {
+            assert_eq!(lay.rows.iter().filter(|r| r.ctl.id() == Some(*id)).count(), 1, "{id:?}");
+        }
+        assert_eq!(row(Id::DockMode).ctl, Ctl::Drop(Id::DockMode));
+        assert_eq!(row(Id::DockHideMode).ctl, Ctl::Drop(Id::DockHideMode));
+        assert_eq!(row(Id::DockHideAnim).ctl, Ctl::Seg(Id::DockHideAnim));
+        // карточки с подзаголовками, строки не налезают друг на друга и не выходят из карточек
+        assert!(lay.heads.len() >= 5);
+        for w in lay.rows.windows(2) {
+            assert!(w[1].y >= w[0].y + w[0].h - 0.01);
+        }
+        for r in &lay.rows {
+            assert!(lay.groups.iter().any(|&(a, b)| r.y >= a - 0.01 && r.y + r.h <= b + 0.01), "строка вне карточки: {}", r.label);
+        }
+
+        // переключатель: и сам контрол, и подпись строки
+        let r = row(Id::MagOn);
+        let (x, y) = center(ctl_rect(r, &bw));
+        assert_eq!(hit_test(&lay, x, y, 0.0, &bw, None), Some(Hit::Ctl(Id::MagOn)));
+        assert_eq!(hit_test(&lay, CL + 30.0, y, 0.0, &bw, None), Some(Hit::Ctl(Id::MagOn)));
+
+        // слайдер: дорожка с запасом по высоте, подпись мимо
+        let r = row(Id::DockSize);
+        let rc = ctl_rect(r, &bw);
+        let (x, y) = center(rc);
+        assert_eq!(hit_test(&lay, x, y + 8.0, 0.0, &bw, None), Some(Hit::Ctl(Id::DockSize)));
+        assert_eq!(hit_test(&lay, CL + 30.0, y, 0.0, &bw, None), None);
+        let mut v = Values::load(&|_| None, false);
+        v.set_slider_t(Id::DockSize, 0.0);
+        assert_eq!(v.get(Id::DockSize), 28.0);
+        v.set_slider_t(Id::DockSize, 1.0);
+        assert_eq!(v.get(Id::DockSize), 80.0);
+
+        // выпадающий список: капсула у правого края, подпись мимо
+        let r = row(Id::DockMode);
+        let rc = ctl_rect(r, &bw);
+        assert!((rc.right - (CR - PADX)).abs() < 0.01 && (rc.bottom - rc.top - DROP_H).abs() < 0.01);
+        let (x, y) = center(rc);
+        assert_eq!(hit_test(&lay, x, y, 0.0, &bw, None), Some(Hit::Ctl(Id::DockMode)));
+        assert_eq!(hit_test(&lay, rc.left - 30.0, y, 0.0, &bw, None), None);
+
+        // сегменты из двух вариантов (строка ниже первого экрана: попадание с прокруткой)
+        let r = row(Id::DockHideAnim);
+        let rc = ctl_rect(r, &bw);
+        let (_, y) = center(rc);
+        let scroll = (y - 200.0).max(0.0);
+        assert_eq!(hit_test(&lay, rc.left + 5.0, y - scroll, scroll, &bw, None), Some(Hit::Ctl(Id::DockHideAnim)));
+        assert_eq!(seg_index(rc, rc.left + 5.0, 2), 0);
+        assert_eq!(seg_index(rc, rc.right - 1.0, 2), 1);
+
+        // прокрутка сдвигает попадание, раздел длинный
+        let r = row(Id::DockLiquid);
+        let (x, y) = center(ctl_rect(r, &bw));
+        assert!(r.y + r.h > PH * 2.0, "раздел «Док» длиннее двух окон: {}", r.y + r.h);
+        let sc = y - 300.0;
+        assert_eq!(hit_test(&lay, x, 300.0, sc, &bw, None), Some(Hit::Ctl(Id::DockLiquid)));
+        assert_eq!(hit_test(&lay, x, y, 0.0, &bw, None), None);
+
+        // шапка, светофор, сайдбар (свой порядок)
+        assert!(is_caption(400.0, 20.0));
+        assert!(!is_caption(LIGHT_X0, LIGHT_Y));
+        assert!(!is_caption(400.0, HEADER + 2.0));
+        assert_eq!(hit_test(&lay, LIGHT_X0, LIGHT_Y, 0.0, &bw, None), Some(Hit::Light(0)));
+        assert_eq!(hit_test(&lay, LIGHT_X0 + 2.0 * LIGHT_GAP, LIGHT_Y, 0.0, &bw, None), Some(Hit::Light(2)));
+        let (x, y) = center(side_item(1));
+        assert_eq!(hit_test(&lay, x, y, 0.0, &bw, None), Some(Hit::Side(SECTION_MENUBAR)));
+        let (x, y) = center(side_item(side_pos(SECTION_DOCK)));
+        assert_eq!(hit_test(&lay, x, y, 0.0, &bw, None), Some(Hit::Side(SECTION_DOCK)));
+        assert!(side_item(N_SEC - 1).bottom < PH - 44.0, "сайдбар влезает над подписью версии");
+
+        // плашка перезапуска перекрывает контент под собой
+        let b = banner_rect(&bw, 190.0);
+        let br = banner_button(b, &bw);
+        let (x, y) = center(br);
+        assert_eq!(hit_test(&lay, x, y, 0.0, &bw, Some(b)), Some(Hit::Ctl(Id::BannerRestart)));
+        assert_eq!(hit_test(&lay, b.left + 20.0, y, 0.0, &bw, Some(b)), None);
+
+        // кружки акцента: девять ячеек, попадание в каждую
+        let lay3 = layout(SECTION_APPEARANCE);
+        let r = lay3.rows.iter().find(|r| r.ctl == Ctl::Accent(Id::Accent)).expect("акцент");
+        let rc = ctl_rect(r, &bw);
+        assert!(rc.left > CL + PADX + 100.0, "подпись «Цвет акцента» влезает слева от кружков");
+        for i in 0..ACCENTS.len() {
+            let (cx, cy) = accent_center(rc, i);
+            assert_eq!(hit_test(&lay3, cx, cy, 0.0, &bw, None), Some(Hit::Ctl(Id::Accent)));
+            assert_eq!(seg_index(rc, cx, ACCENTS.len()), i);
+        }
+
+        // раздел «Общее»: кнопки; «Строка меню»: три переключателя
+        let lay2 = layout(SECTION_GENERAL);
+        let r = lay2.rows.iter().find(|r| r.ctl.id() == Some(Id::Exit)).expect("выход");
+        let (x, y) = center(ctl_rect(r, &bw));
+        assert_eq!(hit_test(&lay2, x, y, 0.0, &bw, None), Some(Hit::Ctl(Id::Exit)));
+        let lm = layout(SECTION_MENUBAR);
+        assert_eq!(lm.rows.iter().filter(|r| matches!(r.ctl, Ctl::Toggle(_))).count(), 3);
+        // все разделы: слева от контролов остаётся место под подпись
+        for sec in 0..N_SEC {
+            for r in &layout(sec).rows {
+                let rc = ctl_rect(r, &bw);
+                assert!(rc.left > CL + PADX + 90.0, "раздел {sec}: контрол «{}» слишком широкий", r.label);
+            }
+        }
+    }
+
+    #[test]
+    fn settings_popup_place() {
+        // выбранный пункт ложится на капсулу
+        let cap = rect(500.0, 200.0, 680.0, 224.0);
+        let w = 300.0;
+        for sel in 0..3 {
+            let rc = popup_rect(cap, 3, sel, w);
+            let p = Popup { id: Id::DockHideMode, rc, n: 3, hover: None, anchor: (0.0, 0.0), closing: false };
+            let mid = p.item_top(sel) + POP_ITEM_H / 2.0;
+            assert!((mid - 212.0).abs() < 0.01, "пункт {sel}: {mid}");
+            assert!(rc.right <= PW - 10.0 + 0.01 && rc.left >= SIDE_R + 6.0 - 0.01);
+            assert_eq!(p.item_at(rc.left + 40.0, mid), Some(sel));
+            assert_eq!(p.item_at(rc.left + 1.0, mid), None);
+            assert_eq!(p.item_at(rc.left + 40.0, rc.top + 1.0), None);
+        }
+        // у самого низа и самого верха меню не вылезает за панель
+        let low = popup_rect(rect(500.0, PH - 30.0, 680.0, PH - 6.0), 4, 0, w);
+        assert!(low.bottom <= PH - 10.0 + 0.01);
+        let high = popup_rect(rect(500.0, 20.0, 680.0, 44.0), 4, 3, w);
+        assert!(high.top >= 10.0 - 0.01);
+    }
+
+    /// Скопировать задний буфер в память (BGRA premultiplied).
+    fn read_back(g: &Gfx) -> Vec<u8> {
+        unsafe {
+            let mut td = D3D11_TEXTURE2D_DESC::default();
+            g.backbuf.GetDesc(&mut td);
+            let sd = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+                ..td
+            };
+            let mut st = None;
+            g.d3d.CreateTexture2D(&sd, None, Some(&mut st)).expect("staging");
+            let st = st.expect("staging");
+            g.ctx.CopyResource(&st, &g.backbuf);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            g.ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m)).expect("map");
+            let row = (td.Width * 4) as usize;
+            let mut out = vec![0u8; row * td.Height as usize];
+            for y in 0..td.Height as usize {
+                let src = std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), row);
+                out[y * row..(y + 1) * row].copy_from_slice(src);
+            }
+            g.ctx.Unmap(&st, 0);
+            out
+        }
+    }
+
+    /// PNG с прозрачностью (из premultiplied в обычную альфу).
+    fn save_png(px: &[u8], w: u32, h: u32, path: &str) {
+        let mut out = px.to_vec();
+        for p in out.chunks_exact_mut(4) {
+            let a = p[3] as f32 / 255.0;
+            if a > 0.0 {
+                for c in p.iter_mut().take(3) {
+                    *c = (*c as f32 / a).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        unsafe {
+            let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).expect("wic");
+            let stream = wic.CreateStream().expect("stream");
+            stream.InitializeFromFilename(&HSTRING::from(path), GENERIC_WRITE.0).expect("файл превью");
+            let enc = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()).expect("png");
+            enc.Initialize(&stream, WICBitmapEncoderNoCache).expect("enc init");
+            let mut frame = None;
+            let mut bag = None;
+            enc.CreateNewFrame(&mut frame, &mut bag).expect("frame");
+            let frame = frame.expect("frame");
+            frame.Initialize(bag.as_ref()).expect("frame init");
+            frame.SetSize(w, h).expect("size");
+            let mut fmt: GUID = GUID_WICPixelFormat32bppBGRA;
+            frame.SetPixelFormat(&mut fmt).expect("fmt");
+            frame.WritePixels(h, w * 4, &out).expect("write");
+            frame.Commit().expect("commit");
+            enc.Commit().expect("commit");
+        }
+    }
+
+    fn hidden_window(hinst: HINSTANCE, s: f32, work: RECT) -> HWND {
+        let (w, h) = win_size(s);
+        let (x, y) = centered(work, w, h);
+        let hwnd = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP, CLASS, w!("AquaShell Settings Test"), WS_POPUP, x, y, w, h, None, None, Some(hinst), None) }.expect("окно");
+        assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+        hwnd
+    }
+
+    /// Время открытия как в open_inner (окно, графика, стекло, фон снимком экрана, первый кадр),
+    /// но окно не показывается. Первый проход холодный (устройство D3D и шейдеры), дальше тёплые.
+    #[test]
+    fn settings_open_timing() {
+        let _path = temp_store("timing");
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let hinst: HINSTANCE = GetModuleHandleW(None).expect("module").into();
+            assert!(register_class(hinst));
+            let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let (mon, work, s) = monitor_info(hmon);
+            let mut warm = Vec::new();
+            for run in 0..4 {
+                let t0 = Instant::now();
+                let hwnd = hidden_window(hinst, s, work);
+                let t_win = ms_since(t0);
+                let mut t = Times::default();
+                let st = St::new(hwnd, s, hmon, mon, SECTION_DOCK, Bg::Screen, false, &mut t).expect("состояние");
+                // кадр как в open_inner (render + Present), но перед Present читаем буфер для проверки
+                let t1 = Instant::now();
+                assert!(st.render(false));
+                let mut t_frame = ms_since(t1);
+                let mut total = ms_since(t0);
+                println!(
+                    "открытие {run}: всего {total:.1} мс (окно {t_win:.1}, чтение {:.1}, графика {:.1}, стекло {:.1}, фон {:.1}, кисти и шрифты {:.1}, кадр {t_frame:.1})",
+                    t.load, t.gfx, t.glass, t.bg, t.res
+                );
+                // первый кадр уже видимый: центр панели почти непрозрачный, без пустых кадров
+                let res = st.res.as_ref().expect("ресурсы");
+                let px = read_back(&res.g);
+                let (cw, ch) = (res.g.w, res.g.h);
+                let a = px[((ch / 2 * cw + cw / 2) * 4 + 3) as usize];
+                assert!(a > 150, "первый кадр почти прозрачный: alpha {a}");
+                let t2 = Instant::now();
+                res.g.present();
+                t_frame += ms_since(t2);
+                total += ms_since(t2);
+                println!("  кадр с Present {t_frame:.1} мс, итого {total:.1} мс");
+                if run > 0 {
+                    warm.push(total);
+                }
+                drop(st);
+                let _ = DestroyWindow(hwnd);
+            }
+            let best = warm.iter().cloned().fold(f64::MAX, f64::min);
+            println!("тёплое открытие: лучшее {best:.1} мс");
+            // запас на загруженную машину; без кэшей было больше 500 мс
+            assert!(best < 120.0, "тёплое открытие {best:.1} мс");
+        }
+    }
+
+    /// Два окна одновременно на одном общем устройстве D3D (как чёлка, доки и настройки в одном потоке):
+    /// оба рисуются, кадры не мешают друг другу.
+    #[test]
+    fn settings_two_windows_share_device() {
+        let _path = temp_store("two");
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let hinst: HINSTANCE = GetModuleHandleW(None).expect("module").into();
+            assert!(register_class(hinst));
+            let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let (mon, work, _) = monitor_info(hmon);
+            let mut t = Times::default();
+            let h1 = hidden_window(hinst, 1.0, work);
+            let h2 = hidden_window(hinst, 1.5, work);
+            let a = St::new(h1, 1.0, hmon, mon, SECTION_NOTCH, Bg::Wallpaper, false, &mut t).expect("первое");
+            let b = St::new(h2, 1.5, hmon, mon, SECTION_DOCK, Bg::Wallpaper, false, &mut t).expect("второе");
+            let (ga, gb) = (&a.res.as_ref().unwrap().g, &b.res.as_ref().unwrap().g);
+            assert_eq!(ga.d3d.as_raw(), gb.d3d.as_raw(), "устройство общее");
+            for _ in 0..3 {
+                assert!(a.render(false) && b.render(false));
+                for (st, g) in [(&a, ga), (&b, gb)] {
+                    let px = read_back(g);
+                    let alpha = px[((g.h / 2 * g.w + g.w / 2) * 4 + 3) as usize];
+                    assert!(alpha > 150, "окно {:?}: alpha {alpha}", st.section);
+                }
+                ga.present();
+                gb.present();
+            }
+            drop(a);
+            drop(b);
+            let _ = DestroyWindow(h1);
+            let _ = DestroyWindow(h2);
+        }
+    }
+
+    /// Скрытое окно своего класса, своя графика, кадры всех разделов в PNG (окно не показывается).
+    #[test]
+    fn settings_preview_png() {
+        let path = temp_store("preview");
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let hinst: HINSTANCE = GetModuleHandleW(None).expect("module").into();
+            assert!(register_class(hinst));
+            let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let (mon, work, _) = monitor_info(hmon);
+            let s = 1.25;
+            let hwnd = hidden_window(hinst, s, work);
+            let mut t = Times::default();
+            let mut st = St::new(hwnd, s, hmon, mon, SECTION_NOTCH, Bg::Wallpaper, false, &mut t).expect("состояние");
+            let dir = env!("CARGO_MANIFEST_DIR").to_string() + "\\preview";
+            let _ = std::fs::create_dir_all(&dir);
+            let shot = |st: &St, name: &str| {
+                assert!(st.render(false), "кадр не нарисовался");
+                let res = st.res.as_ref().expect("ресурсы");
+                let px = read_back(&res.g);
+                let (cw, ch) = (res.g.w, res.g.h);
+                let at = |x: u32, y: u32| px[((y * cw + x) * 4 + 3) as usize];
+                assert!(at(cw / 2, ch / 2) > 240, "центр панели alpha {}", at(cw / 2, ch / 2));
+                assert!(at(1, 1) < 8, "угол окна должен быть прозрачным");
+                save_png(&px, cw, ch, &format!("{dir}\\{name}"));
+            };
+            fn settle(st: &mut St) {
+                for sp in st.springs_mut() {
+                    let t = sp.target;
+                    sp.snap(t);
+                }
+            }
+            fn goto(st: &mut St, sec: usize) {
+                st.set_section(sec);
+                st.sync(true);
+                settle(st);
+                st.sbar.snap(0.0);
+            }
+            settle(&mut st);
+
+            // Чёлка: наведение на переключатель
+            st.set_hover(Some(Hit::Ctl(Id::NotchClick)));
+            settle(&mut st);
+            shot(&st, "settings_notch.png");
+
+            // Строка меню: строка выключена, зависимые приглушены, плашка перезапуска
+            goto(&mut st, SECTION_MENUBAR);
+            st.vals.set_toggle(Id::Menubar, false);
+            st.sync(true);
+            settle(&mut st);
+            shot(&st, "settings_menubar.png");
+            st.vals.set_toggle(Id::Menubar, true);
+
+            // Док: верх, наведение на капсулу
+            goto(&mut st, SECTION_DOCK);
+            st.set_hover(Some(Hit::Ctl(Id::DockMode)));
+            settle(&mut st);
+            shot(&st, "settings_dock.png");
+
+            // Док: середина, умное скрытие, видна полоса прокрутки
+            st.vals.set_choice(Id::DockHideMode, 2);
+            st.sync(true);
+            let hide_y = st.row_of(Id::DockHideMode).map(|r| r.y).unwrap_or(0.0);
+            let ms = st.max_scroll();
+            st.scroll.snap((hide_y - 140.0).clamp(0.0, ms));
+            st.set_hover(None);
+            settle(&mut st);
+            st.sbar.snap(1.0);
+            shot(&st, "settings_dock_middle.png");
+
+            // Док: открыто меню «Скрывать док», курсор на втором пункте
+            st.sbar.snap(0.0);
+            st.open_popup(Id::DockHideMode);
+            st.set_hover(Some(Hit::Pop(Some(1))));
+            settle(&mut st);
+            shot(&st, "settings_dock_popup.png");
+            st.popup = None;
+
+            // Док: низ, режим «Выключен» приглушает всё, плашка перезапуска
+            st.vals.set_choice(Id::DockMode, DOCK_OFF);
+            st.sync(true);
+            settle(&mut st);
+            let ms = st.max_scroll();
+            st.scroll.snap(ms);
+            st.sbar.snap(1.0);
+            shot(&st, "settings_dock_bottom.png");
+            st.vals.set_choice(Id::DockMode, 0);
+            st.vals.set_choice(Id::DockHideMode, 0);
+
+            // Оформление: фиолетовый акцент красит выделение
+            goto(&mut st, SECTION_APPEARANCE);
+            st.vals.set_choice(Id::Accent, 2);
+            st.sync(true);
+            settle(&mut st);
+            shot(&st, "settings_appearance.png");
+            st.vals.set_choice(Id::Accent, ACCENT_DEFAULT);
+            st.sync(true);
+
+            // Общее: неактивное окно (светофор серый, выделение серое)
+            goto(&mut st, SECTION_GENERAL);
+            st.active = false;
+            shot(&st, "settings_general_inactive.png");
+            drop(st);
+            let _ = DestroyWindow(hwnd);
+
+            // Светофор крупно (x4): обычный, наведение, нажатый красный, неактивное окно
+            let s4 = 4.0;
+            let hwnd = hidden_window(hinst, s4, work);
+            let mut st = St::new(hwnd, s4, hmon, mon, SECTION_GENERAL, Bg::Wallpaper, false, &mut t).expect("состояние x4");
+            settle(&mut st);
+            let (x0, y0) = (((MARGIN + 10.0) * s4) as u32, ((MARGIN + 12.0) * s4) as u32);
+            let (cw_c, ch_c) = ((64.0 * s4) as u32, (28.0 * s4) as u32);
+            let mut strip: Vec<u8> = Vec::new();
+            for state in 0..4 {
+                st.active = state != 3;
+                st.lights.snap(if state == 1 || state == 2 { 1.0 } else { 0.0 });
+                st.pressed = (state == 2).then_some(Hit::Light(0));
+                st.hover = (state == 2).then_some(Hit::Light(0));
+                assert!(st.render(false));
+                let res = st.res.as_ref().expect("ресурсы");
+                let px = read_back(&res.g);
+                let cw = res.g.w;
+                for y in y0..y0 + ch_c {
+                    let a = ((y * cw + x0) * 4) as usize;
+                    strip.extend_from_slice(&px[a..a + (cw_c * 4) as usize]);
+                }
+            }
+            save_png(&strip, cw_c, ch_c * 4, &format!("{dir}\\settings_lights_x4.png"));
+            drop(st);
+            let _ = DestroyWindow(hwnd);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}

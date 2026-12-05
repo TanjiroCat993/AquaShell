@@ -1,0 +1,1122 @@
+//! Своё тёмное контекстное меню в стиле macOS: чёрная плашка с тонким ободком, мягкая тень,
+//! подсветка пункта «переезжает» пружиной. Отдельное окно WS_POPUP + DirectComposition,
+//! состояние в thread_local, всё на UI-потоке (цикл сообщений приложения уже разбирает его окна).
+//! В покое (ничего не анимируется) таймера нет и процессор не тратится.
+
+use std::cell::{Cell, RefCell};
+use std::time::Instant;
+
+use windows::core::{w, Result, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dxgi::DXGI_PRESENT;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows_numerics::Matrix3x2;
+
+use crate::anim::Spring;
+use crate::gfx::{color, rect, Gfx};
+
+pub const WM_APP_MENU: u32 = 0x8000 + 10;
+
+#[derive(Clone)]
+pub struct MenuItem {
+    pub id: u32,
+    pub text: String,
+    pub glyph: Option<char>,
+    pub checked: bool,
+    pub danger: bool,
+    pub separator: bool,
+}
+
+/// Необязательные свойства пункта для show_ex (строка меню: пункты чужих программ).
+#[derive(Clone, Default)]
+pub struct Extra {
+    /// серый, не выбирается
+    pub disabled: bool,
+    /// стрелка подменю справа
+    pub submenu: bool,
+    /// подпись справа (сочетание клавиш)
+    pub hint: String,
+}
+
+/// Как показать меню (show_ex).
+#[derive(Clone, Default)]
+pub struct Opts {
+    /// по индексу пункта; короче списка пунктов можно
+    pub extras: Vec<Extra>,
+    /// левый край меню в x (а не центр)
+    pub align_left: bool,
+    /// своя ширина в логических пикселях
+    pub width: Option<f32>,
+}
+
+/// Внутреннее: немедленно закрыть (после паники или ошибки отрисовки). Шлётся только своему окну.
+const WM_MENU_KILL: u32 = 0x8000 + 0x3F1;
+const T_ANIM: usize = 1;
+const CLASS: PCWSTR = w!("AquaShellMenu");
+
+// Размеры в логических пикселях (умножаются на scale).
+/// запас в окне под тень
+const MARGIN: f32 = 20.0;
+const WIDTH: f32 = 272.0;
+const PAD: f32 = 6.0;
+const ITEM_H: f32 = 34.0;
+const SEP_H: f32 = 9.0;
+const RADIUS: f32 = 14.0;
+const PLATE_R: f32 = 9.0;
+const TEXT_PX: f32 = 13.0;
+const ICON_PX: f32 = 16.0;
+const CHECK_PX: f32 = 14.0;
+/// внутренний отступ текста от края подсветки
+const INSET: f32 = 12.0;
+/// задержка появления соседних пунктов
+const STAGGER: f32 = 0.018;
+const CHECK_GLYPH: u16 = 0xE73E;
+const CHEVRON_GLYPH: u16 = 0xE76C;
+
+thread_local! {
+    static MENU: RefCell<Option<Menu>> = const { RefCell::new(None) };
+    static OPEN: Cell<bool> = const { Cell::new(false) };
+    /// меню открывается вверх от точки (док внизу экрана)
+    static ABOVE: Cell<bool> = const { Cell::new(false) };
+    static CLASS_OK: Cell<bool> = const { Cell::new(false) };
+    /// параметры для ближайшего show (show_ex)
+    static NEXT_OPTS: RefCell<Option<Opts>> = const { RefCell::new(None) };
+}
+
+struct Menu {
+    hwnd: HWND,
+    owner: HWND,
+    /// окно, которое было активным до меню: вернём ему фокус при выборе или Esc
+    prev_fg: HWND,
+    items: Vec<MenuItem>,
+    extras: Vec<Extra>,
+    hints: Vec<Vec<u16>>,
+    texts: Vec<Vec<u16>>,
+    glyphs: Vec<Option<Vec<u16>>>,
+    any_glyph: bool,
+    /// (верх относительно панели, высота), физические пиксели
+    rows: Vec<(f32, f32)>,
+    s: f32,
+    /// панель в координатах окна
+    panel: D2D_RECT_F,
+    /// жидкое стекло под меню (снимок экрана под ним); None: чёрная панель
+    glass: Option<crate::dockglass::DockGlass>,
+    /// точка, от которой растёт меню при появлении
+    anchor: (f32, f32),
+    g: Gfx,
+    brush: ID2D1SolidColorBrush,
+    text_fmt: IDWriteTextFormat,
+    icon_fmt: IDWriteTextFormat,
+    check_fmt: IDWriteTextFormat,
+    opacity: Spring,
+    scale: Spring,
+    items_k: Vec<Spring>,
+    hl_y: Spring,
+    hl_a: Spring,
+    hover: Option<usize>,
+    last_mouse: (i32, i32),
+    pressed: bool,
+    closing: bool,
+    timer: bool,
+    t_open: Instant,
+    last_tick: Instant,
+}
+
+/// Действия, которые нельзя делать, пока занят RefCell (они синхронно шлют сообщения окну меню).
+#[derive(Default)]
+struct Post {
+    choose: Option<(HWND, u32)>,
+    release_capture: bool,
+    restore_fg: Option<HWND>,
+    destroy: bool,
+}
+
+/// Показать меню так, чтобы верх-центр был в точке (x, y) экрана. Выбор приходит владельцу
+/// `owner` как WM_APP_MENU с id в WPARAM (только если пункт выбран).
+pub fn show(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32) {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| show_inner(owner, x, y, items, scale)));
+    match r {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => crate::log(&format!("меню не открылось: {e}")),
+        Err(_) => {
+            crate::log("паника при открытии меню");
+            close_now();
+        }
+    }
+}
+
+/// Показать меню над точкой: низ-центр меню в (x, y). Для дока внизу экрана.
+pub fn show_above(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32) {
+    ABOVE.with(|a| a.set(true));
+    show(owner, x, y, items, scale);
+    ABOVE.with(|a| a.set(false));
+}
+
+/// Как show, но с серыми пунктами, стрелками подменю, подписями справа и выравниванием по левому краю.
+/// При align_left верх-лево меню в (x, y).
+pub fn show_ex(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32, opts: Opts) {
+    NEXT_OPTS.with(|o| *o.borrow_mut() = Some(opts));
+    show(owner, x, y, items, scale);
+    NEXT_OPTS.with(|o| *o.borrow_mut() = None);
+}
+
+/// show_above с параметрами show_ex (серые заголовки, подписи справа, ширина). Для дока.
+pub fn show_above_ex(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32, opts: Opts) {
+    NEXT_OPTS.with(|o| *o.borrow_mut() = Some(opts));
+    show_above(owner, x, y, items, scale);
+    NEXT_OPTS.with(|o| *o.borrow_mut() = None);
+}
+
+pub fn is_open() -> bool {
+    OPEN.with(|o| o.get())
+}
+
+fn text_format(dw: &IDWriteFactory, family: PCWSTR, size: f32) -> Result<IDWriteTextFormat> {
+    unsafe {
+        let f = dw.CreateTextFormat(family, None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("ru-ru"))?;
+        f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        let sign = dw.CreateEllipsisTrimmingSign(&f)?;
+        let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+        f.SetTrimming(&trim, &sign)?;
+        Ok(f)
+    }
+}
+
+fn icon_family() -> PCWSTR {
+    // Segoe Fluent Icons есть в Windows 11; иначе MDL2 (те же коды значков)
+    let path = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()) + "\\Fonts\\SegoeIcons.ttf";
+    if std::path::Path::new(&path).exists() {
+        w!("Segoe Fluent Icons")
+    } else {
+        w!("Segoe MDL2 Assets")
+    }
+}
+
+fn register_class(hinst: HINSTANCE) -> bool {
+    if CLASS_OK.with(|c| c.get()) {
+        return true;
+    }
+    unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinst,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        if RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+            crate::log("меню: RegisterClassExW не удался");
+            return false;
+        }
+    }
+    CLASS_OK.with(|c| c.set(true));
+    true
+}
+
+/// Пружина с новыми параметрами, но с той же позицией и скоростью (без рывка).
+fn retune(sp: &Spring, response: f32, damping: f32, target: f32) -> Spring {
+    let mut n = Spring::unit(sp.value, response, damping);
+    n.velocity = sp.velocity;
+    n.target = target;
+    n
+}
+
+fn take_state() -> Option<Menu> {
+    MENU.with(|m| m.try_borrow_mut().ok().and_then(|mut g| g.take()))
+}
+
+/// Закрыть текущее меню сразу, без анимации.
+fn close_now() {
+    if let Some(old) = take_state() {
+        OPEN.with(|o| o.set(false));
+        let h = old.hwnd;
+        unsafe {
+            let _ = DestroyWindow(h);
+        }
+        drop(old);
+    }
+}
+
+fn show_inner(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32) -> Result<()> {
+    let s = if scale.is_finite() && scale > 0.1 { scale } else { 1.0 };
+    unsafe {
+        let mut prev_fg = GetForegroundWindow();
+        // уже открытое меню закрываем сразу
+        let busy = MENU.with(|m| m.try_borrow_mut().is_err());
+        if busy {
+            crate::log("меню: show вызван изнутри обработчика меню, пропускаю");
+            return Ok(());
+        }
+        if let Some(old) = take_state() {
+            if prev_fg == old.hwnd {
+                prev_fg = old.prev_fg;
+            }
+            OPEN.with(|o| o.set(false));
+            let h = old.hwnd;
+            let _ = DestroyWindow(h);
+            drop(old);
+        }
+        if items.is_empty() {
+            return Ok(());
+        }
+        let opts = NEXT_OPTS.with(|o| o.borrow_mut().take()).unwrap_or_default();
+        let mut extras = opts.extras.clone();
+        extras.resize(items.len(), Extra::default());
+
+        let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
+        if !register_class(hinst) {
+            return Ok(());
+        }
+
+        // раскладка пунктов
+        let mut rows = Vec::with_capacity(items.len());
+        let mut cy = PAD * s;
+        for it in &items {
+            let h = if it.separator { SEP_H } else { ITEM_H } * s;
+            rows.push((cy, h));
+            cy += h;
+        }
+        let content_h = cy + PAD * s;
+
+        // монитор, на котором точка: меню целиком на нём
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mon = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            mi.rcMonitor
+        } else {
+            RECT { left: i32::MIN / 4, top: i32::MIN / 4, right: i32::MAX / 4, bottom: i32::MAX / 4 }
+        };
+        let pw = (opts.width.unwrap_or(WIDTH).clamp(120.0, 640.0) * s).round() as i32;
+        let ph = content_h.ceil() as i32;
+        let m = (MARGIN * s).round() as i32;
+        let edge = (6.0 * s).round() as i32;
+        let min_l = mon.left + edge;
+        let max_l = mon.right - edge - pw;
+        let want_l = if opts.align_left { x } else { x - pw / 2 };
+        let pl = if max_l < min_l { mon.left } else { want_l.clamp(min_l, max_l) };
+        let above = ABOVE.with(|a| a.get());
+        let mut pt = if above { y - ph } else { y };
+        if pt + ph > mon.bottom - edge {
+            pt = mon.bottom - edge - ph;
+        }
+        pt = pt.max(mon.top);
+        let (ww, wh) = (pw + 2 * m, ph + 2 * m);
+
+        let parent = if owner.0.is_null() { None } else { Some(owner) };
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+            CLASS,
+            w!("AquaShell Menu"),
+            WS_POPUP,
+            pl - m,
+            pt - m,
+            ww,
+            wh,
+            parent,
+            None,
+            Some(hinst),
+            None,
+        )?;
+
+        let built = (|| -> Result<Menu> {
+            let g = Gfx::new(hwnd, ww as u32, wh as u32)?;
+            // окно ещё не показано: снимок экрана под ним и есть фон стекла
+            let glass = crate::dockglass::DockGlass::new(&g).ok().filter(|gl| gl.backdrop_from_screen(&g, pl - m, pt - m));
+            let brush = g.d2d.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 1.0), None)?;
+            let icons = icon_family();
+            let text_fmt = text_format(&g.dwrite, w!("Segoe UI Variable Text"), TEXT_PX * s)?;
+            let icon_fmt = text_format(&g.dwrite, icons, ICON_PX * s)?;
+            let check_fmt = text_format(&g.dwrite, icons, CHECK_PX * s)?;
+            icon_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            check_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            text_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+
+            let mf = m as f32;
+            let panel = rect(mf, mf, mf + pw as f32, mf + ph as f32);
+            let r = RADIUS * s;
+            let ax = mf + ((x - pl) as f32).clamp(r, (pw as f32 - r).max(r));
+            let texts = items.iter().map(|it| it.text.encode_utf16().collect()).collect();
+            let hints = extras.iter().map(|e| e.hint.encode_utf16().collect()).collect();
+            let glyphs = items
+                .iter()
+                .map(|it| {
+                    it.glyph.filter(|_| !it.separator).map(|c| {
+                        let mut b = [0u16; 2];
+                        c.encode_utf16(&mut b).to_vec()
+                    })
+                })
+                .collect();
+            let any_glyph = items.iter().any(|it| it.glyph.is_some() && !it.separator);
+            let mut opacity = Spring::unit(0.0, 0.30, 0.85);
+            opacity.set(1.0);
+            let mut scale_sp = Spring::unit(0.92, 0.30, 0.85);
+            scale_sp.set(1.0);
+            let n = items.len();
+            let now = Instant::now();
+            Ok(Menu {
+                hwnd,
+                owner,
+                prev_fg,
+                items,
+                extras,
+                hints,
+                texts,
+                glyphs,
+                any_glyph,
+                rows,
+                s,
+                panel,
+                glass,
+                // появление растёт от края, ближнего к точке вызова
+                anchor: (ax, if above { mf + ph as f32 } else { mf }),
+                g,
+                brush,
+                text_fmt,
+                icon_fmt,
+                check_fmt,
+                opacity,
+                scale: scale_sp,
+                items_k: vec![Spring::unit(0.0, 0.30, 0.85); n],
+                hl_y: Spring::apple(0.0, 0.25, 0.90),
+                hl_a: Spring::unit(0.0, 0.20, 1.0),
+                hover: None,
+                last_mouse: (i32::MIN, i32::MIN),
+                pressed: false,
+                closing: false,
+                timer: false,
+                t_open: now,
+                last_tick: now,
+            })
+        })();
+        let mut menu = match built {
+            Ok(mm) => mm,
+            Err(e) => {
+                let _ = DestroyWindow(hwnd);
+                return Err(e);
+            }
+        };
+        // первый кадр (полностью прозрачный) до показа окна
+        if !menu.render() {
+            let _ = DestroyWindow(hwnd);
+            drop(menu);
+            return Ok(());
+        }
+        menu.ensure_timer();
+        MENU.with(|mm| {
+            if let Ok(mut g) = mm.try_borrow_mut() {
+                *g = Some(menu);
+            }
+        });
+        OPEN.with(|o| o.set(true));
+
+        // активируем меню: тогда клик в другом месте даст WA_INACTIVE, а клавиатура придёт сюда;
+        // захват мыши ловит клики мимо меню, в том числе по окнам без активации (остров)
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+        SetCapture(hwnd);
+        if GetForegroundWindow() != hwnd {
+            crate::log("меню: не удалось стать активным окном");
+        }
+    }
+    Ok(())
+}
+
+impl Menu {
+    fn ensure_timer(&mut self) {
+        if !self.timer {
+            unsafe {
+                SetTimer(Some(self.hwnd), T_ANIM, 16, None);
+            }
+            self.timer = true;
+            self.last_tick = Instant::now();
+        }
+    }
+
+    fn stop_timer(&mut self) {
+        if self.timer {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), T_ANIM);
+            }
+            self.timer = false;
+        }
+    }
+
+    fn inside_panel(&self, x: f32, y: f32) -> bool {
+        let p = self.panel;
+        x >= p.left && x < p.right && y >= p.top && y < p.bottom
+    }
+
+    fn hit(&self, x: f32, y: f32) -> Option<usize> {
+        if !self.inside_panel(x, y) {
+            return None;
+        }
+        let ly = y - self.panel.top;
+        self.rows
+            .iter()
+            .position(|&(t, h)| ly >= t && ly < t + h)
+            .filter(|&i| self.selectable(i))
+    }
+
+    fn selectable(&self, i: usize) -> bool {
+        self.items.get(i).map(|it| !it.separator).unwrap_or(false) && !self.extras.get(i).map(|e| e.disabled).unwrap_or(false)
+    }
+
+    fn set_hover(&mut self, h: Option<usize>) {
+        if h == self.hover {
+            return;
+        }
+        match h {
+            Some(i) => {
+                let y = self.rows[i].0;
+                // плашка невидима: появляется на месте, а не прилетает издалека
+                if self.hover.is_none() && self.hl_a.value < 0.05 {
+                    self.hl_y.snap(y);
+                } else {
+                    self.hl_y.set(y);
+                }
+                self.hl_a.set(1.0);
+            }
+            None => self.hl_a.set(0.0),
+        }
+        self.hover = h;
+        self.ensure_timer();
+    }
+
+    /// Стрелки: следующий пункт, разделители пропускаем, по кругу.
+    fn step_sel(&mut self, dir: i32) {
+        let n = self.items.len() as i32;
+        if n == 0 {
+            return;
+        }
+        let mut i = match self.hover {
+            Some(i) => i as i32,
+            None => {
+                if dir > 0 {
+                    -1
+                } else {
+                    n
+                }
+            }
+        };
+        for _ in 0..n {
+            i += dir;
+            if i < 0 {
+                i = n - 1;
+            } else if i >= n {
+                i = 0;
+            }
+            if self.selectable(i as usize) {
+                self.set_hover(Some(i as usize));
+                return;
+            }
+        }
+    }
+
+    fn choose(&mut self, i: usize, post: &mut Post) {
+        if self.closing || !self.selectable(i) {
+            return;
+        }
+        if !self.owner.0.is_null() {
+            post.choose = Some((self.owner, self.items[i].id));
+        }
+        self.close(post, true);
+    }
+
+    /// Запустить анимацию закрытия. restore: вернуть фокус окну, активному до меню.
+    fn close(&mut self, post: &mut Post, restore: bool) {
+        if self.closing {
+            return;
+        }
+        self.closing = true;
+        OPEN.with(|o| o.set(false));
+        self.opacity = retune(&self.opacity, 0.20, 1.0, 0.0);
+        self.scale = retune(&self.scale, 0.20, 1.0, 0.96);
+        post.release_capture = true;
+        if restore && !self.prev_fg.0.is_null() && self.prev_fg != self.hwnd {
+            post.restore_fg = Some(self.prev_fg);
+        }
+        self.ensure_timer();
+    }
+
+    fn item_delay(i: usize) -> f32 {
+        (i as f32 * STAGGER).min(0.2)
+    }
+
+    fn tick(&mut self, post: &mut Post) {
+        let now = Instant::now();
+        let dt = (now - self.last_tick).as_secs_f32().clamp(0.001, 0.05);
+        self.last_tick = now;
+        let t = self.t_open.elapsed().as_secs_f32();
+        let closing = self.closing;
+        for (i, k) in self.items_k.iter_mut().enumerate() {
+            if !closing && t >= Self::item_delay(i) {
+                k.set(1.0);
+            }
+            k.step(dt);
+        }
+        self.opacity.step(dt);
+        self.scale.step(dt);
+        self.hl_y.step(dt);
+        self.hl_a.step(dt);
+
+        if self.closing && (self.opacity.value <= 0.01 || self.opacity.settled()) {
+            post.destroy = true;
+            return;
+        }
+        if !self.render() {
+            post.destroy = true;
+            return;
+        }
+        let items_done = self.items_k.iter().all(|k| k.settled() && (closing || k.target >= 1.0));
+        if items_done && self.opacity.settled() && self.scale.settled() && self.hl_y.settled() && self.hl_a.settled() {
+            self.stop_timer();
+        }
+    }
+
+    fn fill_rr(&self, rc: D2D_RECT_F, r: f32, c: D2D1_COLOR_F) {
+        unsafe {
+            self.brush.SetColor(&c);
+            let rr = D2D1_ROUNDED_RECT { rect: rc, radiusX: r, radiusY: r };
+            self.g.d2d.FillRoundedRectangle(&rr, &self.brush);
+        }
+    }
+
+    fn text(&self, s: &[u16], f: &IDWriteTextFormat, rc: D2D_RECT_F, c: D2D1_COLOR_F) {
+        unsafe {
+            self.brush.SetColor(&c);
+            self.g.d2d.DrawText(s, f, &rc, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        }
+    }
+
+    /// Нарисовать кадр. false: отрисовка сломалась, меню надо закрыть.
+    fn render(&mut self) -> bool {
+        let s = self.s;
+        let d = self.g.d2d.clone();
+        self.g.clear();
+        if let Some(gl) = &self.glass {
+            let op = self.opacity.value.clamp(0.0, 1.0);
+            if op > 0.003 {
+                // та же пружина масштаба, что у D2D-содержимого
+                let k = self.scale.value;
+                let (ax, ay) = self.anchor;
+                let p = self.panel;
+                let (cx, cy) = ((p.left + p.right) / 2.0, (p.top + p.bottom) / 2.0);
+                let params = crate::dockglass::DockParams {
+                    view_size: [self.g.w as f32, self.g.h as f32],
+                    panel_center: [ax + (cx - ax) * k, ay + (cy - ay) * k],
+                    panel_half: [(p.right - p.left) / 2.0 * k, (p.bottom - p.top) / 2.0 * k],
+                    radius: RADIUS * s * k,
+                    liquid: 0.35,
+                    dpi: s,
+                    mouse: [-1.0, -1.0],
+                    opacity: op,
+                    ..Default::default()
+                };
+                gl.draw(&self.g, &params);
+            }
+        }
+        let res = unsafe {
+            d.BeginDraw();
+            d.SetTransform(&Matrix3x2::identity());
+            let op = self.opacity.value.clamp(0.0, 1.0);
+            if op > 0.003 {
+                let k = self.scale.value;
+                let (ax, ay) = self.anchor;
+                d.SetTransform(&Matrix3x2 { m11: k, m12: 0.0, m21: 0.0, m22: k, m31: ax * (1.0 - k), m32: ay * (1.0 - k) });
+                let layered = op < 0.999;
+                if layered {
+                    let lp = D2D1_LAYER_PARAMETERS1 {
+                        contentBounds: rect(-1e6, -1e6, 1e6, 1e6),
+                        geometricMask: std::mem::ManuallyDrop::new(None),
+                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        maskTransform: Matrix3x2::identity(),
+                        opacity: op,
+                        opacityBrush: std::mem::ManuallyDrop::new(None),
+                        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                    };
+                    d.PushLayer(&lp, None);
+                }
+                self.draw_body(s);
+                if layered {
+                    d.PopLayer();
+                }
+            }
+            d.EndDraw(None, None)
+        };
+        if let Err(e) = res {
+            crate::log(&format!("меню: EndDraw: {e}"));
+            return false;
+        }
+        unsafe {
+            // без ожидания vsync: темп задаёт таймер, а UI-поток не блокируется (остров тоже рисует)
+            let _ = self.g.swap.Present(0, DXGI_PRESENT(0));
+        }
+        true
+    }
+
+    fn draw_body(&self, s: f32) {
+        let p = self.panel;
+        let r = RADIUS * s;
+        if self.glass.is_none() {
+            // без стекла: мягкая тень из расширяющихся скруглений и чёрная панель
+            let dy = 3.0 * s;
+            for i in (1..=8).rev() {
+                let e = i as f32 * 2.1 * s;
+                self.fill_rr(rect(p.left - e, p.top - e + dy, p.right + e, p.bottom + e + dy), r + e, color(0.0, 0.0, 0.0, 0.035));
+            }
+            self.fill_rr(p, r, color(0.0, 0.0, 0.0, 1.0));
+        } else {
+            // затемнение поверх стекла: над белым окном белый текст иначе почти не читается
+            self.fill_rr(p, r, color(0.03, 0.04, 0.07, 0.60));
+        }
+
+        // скользящая подсветка
+        let ha = self.hl_a.value.clamp(0.0, 1.0);
+        if ha > 0.003 {
+            let top = p.top + self.hl_y.value;
+            self.fill_rr(rect(p.left + PAD * s, top, p.right - PAD * s, top + ITEM_H * s), PLATE_R * s, color(1.0, 1.0, 1.0, 0.08 * ha));
+        }
+
+        // пункты
+        let left = p.left + PAD * s + INSET * s;
+        let right = p.right - PAD * s - INSET * s;
+        let icon_w = ICON_PX * s;
+        let text_l = if self.any_glyph { left + icon_w + 10.0 * s } else { left };
+        let check = [CHECK_GLYPH];
+        for (i, it) in self.items.iter().enumerate() {
+            let k = self.items_k[i].value.clamp(0.0, 1.0);
+            if k < 0.003 {
+                continue;
+            }
+            let (top, h) = self.rows[i];
+            let y0 = p.top + top + (1.0 - k) * 4.0 * s;
+            if it.separator {
+                let yy = (y0 + h / 2.0).floor();
+                let th = s.round().max(1.0);
+                unsafe {
+                    self.brush.SetColor(&color(1.0, 1.0, 1.0, 0.08 * k));
+                    self.g.d2d.FillRectangle(&rect(p.left + INSET * s, yy, p.right - INSET * s, yy + th), &self.brush);
+                }
+                continue;
+            }
+            let ex = &self.extras[i];
+            let c = if ex.disabled {
+                color(1.0, 1.0, 1.0, 0.36 * k)
+            } else if it.danger {
+                color(1.0, 0x45 as f32 / 255.0, 0x3A as f32 / 255.0, k)
+            } else {
+                color(1.0, 1.0, 1.0, 0.92 * k)
+            };
+            if let Some(gl) = &self.glyphs[i] {
+                self.text(gl, &self.icon_fmt, rect(left, y0, left + icon_w, y0 + h), c);
+            }
+            let mut right = right;
+            if ex.submenu {
+                self.text(&[CHEVRON_GLYPH], &self.check_fmt, rect(right - CHECK_PX * s, y0, right + 2.0 * s, y0 + h), color(1.0, 1.0, 1.0, if ex.disabled { 0.3 } else { 0.6 } * k));
+                right -= CHECK_PX * s + 6.0 * s;
+            }
+            if !self.hints[i].is_empty() {
+                unsafe {
+                    let _ = self.text_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                }
+                self.text(&self.hints[i], &self.text_fmt, rect(text_l, y0, right, y0 + h), color(1.0, 1.0, 1.0, if ex.disabled { 0.25 } else { 0.45 } * k));
+                unsafe {
+                    let _ = self.text_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                }
+                // место под подпись: примерно по длине (точная ширина не нужна, текст обрезается многоточием)
+                right -= (self.hints[i].len() as f32 * 7.2 + 14.0) * s;
+            }
+            let text_r = if it.checked { right - CHECK_PX * s - 8.0 * s } else { right };
+            if text_r > text_l {
+                self.text(&self.texts[i], &self.text_fmt, rect(text_l, y0, text_r, y0 + h), c);
+            }
+            if it.checked {
+                self.text(&check, &self.check_fmt, rect(right - CHECK_PX * s - 2.0 * s, y0, right + 2.0 * s, y0 + h), c);
+            }
+        }
+
+        // тонкий внутренний ободок
+        unsafe {
+            self.brush.SetColor(&color(1.0, 1.0, 1.0, 0.10));
+            let rr = D2D1_ROUNDED_RECT { rect: rect(p.left + 0.5, p.top + 0.5, p.right - 0.5, p.bottom - 0.5), radiusX: r - 0.5, radiusY: r - 0.5 };
+            self.g.d2d.DrawRoundedRectangle(&rr, &self.brush, 1.0, None);
+        }
+    }
+
+    fn on_message(&mut self, msg: u32, wp: WPARAM, lp: LPARAM, post: &mut Post) -> Option<LRESULT> {
+        let mouse = || {
+            let x = (lp.0 & 0xFFFF) as u16 as i16 as i32;
+            let y = ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+            (x, y)
+        };
+        match msg {
+            WM_MOUSEMOVE => {
+                let (x, y) = mouse();
+                // ложные WM_MOUSEMOVE (показ окна, смена захвата) не сбивают выбор с клавиатуры
+                if !self.closing && (x, y) != self.last_mouse {
+                    self.last_mouse = (x, y);
+                    let h = self.hit(x as f32, y as f32);
+                    self.set_hover(h);
+                }
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK => {
+                let (x, y) = mouse();
+                if !self.closing {
+                    if self.inside_panel(x as f32, y as f32) {
+                        self.pressed = true;
+                    } else {
+                        // клик мимо меню: закрываем, сам клик съедается (как у системных меню)
+                        self.close(post, true);
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONUP | WM_RBUTTONUP => {
+                let (x, y) = mouse();
+                if !self.closing {
+                    // отпускание сразу после открытия (тем же нажатием) не выбирает пункт
+                    let armed = self.pressed || self.t_open.elapsed().as_secs_f32() > 0.3;
+                    if let (true, Some(i)) = (armed, self.hit(x as f32, y as f32)) {
+                        self.set_hover(Some(i));
+                        self.choose(i, post);
+                    }
+                }
+                self.pressed = false;
+                Some(LRESULT(0))
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                if self.closing {
+                    return Some(LRESULT(0));
+                }
+                let vk = wp.0 as u16;
+                if vk == VK_ESCAPE.0 || vk == VK_MENU.0 || vk == VK_LWIN.0 || vk == VK_RWIN.0 {
+                    self.close(post, true);
+                } else if vk == VK_UP.0 {
+                    self.step_sel(-1);
+                } else if vk == VK_DOWN.0 {
+                    self.step_sel(1);
+                } else if vk == VK_HOME.0 {
+                    self.hover = None;
+                    self.step_sel(1);
+                } else if vk == VK_END.0 {
+                    self.hover = None;
+                    self.step_sel(-1);
+                } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
+                    if let Some(i) = self.hover {
+                        self.choose(i, post);
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            WM_ACTIVATE => {
+                if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                    self.close(post, false);
+                }
+                None
+            }
+            WM_KILLFOCUS | WM_CANCELMODE => {
+                self.close(post, false);
+                None
+            }
+            WM_CAPTURECHANGED => {
+                if lp.0 != self.hwnd.0 as isize {
+                    self.close(post, false);
+                }
+                Some(LRESULT(0))
+            }
+            WM_TIMER => {
+                if wp.0 == T_ANIM {
+                    self.tick(post);
+                }
+                Some(LRESULT(0))
+            }
+            WM_MENU_KILL => {
+                post.destroy = true;
+                Some(LRESULT(0))
+            }
+            WM_NCHITTEST if self.closing => Some(LRESULT(HTTRANSPARENT as isize)),
+            WM_MOUSEACTIVATE if self.closing => Some(LRESULT(MA_NOACTIVATE as isize)),
+            // окно уже нужного размера в физических пикселях: предложенный системой размер не нужен
+            WM_DPICHANGED => Some(LRESULT(0)),
+            WM_ERASEBKGND => Some(LRESULT(1)),
+            WM_PAINT => {
+                unsafe {
+                    let mut ps = PAINTSTRUCT::default();
+                    let _ = BeginPaint(self.hwnd, &mut ps);
+                    let _ = EndPaint(self.hwnd, &ps);
+                }
+                Some(LRESULT(0))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn apply(hwnd: HWND, post: Post) {
+    unsafe {
+        if let Some((owner, id)) = post.choose {
+            let _ = PostMessageW(Some(owner), WM_APP_MENU, WPARAM(id as usize), LPARAM(0));
+        }
+        if post.release_capture && GetCapture() == hwnd {
+            let _ = ReleaseCapture();
+        }
+        if let Some(fg) = post.restore_fg {
+            if IsWindow(Some(fg)).as_bool() {
+                let _ = SetForegroundWindow(fg);
+            }
+        }
+        if post.destroy {
+            let st = MENU.with(|m| {
+                m.try_borrow_mut().ok().and_then(|mut g| if g.as_ref().map(|s| s.hwnd == hwnd).unwrap_or(false) { g.take() } else { None })
+            });
+            if let Some(s) = &st {
+                OPEN.with(|o| o.set(false));
+                // владелец узнаёт, что меню закрылось (id 0): док снимает увеличение, если курсор ушёл
+                let _ = PostMessageW(Some(s.owner), WM_APP_MENU, WPARAM(0), LPARAM(0));
+            }
+            let _ = DestroyWindow(hwnd);
+            drop(st);
+        }
+    }
+}
+
+fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    if msg == WM_DESTROY {
+        // окно уничтожили снаружи (например, вместе с владельцем): освобождаем состояние
+        let st = MENU.with(|m| {
+            m.try_borrow_mut().ok().and_then(|mut g| if g.as_ref().map(|s| s.hwnd == hwnd).unwrap_or(false) { g.take() } else { None })
+        });
+        if st.is_some() {
+            OPEN.with(|o| o.set(false));
+        }
+        drop(st);
+        return None;
+    }
+    let mut post = Post::default();
+    let res = MENU.with(|m| {
+        // повторный вход (сообщение пришло изнутри нашего же обработчика): обычная обработка
+        let Ok(mut g) = m.try_borrow_mut() else { return None };
+        match g.as_mut() {
+            Some(st) if st.hwnd == hwnd => st.on_message(msg, wp, lp, &mut post),
+            _ => None,
+        }
+    });
+    apply(hwnd, post);
+    res
+}
+
+extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(hwnd, msg, wp, lp)));
+    match r {
+        Ok(Some(res)) => res,
+        Ok(None) => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        Err(_) => {
+            crate::log("паника в обработчике меню, закрываю");
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_MENU_KILL, WPARAM(0), LPARAM(0));
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+        }
+    }
+}
+
+/// Превью меню в PNG без показа окна (список переходов дока). Только тесты.
+#[cfg(test)]
+mod jumplist_preview {
+    use super::*;
+    use windows::core::{GUID, HSTRING};
+    use windows::Win32::Graphics::Direct3D11::*;
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::*;
+
+    fn read_back(g: &Gfx) -> Vec<u8> {
+        unsafe {
+            let mut td = D3D11_TEXTURE2D_DESC::default();
+            g.backbuf.GetDesc(&mut td);
+            let sd = D3D11_TEXTURE2D_DESC { Usage: D3D11_USAGE_STAGING, BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, MiscFlags: 0, ..td };
+            let mut st = None;
+            g.d3d.CreateTexture2D(&sd, None, Some(&mut st)).expect("staging");
+            let st = st.expect("staging");
+            g.ctx.CopyResource(&st, &g.backbuf);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            g.ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m)).expect("map");
+            let row = (td.Width * 4) as usize;
+            let mut out = vec![0u8; row * td.Height as usize];
+            for y in 0..td.Height as usize {
+                let src = std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), row);
+                out[y * row..(y + 1) * row].copy_from_slice(src);
+            }
+            g.ctx.Unmap(&st, 0);
+            out
+        }
+    }
+
+    /// PNG на сером «рабочем столе», чтобы было видно тень и края.
+    fn save_png(px: &[u8], w: u32, h: u32, path: &str) {
+        let mut out = px.to_vec();
+        for p in out.chunks_exact_mut(4) {
+            // предумноженный BGRA поверх фона
+            let a = p[3] as f32 / 255.0;
+            let bg = [0.42f32, 0.36, 0.32];
+            for (i, c) in p.iter_mut().take(3).enumerate() {
+                *c = ((*c as f32 / 255.0 + bg[i] * (1.0 - a)) * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+            p[3] = 255;
+        }
+        unsafe {
+            let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).expect("wic");
+            let stream = wic.CreateStream().expect("stream");
+            stream.InitializeFromFilename(&HSTRING::from(path), GENERIC_WRITE.0).expect("файл превью");
+            let enc = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()).expect("png");
+            enc.Initialize(&stream, WICBitmapEncoderNoCache).expect("enc init");
+            let mut frame = None;
+            let mut bag = None;
+            enc.CreateNewFrame(&mut frame, &mut bag).expect("frame");
+            let frame = frame.expect("frame");
+            frame.Initialize(bag.as_ref()).expect("frame init");
+            frame.SetSize(w, h).expect("size");
+            let mut fmt: GUID = GUID_WICPixelFormat32bppBGRA;
+            frame.SetPixelFormat(&mut fmt).expect("fmt");
+            frame.WritePixels(h, w * 4, &out).expect("write");
+            frame.Commit().expect("commit");
+            enc.Commit().expect("commit");
+        }
+    }
+
+    /// Меню как в show_inner, но окно не показывается и стекла нет (чёрная панель).
+    fn render_png(items: Vec<MenuItem>, opts: Opts, s: f32, path: &str) {
+        unsafe {
+            let hinst: HINSTANCE = GetModuleHandleW(None).expect("module").into();
+            assert!(register_class(hinst));
+            let mut extras = opts.extras.clone();
+            extras.resize(items.len(), Extra::default());
+            let mut rows = Vec::new();
+            let mut cy = PAD * s;
+            for it in &items {
+                let h = if it.separator { SEP_H } else { ITEM_H } * s;
+                rows.push((cy, h));
+                cy += h;
+            }
+            let ph = (cy + PAD * s).ceil() as i32;
+            let pw = (opts.width.unwrap_or(WIDTH) * s).round() as i32;
+            let m = (MARGIN * s).round() as i32;
+            let (ww, wh) = (pw + 2 * m, ph + 2 * m);
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP, CLASS, w!("AquaShell Menu Preview"), WS_POPUP, -30000, -30000, ww, wh, None, None, Some(hinst), None).expect("окно");
+            assert!(!IsWindowVisible(hwnd).as_bool());
+            let g = Gfx::new(hwnd, ww as u32, wh as u32).expect("gfx");
+            let brush = g.d2d.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 1.0), None).expect("кисть");
+            let icons = icon_family();
+            let text_fmt = text_format(&g.dwrite, w!("Segoe UI Variable Text"), TEXT_PX * s).expect("шрифт");
+            let icon_fmt = text_format(&g.dwrite, icons, ICON_PX * s).expect("значки");
+            let check_fmt = text_format(&g.dwrite, icons, CHECK_PX * s).expect("галочки");
+            icon_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER).unwrap();
+            check_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER).unwrap();
+            let mf = m as f32;
+            let n = items.len();
+            let now = Instant::now();
+            let glyphs = items
+                .iter()
+                .map(|it| {
+                    it.glyph.filter(|_| !it.separator).map(|c| {
+                        let mut b = [0u16; 2];
+                        c.encode_utf16(&mut b).to_vec()
+                    })
+                })
+                .collect();
+            let mut menu = Menu {
+                hwnd,
+                owner: HWND::default(),
+                prev_fg: HWND::default(),
+                texts: items.iter().map(|it| it.text.encode_utf16().collect()).collect(),
+                hints: extras.iter().map(|e| e.hint.encode_utf16().collect()).collect(),
+                glyphs,
+                any_glyph: items.iter().any(|it| it.glyph.is_some() && !it.separator),
+                items,
+                extras,
+                rows,
+                s,
+                panel: rect(mf, mf, mf + pw as f32, mf + ph as f32),
+                glass: None,
+                anchor: (mf + pw as f32 / 2.0, mf + ph as f32),
+                g,
+                brush,
+                text_fmt,
+                icon_fmt,
+                check_fmt,
+                opacity: Spring::unit(1.0, 0.3, 0.85),
+                scale: Spring::unit(1.0, 0.3, 0.85),
+                items_k: vec![Spring::unit(1.0, 0.3, 0.85); n],
+                hl_y: Spring::apple(0.0, 0.25, 0.9),
+                hl_a: Spring::unit(0.0, 0.2, 1.0),
+                hover: None,
+                last_mouse: (0, 0),
+                pressed: false,
+                closing: false,
+                timer: false,
+                t_open: now,
+                last_tick: now,
+            };
+            // подсветка на первом выбираемом пункте (как под курсором)
+            if let Some(i) = (0..n).find(|&i| menu.selectable(i)) {
+                menu.hover = Some(i);
+                menu.hl_y.snap(menu.rows[i].0);
+                menu.hl_a.snap(1.0);
+            }
+            // как render(), но без Present: во flip-модели после Present буфер уже другой
+            menu.g.clear();
+            let d = menu.g.d2d.clone();
+            d.BeginDraw();
+            d.SetTransform(&Matrix3x2::identity());
+            menu.draw_body(s);
+            d.EndDraw(None, None).expect("EndDraw");
+            let px = read_back(&menu.g);
+            save_png(&px, menu.g.w, menu.g.h, path);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    /// cargo test --release jumplist_menu_png -- --nocapture
+    #[test]
+    fn jumplist_menu_png() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let dir = env!("CARGO_MANIFEST_DIR");
+        let win = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+        let item = |id: u32, text: &str, glyph: char| MenuItem { id, text: text.into(), glyph: Some(glyph), checked: false, danger: false, separator: false };
+        let sep = || MenuItem { id: 0, text: String::new(), glyph: None, checked: false, danger: false, separator: true };
+        let cases: [(&str, String, Option<&str>, &str); 3] = [
+            ("jumplist_menu_explorer.png", format!("{win}\\explorer.exe"), None, "Проводник"),
+            ("jumplist_menu_word.png", String::new(), Some("Microsoft.Office.WINWORD.EXE.15"), "Документ1 - Word"),
+            ("jumplist_menu_chrome.png", String::new(), Some("Chrome"), "Новая вкладка - Google Chrome"),
+        ];
+        for (name, exe, aumid, win_title) in cases {
+            let jl = crate::jumplist::for_app(&exe, aumid);
+            let (mut items, extras) = crate::jumplist::menu_from(&jl, 99);
+            let jump_n = items.len();
+            // дальше обычная часть меню значка (как в dock.rs)
+            items.push(item(1000, win_title, '\u{E737}'));
+            items.push(sep());
+            items.push(item(900, "Новое окно", '\u{E710}'));
+            items.push(item(902, "Убрать из Дока", '\u{E77A}'));
+            items.push(item(940, "Показать в Проводнике", '\u{E838}'));
+            items.push(sep());
+            let mut c = item(903, "Закрыть", '\u{E711}');
+            c.danger = true;
+            items.push(c);
+            let opts = crate::jumplist::menu_opts(extras);
+            println!("{name}: пунктов списка {jump_n}");
+            render_png(items, opts, 1.5, &format!("{dir}\\{name}"));
+        }
+    }
+}
