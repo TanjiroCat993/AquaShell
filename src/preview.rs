@@ -27,6 +27,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::core::{w, Result, PCWSTR};
@@ -45,7 +46,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::anim::Spring;
-use crate::dockglass::{Backdrop, DockGlass, DockParams, WM_APP_BACKDROP};
+use crate::dockglass::{DockGlass, DockParams};
 use crate::gfx::{color, rect, Gfx};
 
 const CLASS: PCWSTR = w!("AquaShellPreview");
@@ -56,7 +57,7 @@ const WM_PREVIEW_KILL: u32 = 0x8000 + 0x3F2;
 const WM_MOUSELEAVE_: u32 = 0x02A3;
 /// присмотр, пока панель видна: курсор ушёл, окно закрылось, заголовок сменился
 const T_WATCH: usize = 1;
-const T_BACKDROP: usize = 2;
+const WM_PREVIEW_THUMBS: u32 = 0x8000 + 0x3F3;
 const WATCH_MS: u32 = 100;
 /// курсор в пустоте дольше этого: панель закрывается
 const LEAVE_MS: u64 = 250;
@@ -112,7 +113,7 @@ fn parse_config(get: &dyn Fn(&str) -> Option<String>) -> Config {
     Config {
         enabled: get("dock_preview").map(|v| v.trim() != "0").unwrap_or(true),
         size: num("dock_preview_size", 220.0).clamp(120.0, 360.0),
-        delay_ms: num("dock_preview_delay_ms", 350.0).clamp(0.0, 3000.0) as u32,
+        delay_ms: num("dock_preview_delay_ms", 0.0).clamp(0.0, 3000.0) as u32,
         liquid: get("dock_liquid").map(|v| v.trim() != "0").unwrap_or(true),
     }
 }
@@ -131,6 +132,7 @@ fn store_get(_key: &str) -> Option<String> {
 thread_local! {
     static CONFIG: Cell<Option<Config>> = const { Cell::new(None) };
     static STATE: RefCell<Option<Pv>> = const { RefCell::new(None) };
+    static SPARE: RefCell<Vec<Pv>> = const { RefCell::new(Vec::new()) };
     static CLASS_OK: Cell<bool> = const { Cell::new(false) };
     static TOP_CLASS_OK: Cell<bool> = const { Cell::new(false) };
     /// верхнее окно текущего превью (для показа и скрытия вне заимствования состояния), 0: нет
@@ -320,6 +322,7 @@ struct Card {
     title: Vec<u16>,
     /// миниатюра DWM (0: нет)
     thumb: isize,
+    thumb_ready: bool,
     /// окно не свёрнуто и DWM знает его размер: под миниатюрой прозрачная дыра
     live: bool,
     aspect: f32,
@@ -457,9 +460,11 @@ struct Pv {
     s: f32,
     cfg: Config,
     visible_mode: bool,
+    excluded: bool,
     g: Gfx,
     glass: Option<DockGlass>,
-    backdrop: Option<Backdrop>,
+    background: Option<u64>,
+    pending_thumbs: Option<mpsc::Receiver<Thumbnails>>,
     brush: ID2D1SolidColorBrush,
     title_fmt: IDWriteTextFormat,
     /// значок булавки у заголовка
@@ -491,10 +496,7 @@ struct Pv {
     tracking: bool,
     away_since: Option<Instant>,
     watch: bool,
-    ticks: u32,
     need_frame: bool,
-    backdrop_fresh: bool,
-    last_pull: Instant,
     last_frame: Instant,
     t0: Instant,
     region: (i32, i32, i32, i32),
@@ -613,17 +615,6 @@ fn hwnd_of(h: isize) -> HWND {
     HWND(h as *mut c_void)
 }
 
-fn window_title(h: isize) -> Vec<u16> {
-    let mut buf = [0u16; 256];
-    let n = unsafe { GetWindowTextW(hwnd_of(h), &mut buf) };
-    let v = buf[..n.max(0) as usize].to_vec();
-    if v.is_empty() {
-        "Окно".encode_utf16().collect()
-    } else {
-        v
-    }
-}
-
 fn class_of(h: HWND) -> String {
     let mut buf = [0u16; 64];
     let n = unsafe { GetClassNameW(h, &mut buf) };
@@ -667,6 +658,61 @@ fn visible_part(h: HWND, sz: SIZE) -> Option<RECT> {
 /// Чистая часть visible_part: fb внутри wr, рамки не толще 40 px. Источник DWM бывает трёх размеров:
 /// как окно (режем невидимые рамки), как видимая рамка (развёрнутые окна: DWM уже отрезал, не трогаем),
 /// как окно в другом масштабе (программа без поддержки DPI: рамки пересчитываем в масштаб источника).
+type Thumbnails = Vec<(isize, Option<Thumbnail>)>;
+
+struct Thumbnail {
+    id: isize,
+    aspect: f32,
+    live: bool,
+    crop: Option<RECT>,
+}
+
+impl Thumbnail {
+    fn load(dst: HWND, source: isize) -> Option<Self> {
+        let hwnd = hwnd_of(source);
+        let minimized = unsafe { IsIconic(hwnd).as_bool() };
+        let id = unsafe { DwmRegisterThumbnail(dst, hwnd) }.ok()?;
+        let mut result = Self { id, aspect: DEFAULT_ASPECT, live: false, crop: None };
+        if let Ok(size) = unsafe { DwmQueryThumbnailSourceSize(id) } {
+            if size.cx >= 64 && size.cy >= 48 {
+                result.crop = if minimized { None } else { visible_part(hwnd, size) };
+                let (w, h) = result.crop.map(|r| (r.right - r.left, r.bottom - r.top)).unwrap_or((size.cx, size.cy));
+                result.aspect = h as f32 / w.max(1) as f32;
+                result.live = !minimized;
+            }
+        }
+        Some(result)
+    }
+}
+
+impl Drop for Thumbnail {
+    fn drop(&mut self) {
+        if self.id != 0 {
+            unsafe { let _ = DwmUnregisterThumbnail(self.id); }
+        }
+    }
+}
+
+fn request_thumbnails(dst: isize, wins: Vec<isize>) -> Option<mpsc::Receiver<Thumbnails>> {
+    type Job = (isize, Vec<isize>, mpsc::Sender<Thumbnails>);
+    static WORKER: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<Job>(2);
+        std::thread::Builder::new().name("preview-thumbnails".into()).spawn(move || {
+            while let Ok((dst, wins, reply)) = rx.recv() {
+                let hwnd = hwnd_of(dst);
+                let loaded = wins.into_iter().map(|h| (h, Thumbnail::load(hwnd, h))).collect();
+                if reply.send(loaded).is_ok() {
+                    unsafe { let _ = PostMessageW(Some(hwnd), WM_PREVIEW_THUMBS, WPARAM(0), LPARAM(0)); }
+                }
+            }
+        }).ok().map(|_| tx)
+    }).as_ref()?;
+    let (tx, rx) = mpsc::channel();
+    worker.try_send((dst, wins, tx)).ok()?;
+    Some(rx)
+}
+
 fn crop_rect(wr: RECT, fb: RECT, sz: SIZE) -> Option<RECT> {
     let r = RECT { left: fb.left - wr.left, top: fb.top - wr.top, right: fb.right - wr.left, bottom: fb.bottom - wr.top };
     let (ww, wh) = (wr.right - wr.left, wr.bottom - wr.top);
@@ -737,31 +783,16 @@ impl Pv {
                 None
             }
         });
-        if let Some(t) = &top {
-            if !visible_mode && !test {
-                // как и основное окно: не попадать в захват фона стекла (иначе уголки отразятся в стекле)
-                unsafe {
-                    let _ = SetWindowDisplayAffinity(t.hwnd, WDA_EXCLUDEFROMCAPTURE);
-                }
+        let excluded = if !visible_mode && !test {
+            unsafe {
+                let main = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok();
+                let overlay = top.as_ref().is_none_or(|t| SetWindowDisplayAffinity(t.hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok());
+                main && overlay
             }
-        }
-        let glass = match DockGlass::new(&g) {
-            Ok(gl) => Some(gl),
-            Err(e) => {
-                crate::log(&format!("превью: стекло недоступно, рисую простую панель: {e}"));
-                None
-            }
+        } else {
+            false
         };
-        let mut backdrop = None;
-        if glass.is_some() && !visible_mode && !test {
-            match Backdrop::start(&g, HMONITOR(hmon as *mut _), mon, hwnd) {
-                Ok(b) => {
-                    b.set_fps(10);
-                    backdrop = Some(b);
-                }
-                Err(e) => crate::log(&format!("превью: захват фона не работает, беру снимок экрана: {e}")),
-            }
-        }
+        let glass = DockGlass::new(&g).ok();
         let brush = unsafe { g.d2d.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 1.0), None)? };
         let title_fmt = text_format(&g.dwrite, TITLE_PX * s)?;
         let badge_fmt = icon_format(&g.dwrite, 10.0 * s)?;
@@ -774,9 +805,11 @@ impl Pv {
             s,
             cfg,
             visible_mode,
+            excluded,
             g,
             glass,
-            backdrop,
+            background: None,
+            pending_thumbs: None,
             brush,
             title_fmt,
             badge_fmt,
@@ -801,10 +834,7 @@ impl Pv {
             tracking: false,
             away_since: None,
             watch: false,
-            ticks: 0,
             need_frame: false,
-            backdrop_fresh: false,
-            last_pull: now,
             last_frame: now,
             t0: now,
             region: (0, 0, 0, 0),
@@ -814,7 +844,6 @@ impl Pv {
 
     fn animating(&self) -> bool {
         self.need_frame
-            || self.backdrop_fresh
             || !self.px.settled()
             || !self.pb.settled()
             || !self.pw.settled()
@@ -852,49 +881,16 @@ impl Pv {
         unsafe { self.g.d2d.CreateBitmap(D2D_SIZE_U { width: ic.w, height: ic.h }, Some(ic.pixels.as_ptr() as *const _), ic.w * 4, &props).ok() }
     }
 
-    /// Новая карточка: миниатюра DWM, пропорции окна, для свёрнутых ещё и значок.
     fn new_card(&self, hwnd: isize, title: &str) -> Card {
-        let h = hwnd_of(hwnd);
-        let minimized = unsafe { IsIconic(h).as_bool() };
-        let mut thumb = 0isize;
-        let mut aspect = DEFAULT_ASPECT;
-        let mut src_ok = false;
-        let mut src = None;
-        if !self.test {
-            unsafe {
-                match DwmRegisterThumbnail(self.hwnd, h) {
-                    Ok(id) => {
-                        thumb = id;
-                        if let Ok(sz) = DwmQueryThumbnailSourceSize(id) {
-                            if sz.cx >= 64 && sz.cy >= 48 {
-                                src = if minimized { None } else { visible_part(h, sz) };
-                                let (w, hh) = src.map(|r| (r.right - r.left, r.bottom - r.top)).unwrap_or((sz.cx, sz.cy));
-                                aspect = hh as f32 / w.max(1) as f32;
-                                src_ok = true;
-                            }
-                        }
-                    }
-                    Err(e) => crate::log(&format!("превью: миниатюра окна {hwnd:#x} не создалась: {e}")),
-                }
-            }
-        }
-        // свёрнутое окно: у DWM может быть последний кадр, а может быть пусто. Значок рисуем у себя,
-        // миниатюру DWM поверх (без дыры): есть кадр и DWM рисует поверх нас, видно кадр; иначе значок.
-        let live = thumb != 0 && src_ok && !minimized;
-        let icon = if live || self.test {
-            None
-        } else {
-            crate::icons::for_window(hwnd, (ICON_PX * self.s * 1.5).round() as u32).and_then(|ic| self.make_bitmap(&ic))
-        };
-        let t: Vec<u16> = if title.trim().is_empty() { window_title(hwnd) } else { title.encode_utf16().collect() };
         Card {
             hwnd,
-            title: t,
-            thumb,
-            live,
-            aspect,
-            src,
-            icon,
+            title: title.encode_utf16().collect(),
+            thumb: 0,
+            thumb_ready: false,
+            live: false,
+            aspect: DEFAULT_ASPECT,
+            src: None,
+            icon: None,
             pinned: !self.test && crate::pins::is_pinned(hwnd),
             cl: CardLay::default(),
             k: Spring::unit(0.0, 0.26, 0.9),
@@ -905,6 +901,51 @@ impl Pv {
             closing: None,
             last: None,
         }
+    }
+
+    fn queue_thumbnails(&mut self) {
+        if self.test || !self.shown || self.pending_thumbs.is_some() {
+            return;
+        }
+        let wins: Vec<_> = self.cards.iter().filter(|c| !c.removing && !c.thumb_ready).map(|c| c.hwnd).collect();
+        if !wins.is_empty() {
+            self.pending_thumbs = request_thumbnails(self.hwnd.0 as isize, wins);
+        }
+    }
+
+    fn load_thumbnails(&mut self) {
+        use mpsc::TryRecvError;
+        let Some(rx) = &self.pending_thumbs else { return };
+        let items = match rx.try_recv() {
+            Ok(items) => items,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                self.pending_thumbs = None;
+                return;
+            }
+        };
+        self.pending_thumbs = None;
+        if !self.shown {
+            return;
+        }
+        let mut changed = false;
+        for (hwnd, thumbnail) in items {
+            if let Some(card) = self.cards.iter_mut().find(|c| c.hwnd == hwnd && !c.removing && !c.thumb_ready) {
+                card.thumb_ready = true;
+                if let Some(mut thumb) = thumbnail {
+                    card.thumb = std::mem::take(&mut thumb.id);
+                    card.aspect = thumb.aspect;
+                    card.live = thumb.live;
+                    card.src = thumb.crop;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.relayout(false);
+            self.kick();
+        }
+        self.queue_thumbnails();
     }
 
     fn max_panel(&self) -> (f32, f32) {
@@ -1041,28 +1082,18 @@ impl Pv {
         if self.watch {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), T_WATCH);
-                let _ = KillTimer(Some(self.hwnd), T_BACKDROP);
             }
             self.watch = false;
         }
     }
 
     /// Фон стекла сейчас: обои (режим «видно на скриншотах») или снимок экрана под окном.
-    /// Окно исключено из захвата (Backdrop), поэтому снимок верен и когда оно уже на экране.
     fn refresh_backdrop(&mut self) {
-        let Some(gl) = &self.glass else { return };
-        if self.visible_mode {
-            gl.backdrop_from_wallpaper(&self.g, self.mon, self.win);
-            return;
-        }
-        if let Some(b) = self.backdrop.as_mut() {
-            // забрать накопленные старые кадры: заодно сбрасывает флаг, без которого новых уведомлений не будет
-            b.pull(&self.g, gl, self.win.left, self.win.top);
-            b.set_fps(10);
-            self.last_pull = Instant::now();
-        }
-        if !self.window_on || self.backdrop.is_some() {
-            gl.backdrop_from_screen(&self.g, self.win.left, self.win.top);
+        if let Some(gl) = &self.glass {
+            if let Some(frame) = gl.popup_backdrop(&self.g, self.mon, self.win.left, self.win.top, !self.excluded, self.background) {
+                self.background = Some(frame);
+                self.kick();
+            }
         }
     }
 
@@ -1074,6 +1105,7 @@ impl Pv {
         let same_anchor = self.anchor == (ax, ay);
         self.anchor = (ax, ay);
         let overlap = was_visible && self.cards.iter().any(|c| !c.removing && wins.iter().any(|w| w.0 == c.hwnd));
+        self.pending_thumbs = None;
         let mut old: Vec<Card> = std::mem::take(&mut self.cards);
         if !overlap {
             // другая программа (или новое появление): старые миниатюры сразу освобождаем
@@ -1119,7 +1151,7 @@ impl Pv {
         if !was_visible {
             self.relayout(true);
             if !fading {
-                self.op.snap(0.0);
+                self.op.snap(0.72);
                 self.dy.snap(APPEAR_DY * s);
             }
             // быстрое появление: прозрачность и выезд снизу вверх пружиной
@@ -1134,7 +1166,7 @@ impl Pv {
             self.hover_part = Part::Body;
             self.pressed = None;
             self.liquid.snap(0.0);
-            self.refresh_backdrop();
+            self.background = None;
             self.region = (0, 0, 0, 0);
             self.t0 = Instant::now();
             if !self.window_on {
@@ -1174,9 +1206,7 @@ impl Pv {
         self.liquid.set(0.0);
         self.op = retune(&self.op, 0.16, 1.0, 0.0);
         self.dy.set(6.0 * self.s);
-        if let Some(b) = &self.backdrop {
-            b.set_fps(1);
-        }
+        self.pending_thumbs = None;
         self.kick();
     }
 
@@ -1186,7 +1216,7 @@ impl Pv {
         self.stop_watch();
         self.window_on = false;
         self.need_frame = false;
-        self.backdrop_fresh = false;
+        self.background = None;
         self.op.snap(0.0);
         self.dy.snap(0.0);
         self.mouse = None;
@@ -1218,13 +1248,6 @@ impl Pv {
             self.finish_hide(post);
             return;
         }
-        if self.backdrop_fresh {
-            self.backdrop_fresh = false;
-            if let (Some(b), Some(gl)) = (self.backdrop.as_mut(), self.glass.as_ref()) {
-                b.pull(&self.g, gl, self.win.left, self.win.top);
-                self.last_pull = Instant::now();
-            }
-        }
         if !self.render() {
             post.destroy = true;
         }
@@ -1253,11 +1276,12 @@ impl Pv {
         let p = self.panel();
         let radius = (RADIUS * s).min(p.h() / 2.0).max(0.0);
         let lq = self.liquid.value.clamp(0.0, 1.0);
+        let glass = self.glass.as_ref().filter(|_| self.test || self.background.is_some());
         let rects: Vec<(CardLay, f32)> = self.cards.iter().map(|c| (self.card_now(c), self.card_alpha(c))).collect();
         let (cr, tr_, icon_px) = (CARD_R * s, THUMB_R * s, ICON_PX * s);
         self.g.clear();
         if op > 0.003 && p.w() > 2.0 && p.h() > 2.0 {
-            if let Some(gl) = &self.glass {
+            if let Some(gl) = glass {
                 let time = self.t0.elapsed().as_secs_f32();
                 let mouse = self.mouse.map(|m| [m.0, m.1]).unwrap_or([-1.0, -1.0]);
                 let params = DockParams {
@@ -1297,7 +1321,7 @@ impl Pv {
             d.BeginDraw();
             d.SetTransform(&Matrix3x2::identity());
             if op > 0.003 {
-                if self.glass.is_none() {
+                if glass.is_none() {
                     // запасная панель без шейдера
                     self.fill_rr(p, radius, color(0.11, 0.11, 0.13, 0.90 * op));
                 }
@@ -1308,7 +1332,7 @@ impl Pv {
                         continue;
                     }
                     let hv = c.hov.value.clamp(0.0, 1.0);
-                    if hv > 0.003 && self.glass.is_none() {
+                    if hv > 0.003 && glass.is_none() {
                         self.fill_rr(r.card, cr, color(1.0, 1.0, 1.0, 0.10 * hv * a));
                     }
                     let rc = round_rect(r.thumb);
@@ -1614,7 +1638,6 @@ impl Pv {
             self.stop_watch();
             return;
         }
-        self.ticks = self.ticks.wrapping_add(1);
         let mut pt = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
@@ -1628,6 +1651,9 @@ impl Pv {
                 return;
             }
         }
+        self.load_thumbnails();
+        self.queue_thumbnails();
+        self.refresh_backdrop();
         // закрытые и спрятанные окна схлопываются, их миниатюры отпускаем сразу
         let mut changed = false;
         let mut popup: Option<isize> = None;
@@ -1669,41 +1695,14 @@ impl Pv {
             }
             self.relayout(false);
         }
-        if self.ticks % 5 == 0 {
-            let mut retitled = false;
-            for c in self.cards.iter_mut().filter(|c| !c.removing) {
-                let t = window_title(c.hwnd);
-                if t != c.title {
-                    c.title = t;
-                    retitled = true;
-                }
-                // закрепили или открепили из другого места (меню дока)
-                let pinned = crate::pins::is_pinned(c.hwnd);
-                if pinned != c.pinned {
-                    c.pinned = pinned;
-                    retitled = true;
-                }
-            }
-            if retitled {
-                self.kick();
-            }
+        let mut pinned_changed = false;
+        for c in self.cards.iter_mut().filter(|c| !c.removing) {
+            let pinned = crate::pins::is_pinned(c.hwnd);
+            pinned_changed |= pinned != c.pinned;
+            c.pinned = pinned;
         }
-    }
-
-    /// Новый кадр фона: не чаще 10 раз в секунду.
-    fn backdrop_arrived(&mut self) {
-        if !self.shown {
-            // спрятаны: не забираем, флаг захвата остаётся взведённым, новых будильников не будет
-            return;
-        }
-        let el = self.last_pull.elapsed().as_millis() as u64;
-        if el >= 100 {
-            self.backdrop_fresh = true;
+        if pinned_changed {
             self.kick();
-        } else {
-            unsafe {
-                SetTimer(Some(self.hwnd), T_BACKDROP, (100 - el).max(1) as u32, None);
-            }
         }
     }
 
@@ -1787,24 +1786,12 @@ impl Pv {
                 Some(LRESULT(0))
             }
             WM_RBUTTONDOWN | WM_RBUTTONUP => Some(LRESULT(0)),
-            WM_TIMER => {
-                match wp.0 {
-                    T_WATCH => self.watch_tick(post),
-                    T_BACKDROP => {
-                        unsafe {
-                            let _ = KillTimer(Some(self.hwnd), T_BACKDROP);
-                        }
-                        if self.shown {
-                            self.backdrop_fresh = true;
-                            self.kick();
-                        }
-                    }
-                    _ => {}
-                }
+            WM_TIMER if wp.0 == T_WATCH => {
+                self.watch_tick(post);
                 Some(LRESULT(0))
             }
-            WM_APP_BACKDROP => {
-                self.backdrop_arrived();
+            WM_PREVIEW_THUMBS => {
+                self.load_thumbnails();
                 Some(LRESULT(0))
             }
             WM_PREVIEW_KILL | WM_DISPLAYCHANGE => {
@@ -1898,6 +1885,11 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     if msg == WM_DESTROY {
         // окно уничтожили снаружи: освобождаем миниатюры и состояние
         let st = STATE.with(|m| m.try_borrow_mut().ok().and_then(|mut g| if g.as_ref().map(|s| s.hwnd == hwnd).unwrap_or(false) { g.take() } else { None }));
+        SPARE.with(|pool| {
+            if let Ok(mut pool) = pool.try_borrow_mut() {
+                pool.retain(|p| p.hwnd != hwnd);
+            }
+        });
         if st.is_some() {
             SHOWN.with(|v| v.set(false));
             PANEL_SCREEN.with(|p| p.set(None));
@@ -1958,10 +1950,7 @@ fn create(hmon: HMONITOR, mon: RECT, s: f32, cfg: Config, visible_mode: bool, he
         )?;
         let top = create_top(hinst, hwnd, win, WS_EX_TOPMOST);
         match Pv::new(hwnd, top, hmon.0 as isize, mon, win, s, cfg, visible_mode, false) {
-            Ok(p) => {
-                TOP_HWND.with(|t| t.set(p.top.as_ref().map(|t| t.hwnd.0 as isize).unwrap_or(0)));
-                Ok(Some(p))
-            }
+            Ok(p) => Ok(Some(p)),
             Err(e) => {
                 if let Some(t) = top {
                     let _ = DestroyWindow(t);
@@ -1973,7 +1962,74 @@ fn create(hmon: HMONITOR, mon: RECT, s: f32, cfg: Config, visible_mode: bool, he
     }
 }
 
-fn show_inner(anchor_center_x: i32, anchor_bottom_y: i32, wins: Vec<(isize, String)>, hmon: HMONITOR) -> Result<()> {
+fn take_spare(hmon: isize) -> Option<Pv> {
+    SPARE.with(|p| {
+        let mut pool = p.borrow_mut();
+        let pos = pool.iter().position(|v| v.hmon == hmon)?;
+        Some(pool.swap_remove(pos))
+    })
+}
+
+fn stash(mut st: Pv) {
+    st.stop_watch();
+    st.pending_thumbs = None;
+    st.cards.clear();
+    st.window_on = false;
+    st.shown = false;
+    st.pressed = None;
+    st.mouse = None;
+    st.tracking = false;
+    SHOWN.with(|v| v.set(false));
+    PANEL_SCREEN.with(|p| p.set(None));
+    TOP_HWND.with(|t| t.set(0));
+    unsafe {
+        if let Some(top) = &st.top {
+            let _ = ShowWindow(top.hwnd, SW_HIDE);
+        }
+        let _ = ShowWindow(st.hwnd, SW_HIDE);
+    }
+    SPARE.with(|p| p.borrow_mut().push(st));
+}
+
+pub(crate) fn warm(hmon: HMONITOR, mon: RECT, s: f32, anchor: i32, visible: bool) {
+    let cfg = config();
+    if !cfg.enabled {
+        return;
+    }
+    let h = window_height(&cfg, s, mon, anchor, 2);
+    let hm = hmon.0 as isize;
+    if STATE.with(|p| p.borrow().as_ref().is_some_and(|v| v.hmon == hm))
+        || SPARE.with(|p| p.borrow().iter().any(|v| v.hmon == hm))
+    {
+        return;
+    }
+    match create(hmon, mon, s, cfg, visible, h) {
+        Ok(Some(st)) => SPARE.with(|p| p.borrow_mut().push(st)),
+        Ok(None) => {}
+        Err(e) => crate::log(&format!("превью: не удалось подготовить графику: {e}")),
+    }
+}
+
+pub(crate) fn refresh_titles(wins: &[crate::winlist::AppWindow]) {
+    STATE.with(|state| {
+        let Ok(mut state) = state.try_borrow_mut() else { return };
+        let Some(p) = state.as_mut().filter(|p| p.shown) else { return };
+        let mut changed = false;
+        for card in p.cards.iter_mut().filter(|c| !c.removing) {
+            if let Some(w) = wins.iter().find(|w| w.hwnd == card.hwnd) {
+                if !w.title.is_empty() && !card.title.iter().copied().eq(w.title.encode_utf16()) {
+                    card.title = w.title.encode_utf16().collect();
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            p.kick();
+        }
+    });
+}
+
+fn show_inner(anchor_center_x: i32, anchor_bottom_y: i32, wins: Vec<(isize, String)>, hmon: HMONITOR, visible: bool, icon: Option<&crate::icons::Icon>, started: Instant) -> Result<()> {
     let cfg = config();
     if !cfg.enabled || wins.is_empty() || hmon.0.is_null() {
         hide();
@@ -1987,20 +2043,35 @@ fn show_inner(anchor_center_x: i32, anchor_bottom_y: i32, wins: Vec<(isize, Stri
     if mon.right <= mon.left || mon.bottom <= mon.top {
         return Ok(());
     }
-    let visible_mode = store_get("dock_visible").map(|v| v.trim() == "1").unwrap_or(false);
-    let need_h = window_height(&cfg, s, mon, anchor_bottom_y, wins.len().div_ceil(COLS));
+    let rows = wins.len().div_ceil(COLS);
+    let need_h = window_height(&cfg, s, mon, anchor_bottom_y, rows).min(mon.bottom - mon.top);
     let hm = hmon.0 as isize;
-    let fits = STATE.with(|m| {
-        m.borrow().as_ref().map(|p| p.hmon == hm && (p.s - s).abs() < 0.01 && p.visible_mode == visible_mode && p.mon == mon && p.win.top <= mon.bottom - need_h)
-    });
-    if fits != Some(true) {
+    let fits = |p: &Pv| {
+        p.hmon == hm && (p.s - s).abs() < 0.01 && p.visible_mode == visible && p.mon == mon
+            && p.win.top <= mon.bottom - need_h && unsafe { p.g.d3d.GetDeviceRemovedReason() }.is_ok()
+    };
+    if !STATE.with(|m| m.borrow().as_ref().is_some_and(|p| fits(p))) {
         if let Some(old) = take_state() {
-            destroy_state(old);
+            if old.hmon == hm {
+                destroy_state(old);
+            } else {
+                stash(old);
+            }
         }
-        match create(hmon, mon, s, cfg, visible_mode, need_h)? {
-            Some(p) => STATE.with(|m| *m.borrow_mut() = Some(p)),
-            None => return Ok(()),
+        let mut reused = None;
+        if let Some(old) = take_spare(hm) {
+            if fits(&old) {
+                reused = Some(old);
+            } else {
+                destroy_state(old);
+            }
         }
+        let Some(state) = (match reused {
+            Some(state) => Some(state),
+            None => create(hmon, mon, s, cfg, visible, need_h)?,
+        }) else { return Ok(()) };
+        TOP_HWND.with(|t| t.set(state.top.as_ref().map_or(0, |top| top.hwnd.0 as isize)));
+        STATE.with(|m| *m.borrow_mut() = Some(state));
     }
     let mut post = Post::default();
     let hwnd = STATE.with(|m| {
@@ -2010,18 +2081,33 @@ fn show_inner(anchor_center_x: i32, anchor_bottom_y: i32, wins: Vec<(isize, Stri
         Some(p.hwnd)
     });
     if let Some(h) = hwnd {
+        let rendered = !post.destroy;
         apply(h, post);
+        if rendered {
+            crate::log(&format!("превью: открыто за {:.1} мс", started.elapsed().as_secs_f64() * 1000.0));
+            STATE.with(|m| {
+                let mut state = m.borrow_mut();
+                if let Some(p) = state.as_mut().filter(|p| p.hwnd == h && p.shown) {
+                    if p.cards.iter().any(|c| !c.live && c.icon.is_none()) {
+                        let bitmap = icon.and_then(|ic| p.make_bitmap(ic));
+                        if let Some(bitmap) = bitmap {
+                            for card in p.cards.iter_mut().filter(|c| !c.live && c.icon.is_none()) {
+                                card.icon = Some(bitmap.clone());
+                            }
+                            p.kick();
+                        }
+                    }
+                    p.queue_thumbnails();
+                }
+            });
+        }
     }
     Ok(())
 }
 
-// ---------------- публичный интерфейс ----------------
-
-/// Показать превью окон над точкой: низ панели у anchor_bottom_y, центр по anchor_center_x
-/// (экранные координаты, панель целиком на мониторе hmon). Уже показано для другого значка:
-/// панель переезжает и меняет содержимое. wins: (HWND как isize, заголовок; пустой = взять у окна).
-pub fn show(anchor_center_x: i32, anchor_bottom_y: i32, wins: Vec<(isize, String)>, hmon: HMONITOR) {
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| show_inner(anchor_center_x, anchor_bottom_y, wins, hmon)));
+/// Показать карточки окон у значка на заданном мониторе. Заголовки берутся из снимка списка окон.
+pub fn show(anchor_center_x: i32, anchor_bottom_y: i32, wins: Vec<(isize, String)>, hmon: HMONITOR, visible: bool, icon: Option<&crate::icons::Icon>, started: Instant) {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| show_inner(anchor_center_x, anchor_bottom_y, wins, hmon, visible, icon, started)));
     match r {
         Ok(Ok(())) => {}
         Ok(Err(e)) => crate::log(&format!("превью не открылось: {e}")),
@@ -2114,6 +2200,9 @@ pub fn shutdown() {
     if let Some(st) = take_state() {
         destroy_state(st);
     }
+    for st in SPARE.with(|p| std::mem::take(&mut *p.borrow_mut())) {
+        destroy_state(st);
+    }
 }
 
 // ---------------- тесты ----------------
@@ -2136,7 +2225,7 @@ mod tests {
     #[test]
     fn preview_config_defaults_and_clamps() {
         let c = parse_config(&|_| None);
-        assert_eq!(c, Config { enabled: true, size: 220.0, delay_ms: 350, liquid: true });
+        assert_eq!(c, Config { enabled: true, size: 220.0, delay_ms: 0, liquid: true });
         let get = |k: &str| match k {
             "dock_preview" => Some("0".to_string()),
             "dock_preview_size" => Some("999".to_string()),
@@ -2151,7 +2240,7 @@ mod tests {
             "dock_preview_delay_ms" => Some("мусор".to_string()),
             _ => None,
         };
-        assert_eq!(parse_config(&get2), Config { enabled: true, size: 120.0, delay_ms: 350, liquid: true });
+        assert_eq!(parse_config(&get2), Config { enabled: true, size: 120.0, delay_ms: 0, liquid: true });
     }
 
     #[test]

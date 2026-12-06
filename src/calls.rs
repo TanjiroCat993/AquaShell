@@ -3,9 +3,8 @@
 //! состояние AudioSessionStateActive). Сессии смотрим на всех включённых микрофонах: Discord может
 //! писать не с устройства по умолчанию.
 //!
-//! Отдельный поток «calls»: проверка раз в 2 с (только пока включено), команды без задержки.
-//! Микрофон Discord и выход из его звонка управляются сочетаниями из настроек Discord.
-//! Звук звонка и микрофон Telegram переключаются через ISimpleAudioVolume с восстановлением после звонка.
+//! Поток «calls» читает Core Audio и кнопки Discord через UI Automation во время звонка.
+//! При недоступной автоматизации остаются настроенные сочетания и управление сессией звука.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -13,13 +12,15 @@ use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use windows::core::{Interface, PWSTR};
+use windows::core::{Interface, BSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Threading::*;
+use windows::Win32::System::Variant::*;
+use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW};
 
 pub const WM_APP_CALL: u32 = 0x8000 + 45;
 pub const DISCORD_MIC_KEY: &str = "notch_call_mic";
@@ -34,9 +35,11 @@ pub const CALL_APPS: [(&str, &str); 5] = [
     ("ayugram.exe", "AyuGram"),
 ];
 
-/// Сколько держать звонок после того, как микрофон закрылся (Discord на паузе ввода, переподключение).
+/// Запас для Telegram и AyuGram, когда захват приостановлен.
 const GRACE: Duration = Duration::from_secs(8);
 const POLL: Duration = Duration::from_secs(2);
+const DISCORD_POLL: Duration = Duration::from_millis(500);
+const DISCORD_END_GRACE: Duration = Duration::from_secs(1);
 /// Сколько пытаться вернуть выключенный нами звук, если сессий программы сейчас нет
 /// (Discord закрыли или он переподключает устройство): Windows помнит выключенный звук.
 const OURS_KEEP: Duration = Duration::from_secs(600);
@@ -54,11 +57,28 @@ pub struct CallInfo {
     pub out_muted: bool,
     /// У процесса есть сессии вывода, которые можно заглушить из чёлки.
     pub has_out: bool,
+    pub discord: DiscordStatus,
 }
 
 impl CallInfo {
     pub fn is_discord(&self) -> bool {
-        matches!(self.exe.as_str(), "discord.exe" | "discordptb.exe" | "discordcanary.exe")
+        is_discord_exe(&self.exe)
+    }
+
+    pub fn effective_mic_muted(&self) -> bool {
+        self.mic_muted || self.discord.deafened
+    }
+
+    pub fn can_toggle_out(&self) -> bool {
+        self.discord.can_toggle_out || (!self.discord.deafened && self.has_out)
+    }
+
+    pub fn can_use_discord(&self, action: DiscordAction, hotkey: Option<Hotkey>) -> bool {
+        self.is_discord() && match action {
+            DiscordAction::Mic => !self.discord.deafened && (self.discord.can_toggle_mic || hotkey.is_some()),
+            DiscordAction::Out => self.can_toggle_out(),
+            DiscordAction::Leave => self.discord.can_leave || hotkey.is_some(),
+        }
     }
 
     /// «12:34» или «1:02:03»
@@ -76,16 +96,35 @@ pub fn fmt_duration(secs: u64) -> String {
     }
 }
 
+fn is_discord_exe(exe: &str) -> bool {
+    matches!(exe, "discord.exe" | "discordptb.exe" | "discordcanary.exe")
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiscordStatus {
+    pub deafened: bool,
+    pub can_toggle_mic: bool,
+    pub can_toggle_out: bool,
+    pub can_leave: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscordAction {
+    Mic,
+    Out,
+    Leave,
+}
+
 pub enum Cmd {
-    Rescan,
-    ToggleMic,
-    DiscordMicSent(Instant),
-    ToggleOut,
+    ToggleMic(Instant),
+    ToggleOut(Instant),
+    Discord(String, Instant, DiscordAction, Option<Hotkey>),
     Enable(bool),
     Quit,
 }
 
 static STATE: Mutex<Option<CallInfo>> = Mutex::new(None);
+static DISCORD_HOTKEYS: Mutex<[Option<Hotkey>; 2]> = Mutex::new([None; 2]);
 static TX: Mutex<Option<Sender<Cmd>>> = Mutex::new(None);
 static NOTIFY: AtomicIsize = AtomicIsize::new(0);
 static STARTED: AtomicBool = AtomicBool::new(false);
@@ -95,6 +134,21 @@ static DONE: AtomicBool = AtomicBool::new(false);
 /// Текущий звонок (None: звонка нет или слежение выключено).
 pub fn snapshot() -> Option<CallInfo> {
     STATE.lock().ok()?.clone()
+}
+
+pub fn set_discord_hotkeys(mic: Option<Hotkey>, leave: Option<Hotkey>) {
+    if let Ok(mut keys) = DISCORD_HOTKEYS.lock() {
+        *keys = [mic, leave];
+    }
+}
+
+pub fn discord_hotkey(action: DiscordAction) -> Option<Hotkey> {
+    let keys = DISCORD_HOTKEYS.lock().ok()?;
+    match action {
+        DiscordAction::Mic => keys[0],
+        DiscordAction::Out => None,
+        DiscordAction::Leave => keys[1],
+    }
 }
 
 pub fn command(c: Cmd) {
@@ -117,20 +171,26 @@ pub fn start(notify: HWND, enabled: bool) {
         *g = Some(tx);
     }
     let r = std::thread::Builder::new().name("calls".into()).spawn(move || {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
+        let com_initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
         let mut w = Watch::new(enabled);
         loop {
+            let now = Instant::now();
             if w.enabled {
                 w.rescan();
             }
-            let wait = if w.enabled { POLL } else { Duration::from_secs(3600) };
+            let interval = if !w.enabled {
+                Duration::from_secs(3600)
+            } else if w.discord.values().any(|call| call.track.on) {
+                DISCORD_POLL
+            } else {
+                POLL
+            };
+            let wait = interval.saturating_sub(now.elapsed());
             match rx.recv_timeout(wait) {
-                Ok(Cmd::Rescan) | Err(RecvTimeoutError::Timeout) => {}
-                Ok(Cmd::ToggleMic) => w.toggle(true),
-                Ok(Cmd::DiscordMicSent(since)) => w.discord_mic_sent(since),
-                Ok(Cmd::ToggleOut) => w.toggle(false),
+                Err(RecvTimeoutError::Timeout) => {}
+                Ok(Cmd::ToggleMic(since)) => w.toggle_session(since, true),
+                Ok(Cmd::ToggleOut(since)) => w.toggle_session(since, false),
+                Ok(Cmd::Discord(exe, since, action, hotkey)) => w.discord_action(&exe, since, action, hotkey),
                 Ok(Cmd::Enable(on)) => {
                     w.enabled = on;
                     if !on {
@@ -144,7 +204,9 @@ pub fn start(notify: HWND, enabled: bool) {
             }
         }
         drop(w);
-        unsafe { CoUninitialize() };
+        if com_initialized {
+            unsafe { CoUninitialize() };
+        }
         DONE.store(true, Ordering::Release);
     });
     if r.is_err() {
@@ -224,10 +286,312 @@ pub fn decide(prev: Track, capture_active: bool, capture_exists: bool, render_ac
     Track { on: false, since: None, last_capture: prev.last_capture }
 }
 
+const MIC_OFF: &[&str] = &["Mute", "Mute Microphone", "Выключить микрофон", "Отключить микрофон"];
+const MIC_ON: &[&str] = &["Unmute", "Unmute Microphone", "Включить микрофон"];
+const OUT_OFF: &[&str] = &["Deafen", "Выключить звук", "Отключить звук"];
+const OUT_ON: &[&str] = &["Undeafen", "Включить звук"];
+const LEAVE: &[&str] = &[
+    "Disconnect", "Disconnect from Voice", "Disconnect from Voice Channel", "Disconnect from Call",
+    "Отключиться", "Отключиться от голосового канала", "Отключиться от звонка", "Выйти из звонка",
+];
+const VOICE_SETTINGS: &[&str] = &["Voice & Video", "Голос и видео"];
+
+fn named(name: &str, names: &[&str]) -> bool {
+    let name = name.to_lowercase();
+    names.iter().any(|candidate| name == candidate.to_lowercase())
+}
+
+struct DiscordUia {
+    client: IUIAutomation2,
+    buttons: IUIAutomationCondition,
+}
+
+impl DiscordUia {
+    fn new() -> windows::core::Result<Self> {
+        unsafe {
+            let client = CoCreateInstance::<_, IUIAutomation2>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+            client.SetConnectionTimeout(250)?;
+            client.SetTransactionTimeout(350)?;
+            let names = Self::name_condition(&client, &[MIC_OFF, MIC_ON, OUT_OFF, OUT_ON, LEAVE])?;
+            let control_type = |id: UIA_CONTROLTYPE_ID| {
+                let v = uia_variant(VT_I4, VARIANT_0_0_0 { lVal: id.0 });
+                client.CreatePropertyCondition(UIA_ControlTypePropertyId, &v)
+            };
+            let button = control_type(UIA_ButtonControlTypeId)?;
+            let checkbox = control_type(UIA_CheckBoxControlTypeId)?;
+            let interactive = client.CreateOrCondition(&button, &checkbox)?;
+            let buttons = client.CreateAndCondition(&interactive, &names)?;
+            Ok(Self { client, buttons })
+        }
+    }
+
+    fn name_condition(client: &IUIAutomation2, groups: &[&[&str]]) -> windows::core::Result<IUIAutomationCondition> {
+        let mut conditions = Vec::new();
+        for &name in groups.iter().flat_map(|group| group.iter()) {
+            unsafe {
+                let mut v = uia_variant(VT_BSTR, VARIANT_0_0_0 { bstrVal: std::mem::ManuallyDrop::new(BSTR::from(name)) });
+                let condition = client.CreatePropertyConditionEx(UIA_NamePropertyId, &v, PropertyConditionFlags_IgnoreCase);
+                let _ = VariantClear(&mut v);
+                conditions.push(Some(condition?));
+            }
+        }
+        unsafe { client.CreateOrConditionFromNativeArray(&conditions) }
+    }
+
+    fn find(&self, hwnd: HWND, condition: &IUIAutomationCondition) -> windows::core::Result<Vec<IUIAutomationElement>> {
+        unsafe {
+            let elements = self.client.ElementFromHandle(hwnd)?.FindAll(TreeScope_Descendants, condition)?;
+            (0..elements.Length()?).map(|i| elements.GetElement(i)).collect()
+        }
+    }
+}
+
+fn uia_variant(vt: VARENUM, data: VARIANT_0_0_0) -> VARIANT {
+    VARIANT { Anonymous: VARIANT_0 { Anonymous: std::mem::ManuallyDrop::new(VARIANT_0_0 { vt, Anonymous: data, ..Default::default() }) } }
+}
+
+struct UiaButton {
+    hwnd: HWND,
+    element: IUIAutomationElement,
+    invoke: Option<IUIAutomationInvokePattern>,
+    toggle: Option<IUIAutomationTogglePattern>,
+}
+
+impl UiaButton {
+    fn new(hwnd: HWND, element: IUIAutomationElement) -> Self {
+        let invoke = unsafe { element.GetCurrentPatternAs(UIA_InvokePatternId) }.ok();
+        let toggle = unsafe { element.GetCurrentPatternAs(UIA_TogglePatternId) }.ok();
+        Self { hwnd, element, invoke, toggle }
+    }
+
+    fn name(&self) -> Option<String> {
+        if !unsafe { IsWindowVisible(self.hwnd).as_bool() } {
+            return None;
+        }
+        unsafe { self.element.CurrentName() }.ok().map(|name| String::from_utf16_lossy(&name))
+    }
+
+    fn enabled(&self) -> bool {
+        (self.invoke.is_some() || self.toggle.is_some()) && unsafe { self.element.CurrentIsEnabled() }.is_ok_and(|b| b.as_bool())
+    }
+
+    fn muted(&self, off: &[&str], on: &[&str]) -> Option<bool> {
+        let name = self.name()?;
+        if named(&name, on) {
+            return Some(true);
+        }
+        if !named(&name, off) {
+            return None;
+        }
+        // Некоторые версии Electron сохраняют имя Mute/Deafen и меняют только checked/pressed.
+        let state = self.toggle.as_ref().and_then(|p| unsafe { p.CurrentToggleState() }.ok());
+        match state {
+            Some(ToggleState_On) => Some(true),
+            Some(ToggleState_Off) => Some(false),
+            _ => unsafe { self.element.CurrentAriaProperties() }.ok().and_then(|p| aria_muted(&String::from_utf16_lossy(&p))).or(Some(false)),
+        }
+    }
+
+    fn press(&self) -> windows::core::Result<()> {
+        if let Some(invoke) = &self.invoke {
+            unsafe { invoke.Invoke() }
+        } else if let Some(toggle) = &self.toggle {
+            unsafe { toggle.Toggle() }
+        } else {
+            unreachable!("кнопка проверена перед вызовом")
+        }
+    }
+}
+
+fn aria_muted(properties: &str) -> Option<bool> {
+    properties.split(';').find_map(|prop| {
+        let (key, value) = prop.split_once('=')?;
+        match (key.trim(), value.trim()) {
+            ("checked" | "pressed" | "aria-checked" | "aria-pressed", "true") => Some(true),
+            ("checked" | "pressed" | "aria-checked" | "aria-pressed", "false") => Some(false),
+            _ => None,
+        }
+    })
+}
+
+#[derive(Default)]
+struct DiscordControls {
+    mic: Option<UiaButton>,
+    out: Option<UiaButton>,
+    leave: Option<UiaButton>,
+    voice_window: Option<HWND>,
+    next_scan: Option<Instant>,
+}
+
+#[derive(Default)]
+struct DiscordReading {
+    mic: Option<bool>,
+    voice: Option<bool>,
+    status: DiscordStatus,
+}
+
+impl DiscordControls {
+    fn button(&self, action: DiscordAction) -> Option<&UiaButton> {
+        match action {
+            DiscordAction::Mic => self.mic.as_ref(),
+            DiscordAction::Out => self.out.as_ref(),
+            DiscordAction::Leave => self.leave.as_ref(),
+        }
+    }
+
+    fn refresh(&mut self, uia: &DiscordUia, windows: impl FnOnce() -> Vec<HWND>, now: Instant) -> DiscordReading {
+        let mut mic = self.mic.as_ref().and_then(|b| b.muted(MIC_OFF, MIC_ON));
+        let mut out = self.out.as_ref().and_then(|b| b.muted(OUT_OFF, OUT_ON));
+        let had_voice_button = self.leave.is_some();
+        let mut has_voice = self.leave.as_ref().is_some_and(|button| {
+            button.name().is_some_and(|name| named(&name, LEAVE))
+                && (unsafe { IsIconic(button.hwnd).as_bool() } || !uia_offscreen(&button.element))
+        });
+        let mut voice = has_voice.then_some(true);
+        let stale = (mic.is_none() && self.mic.is_some()) || (out.is_none() && self.out.is_some()) || (had_voice_button && !has_voice);
+        let missing = mic.is_none() || out.is_none() || !has_voice;
+        if stale || (missing && self.next_scan.is_none_or(|next| now >= next)) {
+            self.mic = None;
+            self.out = None;
+            self.leave = None;
+            let mut panel_visible = false;
+            let mut voice_window_checked = self.voice_window.is_some_and(|hwnd| !unsafe { IsWindow(Some(hwnd)).as_bool() });
+            for hwnd in windows() {
+                let Ok(elements) = uia.find(hwnd, &uia.buttons) else { continue };
+                let visible = !unsafe { IsIconic(hwnd).as_bool() };
+                let mut complete = true;
+                let mut panel = (None, None);
+                for element in elements {
+                    let Ok(name) = (unsafe { element.CurrentName() }) else {
+                        complete = false;
+                        continue;
+                    };
+                    if visible && uia_offscreen(&element) {
+                        continue;
+                    }
+                    let name = String::from_utf16_lossy(&name);
+                    if named(&name, MIC_OFF) || named(&name, MIC_ON) {
+                        panel.0.get_or_insert(element);
+                    } else if named(&name, OUT_OFF) || named(&name, OUT_ON) {
+                        panel.1.get_or_insert(element);
+                    } else if self.leave.is_none() && named(&name, LEAVE) {
+                        self.leave = Some(UiaButton::new(hwnd, element));
+                    }
+                }
+                voice_window_checked |= complete && visible && self.voice_window == Some(hwnd);
+                if let (Some(mic), Some(out)) = panel {
+                    panel_visible |= visible;
+                    if self.mic.is_none() {
+                        self.mic = Some(UiaButton::new(hwnd, mic));
+                        self.out = Some(UiaButton::new(hwnd, out));
+                    }
+                }
+            }
+            mic = self.mic.as_ref().and_then(|b| b.muted(MIC_OFF, MIC_ON));
+            out = self.out.as_ref().and_then(|b| b.muted(OUT_OFF, OUT_ON));
+            has_voice = self.leave.is_some();
+            if let Some(button) = &self.leave {
+                self.voice_window = Some(button.hwnd);
+            }
+            voice = if has_voice {
+                Some(true)
+            } else if panel_visible && voice_window_checked {
+                Some(false)
+            } else {
+                None
+            };
+            self.next_scan = Some(now + if self.voice_window.is_some() { DISCORD_POLL } else { Duration::from_secs(1) });
+        }
+        DiscordReading {
+            mic,
+            voice,
+            status: DiscordStatus {
+                deafened: out == Some(true),
+                can_toggle_mic: mic.is_some() && self.mic.as_ref().is_some_and(UiaButton::enabled),
+                can_toggle_out: out.is_some() && self.out.as_ref().is_some_and(UiaButton::enabled),
+                can_leave: has_voice && self.leave.as_ref().is_some_and(UiaButton::enabled),
+            },
+        }
+    }
+}
+
+fn uia_offscreen(element: &IUIAutomationElement) -> bool {
+    unsafe { element.CurrentIsOffscreen() }.is_ok_and(|value| value.as_bool())
+}
+
+#[derive(Default)]
+struct DiscordCall {
+    track: Track,
+    controls: DiscordControls,
+    mic_muted: bool,
+    capture_missing: Option<Instant>,
+    voice_missing: Option<Instant>,
+    ended_in_uia: bool,
+}
+
+impl DiscordCall {
+    fn update(&mut self, capture_active: bool, capture_exists: bool, reading: &DiscordReading, now: Instant) -> Track {
+        self.mic_muted = reading.mic.unwrap_or(self.mic_muted);
+        if self.ended_in_uia {
+            if capture_active && reading.voice != Some(true) {
+                return self.track;
+            }
+            self.ended_in_uia = false;
+        }
+        if !self.track.on {
+            if capture_active {
+                self.track = Track { on: true, since: Some(now), last_capture: Some(now) };
+            }
+            return self.track;
+        }
+        let muted = self.mic_muted || reading.status.deafened;
+        let capture_lost = if reading.voice == Some(true) {
+            !capture_exists && !muted
+        } else {
+            !capture_active && !(capture_exists && muted)
+        };
+        let voice_ended = confirmed_loss(&mut self.voice_missing, reading.voice == Some(false), now);
+        if confirmed_loss(&mut self.capture_missing, capture_lost, now) || voice_ended {
+            self.ended_in_uia = voice_ended && capture_active;
+            self.track = Track::default();
+            self.mic_muted = false;
+            self.capture_missing = None;
+            self.voice_missing = None;
+        }
+        self.track
+    }
+}
+
+fn confirmed_loss(since: &mut Option<Instant>, missing: bool, now: Instant) -> bool {
+    if !missing {
+        *since = None;
+        return false;
+    }
+    now.duration_since(*since.get_or_insert(now)) >= DISCORD_END_GRACE
+}
+
+unsafe extern "system" fn chromium_window(hwnd: HWND, param: LPARAM) -> windows::core::BOOL {
+    if unsafe { IsWindowVisible(hwnd).as_bool() } {
+        let mut class = [0; 64];
+        let len = unsafe { GetClassNameW(hwnd, &mut class) };
+        if len > 0 && String::from_utf16_lossy(&class[..len as usize]).starts_with("Chrome_WidgetWin_") {
+            let mut pid = 0;
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            if pid != 0 {
+                unsafe { &mut *(param.0 as *mut Vec<(HWND, u32)>) }.push((hwnd, pid));
+            }
+        }
+    }
+    true.into()
+}
+
 struct Watch {
     enabled: bool,
     names: HashMap<u32, (String, String)>,
     tracks: HashMap<String, Track>,
+    discord: HashMap<&'static str, DiscordCall>,
+    uia: Option<DiscordUia>,
+    uia_retry: Option<Instant>,
     cur: Option<CallInfo>,
     /// что выключили мы (вернуть после звонка): (exe, микрофон, звук)
     ours: Option<(String, bool, bool)>,
@@ -237,20 +601,34 @@ struct Watch {
 
 impl Watch {
     fn new(enabled: bool) -> Watch {
-        Watch { enabled, names: HashMap::new(), tracks: HashMap::new(), cur: None, ours: None, ours_at: None }
+        Watch { enabled, names: HashMap::new(), tracks: HashMap::new(), discord: HashMap::new(), uia: None, uia_retry: None, cur: None, ours: None, ours_at: None }
     }
 
-    fn exe_of(&mut self, pid: u32) -> (String, String) {
-        if let Some(v) = self.names.get(&pid) {
+    fn discord_reading(&mut self, exe: &'static str, call: &mut DiscordCall, now: Instant) -> DiscordReading {
+        if self.uia.is_none() && self.uia_retry.is_none_or(|next| now >= next) {
+            self.uia = DiscordUia::new().ok();
+            self.uia_retry = Some(now + Duration::from_secs(10));
+        }
+        let Some(uia) = &self.uia else { return DiscordReading::default() };
+        let names = &mut self.names;
+        call.controls.refresh(uia, || {
+            let mut windows: Vec<(HWND, u32)> = Vec::new();
+            let _ = unsafe { EnumWindows(Some(chromium_window), LPARAM(&mut windows as *mut _ as isize)) };
+            windows.into_iter().filter_map(|(hwnd, pid)| (Self::exe_of(names, pid).0 == exe).then_some(hwnd)).collect()
+        }, now)
+    }
+
+    fn exe_of(names: &mut HashMap<u32, (String, String)>, pid: u32) -> (String, String) {
+        if let Some(v) = names.get(&pid) {
             return v.clone();
         }
         let path = exe_path(pid);
         let name = path.rsplit('\\').next().unwrap_or("").to_lowercase();
         let v = (name, path);
-        if self.names.len() > 512 {
-            self.names.clear();
+        if names.len() > 512 {
+            names.clear();
         }
-        self.names.insert(pid, v.clone());
+        names.insert(pid, v.clone());
         v
     }
 
@@ -274,7 +652,7 @@ impl Watch {
                         if pid == 0 {
                             continue;
                         }
-                        let (exe, path) = self.exe_of(pid);
+                        let (exe, path) = Self::exe_of(&mut self.names, pid);
                         if app_label(&exe).is_none() {
                             continue;
                         }
@@ -299,34 +677,45 @@ impl Watch {
             let cap_active = mine.iter().any(|s| s.capture && s.active);
             let cap_exists = mine.iter().any(|s| s.capture);
             let ren_active = mine.iter().any(|s| !s.capture && s.active);
-            let prev = self.tracks.get(exe).copied().unwrap_or_default();
-            let t = decide(prev, cap_active, cap_exists, ren_active, now);
-            if t == Track::default() {
-                self.tracks.remove(exe);
+            let (t, discord, discord_mic) = if is_discord_exe(exe) {
+                let mut call = self.discord.remove(exe).unwrap_or_default();
+                let reading = if call.track.on || cap_active {
+                    self.discord_reading(exe, &mut call, now)
+                } else {
+                    DiscordReading::default()
+                };
+                let track = call.update(cap_active, cap_exists, &reading, now);
+                let mic = call.mic_muted;
+                if track.on || (cap_active && call.ended_in_uia) {
+                    self.discord.insert(exe, call);
+                }
+                (track, reading.status, mic)
             } else {
-                self.tracks.insert(exe.to_string(), t);
-            }
+                let prev = self.tracks.get(exe).copied().unwrap_or_default();
+                let track = decide(prev, cap_active, cap_exists, ren_active, now);
+                if track == Track::default() {
+                    self.tracks.remove(exe);
+                } else {
+                    self.tracks.insert(exe.to_string(), track);
+                }
+                (track, DiscordStatus::default(), false)
+            };
             if !t.on || best.is_some() {
                 continue;
             }
             let caps: Vec<&&Sess> = mine.iter().filter(|s| s.capture).collect();
             let outs: Vec<&&Sess> = mine.iter().filter(|s| !s.capture).collect();
             let all_muted = |v: &[&&Sess]| !v.is_empty() && v.iter().all(|s| s.vol.as_ref().and_then(|x| unsafe { x.GetMute() }.ok()).map(|b| b.as_bool()).unwrap_or(false));
-            let mut call = CallInfo {
+            let call = CallInfo {
                 app: label.to_string(),
                 exe: exe.to_string(),
-                path: mine.first().map(|s| s.path.clone()).unwrap_or_default(),
+                path: mine.first().map(|s| s.path.clone()).or_else(|| self.cur.as_ref().filter(|c| c.exe == exe).map(|c| c.path.clone())).unwrap_or_default(),
                 since: t.since.unwrap_or(now),
-                mic_muted: false,
-                out_muted: all_muted(&outs),
+                mic_muted: if is_discord_exe(exe) { discord_mic } else { all_muted(&caps) },
+                out_muted: discord.deafened || all_muted(&outs),
                 has_out: !outs.is_empty(),
+                discord,
             };
-            if call.is_discord() {
-                // Core Audio не видит внутреннее состояние микрофона Discord.
-                call.mic_muted = self.cur.as_ref().is_some_and(|c| c.exe == call.exe && c.since == call.since && c.mic_muted);
-            } else {
-                call.mic_muted = all_muted(&caps);
-            }
             best = Some(call);
         }
         // звонок закончился или сменилась программа: вернуть звук, который выключили мы. Если в прошлый
@@ -388,6 +777,7 @@ impl Watch {
             self.restore(&ss);
         }
         self.tracks.clear();
+        self.discord.clear();
         if self.cur.take().is_some() {
             if let Ok(mut g) = STATE.lock() {
                 *g = None;
@@ -396,18 +786,43 @@ impl Watch {
         }
     }
 
-    fn discord_mic_sent(&mut self, since: Instant) {
-        let Some(call) = self.cur.as_mut().filter(|c| c.is_discord() && c.since == since) else { return };
-        call.mic_muted = !call.mic_muted;
-        if let Ok(mut state) = STATE.lock() {
-            *state = Some(call.clone());
+    fn discord_action(&mut self, exe: &str, since: Instant, action: DiscordAction, hotkey: Option<Hotkey>) {
+        let current = self.cur.as_ref().filter(|c| c.exe == exe && c.since == since && c.can_use_discord(action, hotkey));
+        let Some(cur) = current else { return };
+        // Сначала вернуть вывод Windows, если он был заглушён отдельно от Discord.
+        if action == DiscordAction::Out && cur.out_muted && !cur.discord.deafened {
+            self.toggle_session(since, false);
+            return;
         }
-        notify();
+        let Some(call) = self.discord.get_mut(cur.exe.as_str()) else { return };
+        let button = call.controls.button(action).filter(|button| button.name().is_some_and(|name| match action {
+            DiscordAction::Mic => named(&name, MIC_OFF) || named(&name, MIC_ON),
+            DiscordAction::Out => named(&name, OUT_OFF) || named(&name, OUT_ON),
+            DiscordAction::Leave => named(&name, LEAVE),
+        }) && button.enabled());
+        if let Some(button) = button {
+            match button.press() {
+                Ok(()) => return,
+                Err(err) if err.code().0 as u32 == UIA_E_ELEMENTNOTAVAILABLE => call.controls.next_scan = None,
+                Err(err) => {
+                    crate::log(&format!("Discord: не удалось выполнить действие UI Automation: {err}"));
+                    return;
+                }
+            }
+        }
+        match action {
+            DiscordAction::Out => self.toggle_session(since, false),
+            DiscordAction::Mic | DiscordAction::Leave => {
+                if hotkey.is_some_and(|key| key.send()) && action == DiscordAction::Mic {
+                    call.mic_muted = !call.mic_muted;
+                }
+            }
+        }
     }
 
     /// Переключить микрофон (mic=true) или звук программы звонка.
-    fn toggle(&mut self, mic: bool) {
-        let Some(cur) = self.cur.clone() else { return };
+    fn toggle_session(&mut self, since: Instant, mic: bool) {
+        let Some(cur) = self.cur.clone().filter(|c| c.since == since) else { return };
         if mic && cur.is_discord() {
             return;
         }
@@ -436,11 +851,44 @@ impl Watch {
                 self.ours = None;
             }
         }
-        self.rescan();
     }
 }
 
-fn exe_path(pid: u32) -> String {
+/// Открыть раздел после появления настроек Discord. Вызывается из потока действия меню.
+pub fn select_discord_voice_settings(hwnd: isize) {
+    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    if com.is_err() {
+        return;
+    }
+    let select = || -> Option<()> {
+        let uia = DiscordUia::new().ok()?;
+        let names = DiscordUia::name_condition(&uia.client, &[VOICE_SETTINGS]).ok()?;
+        let hwnd = HWND(hwnd as *mut _);
+        for delay in [60, 120, 240] {
+            std::thread::sleep(Duration::from_millis(delay));
+            if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                break;
+            }
+            let Ok(elements) = uia.find(hwnd, &names) else { continue };
+            for element in elements {
+                let button = UiaButton::new(hwnd, element);
+                if button.enabled() && button.press().is_ok() {
+                    return Some(());
+                }
+                if let Ok(selection) = unsafe { button.element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) } {
+                    if unsafe { selection.Select() }.is_ok() {
+                        return Some(());
+                    }
+                }
+            }
+        }
+        None
+    };
+    let _ = select();
+    unsafe { CoUninitialize() };
+}
+
+pub(crate) fn exe_path(pid: u32) -> String {
     unsafe {
         let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
         let mut buf = [0u16; 520];
@@ -645,6 +1093,47 @@ mod tests {
         assert!(!decide(off, false, false, true, t0).on);
         // короткая пауза ввода внутри запаса: держим
         assert!(decide(a, false, true, false, t0 + Duration::from_secs(3)).on);
+    }
+
+    #[test]
+    fn discord_end_ignores_lingering_capture_after_voice_disconnect() {
+        let now = Instant::now();
+        let mut call = DiscordCall::default();
+        let connected = DiscordReading { voice: Some(true), ..Default::default() };
+        let disconnected = DiscordReading { voice: Some(false), ..Default::default() };
+        assert!(call.update(true, true, &connected, now).on);
+        let first_loss = now + DISCORD_POLL;
+        assert!(call.update(true, true, &disconnected, first_loss).on);
+        assert!(call.update(true, true, &connected, first_loss + DISCORD_POLL).on);
+        let second_loss = first_loss + DISCORD_END_GRACE;
+        assert!(call.update(true, true, &disconnected, second_loss).on);
+        let end = second_loss + DISCORD_END_GRACE;
+        assert!(!call.update(true, true, &disconnected, end).on);
+        assert!(!call.update(true, true, &disconnected, end + DISCORD_POLL).on);
+        assert_eq!(call.update(true, true, &connected, end + DISCORD_END_GRACE).since, Some(end + DISCORD_END_GRACE));
+    }
+
+    #[test]
+    fn discord_deafened_without_capture_stays_until_voice_disconnects() {
+        let now = Instant::now();
+        let mut call = DiscordCall::default();
+        let reading = DiscordReading {
+            voice: Some(true),
+            status: DiscordStatus { deafened: true, ..Default::default() },
+            ..Default::default()
+        };
+        assert!(call.update(true, true, &reading, now).on);
+        assert!(call.update(false, false, &reading, now + DISCORD_POLL).on);
+        let absent = DiscordReading::default();
+        assert!(call.update(false, false, &absent, now + DISCORD_END_GRACE).on);
+        assert!(!call.update(false, false, &absent, now + DISCORD_END_GRACE * 2).on);
+    }
+
+    #[test]
+    fn discord_aria_mute_state() {
+        assert_eq!(aria_muted("label=Mute;checked=true"), Some(true));
+        assert_eq!(aria_muted("aria-pressed=false"), Some(false));
+        assert_eq!(aria_muted("checked=mixed; disabled=false"), None);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Переход к системному экрану блокировки и обратно.
+//! Экран блокировки AquaShell и переход при системной блокировке Windows.
 
 use std::cell::RefCell;
 use std::ffi::OsString;
@@ -45,8 +45,6 @@ const HOTKEY: i32 = 1;
 const WAKE_TIMER: usize = 1;
 const SHOW_TIME: Duration = Duration::from_millis(350);
 const HIDE_TIME: Duration = Duration::from_millis(450);
-const LOCK_DELAY: Duration = Duration::from_secs(1);
-const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 const PREVIEW_TIME: Duration = Duration::from_secs(3);
 fn sounds_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join("Music").join("MacSounds")
@@ -63,7 +61,9 @@ enum Event {
     Preview,
     Locked,
     Unlocked,
-    Cancel(HWND),
+    SignIn(HWND, Option<Vector2>),
+    CancelPreview(HWND),
+    ClockChanged,
     Wake,
 }
 
@@ -122,12 +122,6 @@ pub fn update() {
     });
 }
 
-struct LockRequest {
-    lock_at: Option<Instant>,
-    expires_at: Instant,
-    played: bool,
-}
-
 struct State {
     hwnd: HWND,
     hinst: HINSTANCE,
@@ -135,7 +129,6 @@ struct State {
     overlay_class: bool,
     hotkey_registered: bool,
     locked: bool,
-    request: Option<LockRequest>,
     overlay: Option<Overlay>,
     wake_at: Option<Instant>,
 }
@@ -165,7 +158,7 @@ impl State {
             }
             Self {
                 hwnd, hinst, session_notifications, overlay_class, hotkey_registered, locked: false,
-                request: None, overlay: None, wake_at: None,
+                overlay: None, wake_at: None,
             }
         }
     }
@@ -173,7 +166,7 @@ impl State {
     fn handle(&mut self, event: Event) {
         match event {
             Event::Request => self.request_lock(),
-            Event::Preview if !self.locked && self.request.is_none() => {
+            Event::Preview if !self.locked && self.overlay.is_none() => {
                 if self.show(true) {
                     if let Some(overlay) = &mut self.overlay {
                         overlay.preview_until = Some(Instant::now() + PREVIEW_TIME);
@@ -183,15 +176,28 @@ impl State {
             Event::Locked => self.session_locked(),
             Event::Unlocked => {
                 self.locked = false;
-                self.request = None;
                 play_lock_sound("unlock.wav");
                 self.close_overlay();
             }
-            Event::Cancel(hwnd) if self.overlay.as_ref().is_some_and(|o| o.contains(hwnd)) => {
-                if self.request.as_ref().is_some_and(|r| r.lock_at.is_some()) {
-                    self.request = None;
+            Event::SignIn(hwnd, point) if !self.locked => {
+                if let Some(overlay) = &mut self.overlay {
+                    if overlay.accepts_sign_in(hwnd, point) {
+                        if overlay.preview_until.take().is_none() {
+                            play_lock_sound("unlock.wav");
+                        }
+                        overlay.animate_to(0.0, HIDE_TIME);
+                    }
                 }
-                self.close_overlay();
+            }
+            Event::CancelPreview(hwnd) => {
+                if self.overlay.as_ref().is_some_and(|o| o.preview_until.is_some() && o.contains(hwnd)) {
+                    self.close_overlay();
+                }
+            }
+            Event::ClockChanged => {
+                if let Some(overlay) = &mut self.overlay {
+                    overlay.clock.refresh_at = Instant::now();
+                }
             }
             Event::Wake => self.set_wake(None),
             _ => {}
@@ -199,13 +205,14 @@ impl State {
     }
 
     fn request_lock(&mut self) {
-        if self.locked || self.request.is_some() {
+        if self.locked || self.overlay.as_ref().is_some_and(|o| o.preview_until.is_none() && !o.is_closing()) {
             return;
         }
         if !self.session_notifications && !self.hwnd.is_invalid() {
             self.session_notifications = register_session(self.hwnd);
         }
-        if !enabled(ENABLED) || !self.session_notifications || !self.show(true) {
+        // Вход через кнопку закрывает окно AquaShell в текущем сеансе Windows.
+        if !enabled(ENABLED) || !self.show(true) {
             self.overlay = None;
             if !self.session_notifications {
                 play_lock_sound("lock.wav");
@@ -213,16 +220,7 @@ impl State {
             lock_workstation();
             return;
         }
-        let shown = Instant::now();
-        self.request = Some(LockRequest {
-            lock_at: Some(shown + LOCK_DELAY),
-            expires_at: shown + LOCK_TIMEOUT,
-            played: false,
-        });
-        self.set_wake(Some(shown + LOCK_DELAY));
-        if let Some(request) = &mut self.request {
-            request.played = play_lock_sound("lock.wav");
-        }
+        play_lock_sound("lock.wav");
     }
 
     fn session_locked(&mut self) {
@@ -230,8 +228,7 @@ impl State {
             return;
         }
         self.locked = true;
-        let played = self.request.take().is_some_and(|request| request.played);
-        if !played {
+        if self.overlay.as_ref().is_none_or(|o| o.preview_until.is_some() || o.is_closing()) {
             play_lock_sound("lock.wav");
         }
         if !enabled(ENABLED) {
@@ -270,18 +267,6 @@ impl State {
 
     fn update(&mut self) {
         let now = Instant::now();
-        if let Some(request) = &mut self.request {
-            if now >= request.expires_at {
-                self.request = None;
-                self.overlay = None;
-            } else if request.lock_at.is_some_and(|at| now >= at) {
-                request.lock_at = None;
-                if !lock_workstation() {
-                    self.request = None;
-                    self.close_overlay();
-                }
-            }
-        }
         if let Some(overlay) = &mut self.overlay {
             if overlay.preview_until.is_some_and(|at| now >= at) {
                 overlay.preview_until = None;
@@ -296,9 +281,10 @@ impl State {
                 }
             }
         }
-        let request_wake = self.request.as_ref().map(|r| r.lock_at.unwrap_or(r.expires_at));
-        let preview_wake = self.overlay.as_ref().and_then(|o| o.preview_until);
-        self.set_wake(request_wake.into_iter().chain(preview_wake).min());
+        let wake = self.overlay.as_ref().filter(|o| !o.is_closing()).map(|o| {
+            o.preview_until.map_or(o.clock.refresh_at, |end| end.min(o.clock.refresh_at))
+        });
+        self.set_wake(wake);
     }
 
     fn set_wake(&mut self, at: Option<Instant>) {
@@ -316,9 +302,8 @@ impl State {
                     self.wake_at = Some(at);
                 } else {
                     crate::log("экран блокировки: не удалось запустить таймер");
-                    self.overlay = None;
-                    if self.request.take().is_some_and(|r| r.lock_at.is_some()) {
-                        lock_workstation();
+                    if self.overlay.as_ref().is_some_and(|o| o.preview_until.is_some()) {
+                        self.close_overlay();
                     }
                 }
             }
@@ -351,12 +336,10 @@ fn register_session(hwnd: HWND) -> bool {
     false
 }
 
-fn lock_workstation() -> bool {
+fn lock_workstation() {
     if let Err(error) = unsafe { LockWorkStation() } {
         crate::log(&format!("экран блокировки: LockWorkStation ({:#x})", error.code().0));
-        return false;
     }
-    true
 }
 
 unsafe fn register_class(hinst: HINSTANCE, class: PCWSTR, proc: WNDPROC) -> bool {
@@ -375,6 +358,7 @@ unsafe extern "system" fn control_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         WM_HOTKEY if wp.0 == HOTKEY as usize => enqueue(Event::Request),
         WM_WTSSESSION_CHANGE if wp.0 == WTS_SESSION_LOCK as usize => enqueue(Event::Locked),
         WM_WTSSESSION_CHANGE if wp.0 == WTS_SESSION_UNLOCK as usize => enqueue(Event::Unlocked),
+        WM_TIMECHANGE => enqueue(Event::ClockChanged),
         WM_TIMER if wp.0 == WAKE_TIMER => enqueue(Event::Wake),
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
@@ -383,8 +367,15 @@ unsafe extern "system" fn control_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
 
 unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => enqueue(Event::Cancel(hwnd)),
-        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_CLOSE => enqueue(Event::Cancel(hwnd)),
+        WM_KEYDOWN if wp.0 == VK_RETURN.0 as usize || wp.0 == VK_SPACE.0 as usize => {
+            enqueue(Event::SignIn(hwnd, None));
+        }
+        WM_LBUTTONUP => {
+            let point = Vector2 { x: lp.0 as i16 as f32, y: (lp.0 >> 16) as i16 as f32 };
+            enqueue(Event::SignIn(hwnd, Some(point)));
+        }
+        WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => enqueue(Event::CancelPreview(hwnd)),
+        WM_CLOSE => enqueue(Event::CancelPreview(hwnd)),
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -400,8 +391,10 @@ fn enabled(key: &str) -> bool {
     crate::setting(key).as_deref() != Some("0")
 }
 
-fn play_lock_sound(name: &str) -> bool {
-    enabled(LOCK_SOUNDS) && play_sound(&sounds_dir().join(name))
+fn play_lock_sound(name: &str) {
+    if enabled(LOCK_SOUNDS) {
+        play_sound(&sounds_dir().join(name));
+    }
 }
 
 fn play_sound(path: &Path) -> bool {
@@ -454,18 +447,22 @@ fn session_info() -> Option<WTSINFOW> {
 struct Clock {
     date: Vec<u16>,
     time: Vec<u16>,
+    refresh_at: Instant,
 }
 
 impl Clock {
     fn now() -> Self {
         unsafe {
+            let sampled_at = Instant::now();
             let now = GetLocalTime();
             let mut date = [0u16; 96];
             let len = GetDateFormatEx(w!("ru-RU"), Default::default(), Some(&now), w!("dddd, d MMMM"), Some(&mut date), PCWSTR::null());
             let date = String::from_utf16_lossy(&date[..len.saturating_sub(1).max(0) as usize])
                 .to_lowercase().encode_utf16().collect();
             let time = format!("{:02}:{:02}", now.wHour, now.wMinute).encode_utf16().collect();
-            Self { date, time }
+            let elapsed_ms = u64::from(now.wSecond) * 1_000 + u64::from(now.wMilliseconds);
+            let refresh_at = sampled_at + Duration::from_millis(60_000u64.saturating_sub(elapsed_ms).max(1));
+            Self { date, time, refresh_at }
         }
     }
 }
@@ -519,15 +516,20 @@ unsafe fn decode_frame(wic: &IWICImagingFactory, frame: &IWICBitmapFrameDecode) 
 }
 
 fn account_picture(wic: &IWICImagingFactory) -> Option<IWICBitmap> {
-    if let Some(dir) = std::env::var_os("APPDATA").map(|root| PathBuf::from(root).join(r"Microsoft\Windows\AccountPictures")) {
+    let roaming = std::env::var_os("APPDATA").map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(|root| PathBuf::from(root).join(r"AppData\Roaming")));
+    if let Some(dir) = roaming.map(|root| root.join(r"Microsoft\Windows\AccountPictures")) {
         let mut files: Vec<_> = fs::read_dir(dir).into_iter().flatten().flatten()
-            .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+            .filter_map(|entry| {
+                let metadata = entry.metadata().ok()?;
+                metadata.is_file().then_some((metadata.modified().ok(), entry.path()))
+            })
             .collect();
         files.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
         for (_, path) in files {
             let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or_default().to_ascii_lowercase();
             let picture = match ext.as_str() {
-                "png" | "jpg" | "jpeg" | "bmp" | "gif" => load_picture(wic, &path).ok(),
+                "png" | "jpg" | "jpeg" | "jfif" | "bmp" | "gif" => load_picture(wic, &path).ok(),
                 "accountpicture-ms" => load_account_container(wic, &path),
                 _ => None,
             };
@@ -616,28 +618,26 @@ impl Overlay {
     fn show(hinst: HINSTANCE, activate: bool) -> Result<Self> {
         unsafe {
             let previous_focus = if activate { GetForegroundWindow() } else { HWND::default() };
-            let focus_monitor = MonitorFromWindow(previous_focus, MONITOR_DEFAULTTOPRIMARY);
             let wic: Option<IWICImagingFactory> = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok();
             let wallpaper = wic.as_ref().and_then(|wic| load_picture(wic, &wallpaper()?).ok());
             let account = Account::load(wic.as_ref());
             let clock = Clock::now();
             let amount = if activate { 0.0 } else { 1.0 };
             let mut windows = Vec::new();
-            let mut focus = None;
-            for (monitor, bounds, _) in crate::island::monitors() {
-                let window = MonitorWindow::new(hinst, bounds, wallpaper.as_ref(), account.picture.as_ref())?;
-                window.draw(&clock, &account, amount)?;
-                if monitor == focus_monitor.0 as isize {
-                    focus = Some(window.hwnd);
-                }
+            let monitors = crate::island::monitors();
+            let primary = monitors.iter().position(|&(_, _, primary)| primary).unwrap_or(0);
+            for (index, (_, bounds, _)) in monitors.into_iter().enumerate() {
+                let mut window = MonitorWindow::new(hinst, bounds, wallpaper.as_ref(), &account, index == primary)?;
+                window.set_time(&clock.time);
+                window.draw(&clock, &account, amount, 0.0)?;
                 windows.push(window);
             }
-            let first = windows.first().ok_or_else(|| Error::from(E_FAIL))?.hwnd;
+            let focus = windows.get(primary).ok_or_else(|| Error::from(E_FAIL))?.hwnd;
             for window in &windows {
                 SetWindowPos(window.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)?;
             }
-            if activate {
-                let _ = SetForegroundWindow(focus.unwrap_or(first));
+            if activate && SetForegroundWindow(focus).as_bool() {
+                let _ = SetFocus(Some(focus));
             }
             let mut overlay = Self { windows, previous_focus, account, clock, amount, animation: None, preview_until: None };
             if activate {
@@ -651,33 +651,62 @@ impl Overlay {
         self.windows.iter().any(|window| window.hwnd == hwnd)
     }
 
+    fn accepts_sign_in(&self, hwnd: HWND, point: Option<Vector2>) -> bool {
+        !self.is_closing() && self.windows.iter().any(|window| {
+            window.hwnd == hwnd && window.sign_in.as_ref().is_some_and(|ui| {
+                point.is_none_or(|point| ui.contains(point))
+            })
+        })
+    }
+
+    fn is_closing(&self) -> bool {
+        self.animation.as_ref().is_some_and(|animation| animation.to == 0.0)
+    }
+
     fn animate_to(&mut self, to: f32, duration: Duration) {
         if self.animation.as_ref().is_some_and(|a| a.to == to && !duration.is_zero()) {
             return;
         }
-        self.clock = Clock::now();
         self.animation = Some(Transition { start: Instant::now(), duration, from: self.amount, to });
     }
 
     fn update(&mut self, now: Instant) -> Result<bool> {
-        let Some(animation) = &self.animation else { return Ok(true) };
-        let fraction = if animation.duration.is_zero() {
-            1.0
-        } else {
-            (now.saturating_duration_since(animation.start).as_secs_f32() / animation.duration.as_secs_f32()).min(1.0)
-        };
-        if fraction >= 1.0 && animation.to == 0.0 {
-            return Ok(false);
-        }
-        let amount = crate::anim::lerp(animation.from, animation.to, fraction * fraction * (3.0 - 2.0 * fraction));
-        if amount != self.amount || animation.duration.is_zero() {
-            for window in &self.windows {
-                window.draw(&self.clock, &self.account, amount)?;
+        let refresh = now >= self.clock.refresh_at && !self.is_closing();
+        if refresh {
+            let clock = Clock::now();
+            if clock.time != self.clock.time {
+                for window in &mut self.windows {
+                    window.set_time(&clock.time);
+                }
             }
-            self.amount = amount;
+            self.clock = clock;
         }
-        if fraction >= 1.0 {
-            self.animation = None;
+
+        let mut shift = 0.0;
+        let mut redraw = refresh;
+        if let Some(animation) = &self.animation {
+            let fraction = if animation.duration.is_zero() {
+                1.0
+            } else {
+                (now.saturating_duration_since(animation.start).as_secs_f32() / animation.duration.as_secs_f32()).min(1.0)
+            };
+            if fraction >= 1.0 && animation.to == 0.0 {
+                return Ok(false);
+            }
+            let progress = fraction * fraction * (3.0 - 2.0 * fraction);
+            self.amount = crate::anim::lerp(animation.from, animation.to, progress);
+            if animation.to == 0.0 {
+                shift = -74.0 * progress;
+            }
+            if fraction >= 1.0 {
+                self.animation = None;
+            }
+            redraw = true;
+        }
+        if redraw {
+            for window in &self.windows {
+                window.draw(&self.clock, &self.account, self.amount, shift)?;
+            }
         }
         Ok(true)
     }
@@ -703,38 +732,44 @@ struct MonitorWindow {
     sharp: Option<ID2D1Bitmap1>,
     blurred: Option<ID2D1Bitmap1>,
     desktop: D2D1_COLOR_F,
-    avatar: Option<ID2D1BitmapBrush1>,
-    avatar_circle: D2D1_ELLIPSE,
+    glass: Glass,
     scale: f32,
     date_format: IDWriteTextFormat,
     time_format: IDWriteTextFormat,
-    name_format: IDWriteTextFormat,
-    hint_format: IDWriteTextFormat,
-    initial_format: IDWriteTextFormat,
-    hint: Vec<u16>,
+    time_font: Option<IDWriteFontFace>,
+    clock_face: Option<ClockFace>,
+    clock_y: f32,
+    time_size: f32,
+    sign_in: Option<SignIn>,
 }
 
 impl MonitorWindow {
-    unsafe fn new(hinst: HINSTANCE, bounds: RECT, wallpaper: Option<&IWICBitmap>, avatar: Option<&IWICBitmap>) -> Result<Self> {
+    unsafe fn new(hinst: HINSTANCE, bounds: RECT, wallpaper: Option<&IWICBitmap>, account: &Account, primary: bool) -> Result<Self> {
         let (width, height) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+        let mut style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP;
+        if !primary {
+            style |= WS_EX_NOACTIVATE;
+        }
         let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP, OVERLAY_CLASS, w!("Экран блокировки"),
-            WS_POPUP, bounds.left, bounds.top, width, height, None, None, Some(hinst), None,
+            style, OVERLAY_CLASS, w!("Экран блокировки"), WS_POPUP,
+            bounds.left, bounds.top, width, height, None, None, Some(hinst), None,
         )?;
-        let result = Self::create_graphics(hwnd, width as u32, height as u32, wallpaper, avatar);
+        let result = Self::create_graphics(hwnd, width as u32, height as u32, wallpaper, account, primary);
         if result.is_err() {
             let _ = DestroyWindow(hwnd);
         }
         result
     }
 
-    unsafe fn create_graphics(hwnd: HWND, w: u32, h: u32, wallpaper: Option<&IWICBitmap>, avatar: Option<&IWICBitmap>) -> Result<Self> {
+    unsafe fn create_graphics(hwnd: HWND, w: u32, h: u32, wallpaper: Option<&IWICBitmap>, account: &Account, primary: bool) -> Result<Self> {
         let gfx = Gfx::new(hwnd, w, h)?;
         let d = &gfx.d2d;
         let opacity = gfx.dcomp.CreateEffectGroup()?;
         gfx.visual.SetEffect(&opacity)?;
         let brush = d.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 1.0), None)?;
-        let scale = (GetDpiForWindow(hwnd) as f32 / 96.0).max(0.5).min(w as f32 / 350.0).min(h as f32 / 460.0);
+        let (width, height) = (w as f32, h as f32);
+        let scale = (GetDpiForWindow(hwnd) as f32 / 96.0).max(height / 1080.0).max(0.5)
+            .min(width / 410.0).min(height / 520.0);
         let desktop = GetSysColor(COLOR_DESKTOP);
         let channel = |shift: u32| ((desktop >> shift) & 255) as f32 / 255.0;
         let desktop = color(channel(0), channel(8), channel(16), 1.0);
@@ -749,73 +784,73 @@ impl MonitorWindow {
             }
         });
 
-        let bottom = h as f32 - (h as f32 * 0.10).clamp(32.0 * scale, 105.0 * scale);
-        let radius = 33.0 * scale;
-        let center = Vector2 { x: w as f32 / 2.0, y: bottom - 105.0 * scale };
-        let avatar_circle = D2D1_ELLIPSE { point: center, radiusX: radius, radiusY: radius };
-        let avatar = avatar.and_then(|bitmap| avatar_brush(d, bitmap, avatar_circle).ok());
-        let format = |family, weight, size: f32| {
-            crate::ccenter::text_format(&gfx.dwrite, family, weight, size * scale, DWRITE_TEXT_ALIGNMENT_CENTER)
-        };
-        let display = w!("Segoe UI Variable Display");
-        let text = w!("Segoe UI Variable Text");
-        let date_format = format(display, DWRITE_FONT_WEIGHT_MEDIUM, 24.0)?;
-        let time_format = format(display, DWRITE_FONT_WEIGHT_LIGHT, 126.0)?;
-        let name_format = format(text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 16.0)?;
-        let hint_format = format(text, DWRITE_FONT_WEIGHT_NORMAL, 13.0)?;
-        let initial_format = format(display, DWRITE_FONT_WEIGHT_MEDIUM, 31.0)?;
-        let hint = "Введите пароль".encode_utf16().collect();
+        let glass = Glass::new(&gfx, sharp.as_ref())?;
+        let clock_y = height * if primary { 0.235 } else { 0.5 };
+        let time_size = (height * 0.25).min(width * 0.31);
+        let (family, time_font) = clock_font(&gfx.dwrite);
+        let date_format = text_format(&gfx.dwrite, family, DWRITE_FONT_WEIGHT_MEDIUM, 26.0 * scale)?;
+        let time_format = text_format(&gfx.dwrite, family, DWRITE_FONT_WEIGHT_SEMI_BOLD, time_size)?;
+        let sign_in = primary.then(|| SignIn::new(&gfx, account, scale)).transpose()?;
         Ok(Self {
-            hwnd, gfx, opacity, brush, sharp, blurred, desktop, avatar, avatar_circle, scale,
-            date_format, time_format, name_format, hint_format, initial_format, hint,
+            hwnd, gfx, opacity, brush, sharp, blurred, desktop, glass, scale,
+            date_format, time_format, time_font, clock_face: None, clock_y, time_size, sign_in,
         })
     }
 
-    fn draw(&self, clock: &Clock, account: &Account, amount: f32) -> Result<()> {
+    fn set_time(&mut self, time: &[u16]) {
+        self.clock_face = self.time_font.as_ref().and_then(|font| {
+            ClockFace::new(&self.gfx, font, time, self.time_size, self.clock_y, self.scale).ok()
+        });
+    }
+
+    fn draw(&self, clock: &Clock, account: &Account, amount: f32, shift: f32) -> Result<()> {
         let d = &self.gfx.d2d;
         let w = self.gfx.w as f32;
         let h = self.gfx.h as f32;
         let bounds = rect(0.0, 0.0, w, h);
         let s = self.scale;
-        let date_top = h * 0.115;
-        let cx = self.avatar_circle.point.x;
-        let cy = self.avatar_circle.point.y;
         unsafe {
             d.BeginDraw();
             d.Clear(Some(&self.desktop));
-            if let Some(sharp) = self.sharp.as_ref().filter(|_| amount < 1.0 || self.blurred.is_none()) {
+            if let Some(sharp) = &self.sharp {
                 draw_fill(d, sharp, bounds);
             }
-            if let Some(blurred) = &self.blurred {
-                d.DrawBitmap(blurred, Some(&bounds), amount, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+            if let Some(blurred) = self.blurred.as_ref().filter(|_| amount < 1.0) {
+                d.DrawBitmap(blurred, Some(&bounds), 1.0 - amount, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
             }
-            self.brush.SetColor(&color(0.0, 0.0, 0.0, 0.27 * amount));
+            self.brush.SetColor(&color(0.0, 0.0, 0.0, 0.20 * amount));
             d.FillRectangle(&bounds, &self.brush);
+
+            d.SetTransform(&translation(0.0, shift * s));
             let text = |value: &[u16], fmt: &IDWriteTextFormat, area: D2D_RECT_F, alpha: f32| {
+                let shadow = rect(area.left, area.top + s, area.right, area.bottom + s);
+                self.brush.SetColor(&color(0.0, 0.0, 0.0, 0.52 * alpha * amount));
+                d.DrawText(value, fmt, &shadow, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                 self.brush.SetColor(&color(1.0, 1.0, 1.0, alpha * amount));
                 d.DrawText(value, fmt, &area, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
             };
-            text(&clock.date, &self.date_format, rect(0.0, date_top, w, date_top + 35.0 * s), 0.90);
-            text(&clock.time, &self.time_format, rect(0.0, date_top + 30.0 * s, w, date_top + 171.0 * s), 0.84);
-
-            if let Some(avatar) = &self.avatar {
-                avatar.SetOpacity(amount);
-                d.FillEllipse(&self.avatar_circle, avatar);
+            let time_top = self.clock_face.as_ref().map_or(self.clock_y - self.time_size * 0.36, |face| face.bounds.top);
+            let date_bottom = time_top - 10.0 * s;
+            text(&clock.date, &self.date_format, rect(0.0, date_bottom - 36.0 * s, w, date_bottom), 0.96);
+            if let Some(face) = &self.clock_face {
+                if let Some((shadow, area)) = &face.shadow {
+                    d.DrawBitmap(shadow, Some(area), amount, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+                }
+                self.glass.prepare(face.bounds, amount, 1.0);
+                if let Some((lens, _)) = &self.glass.lens {
+                    d.FillGeometry(&face.outline, lens, None);
+                }
+                d.FillGeometry(&face.outline, &self.glass.tint, None);
+                d.DrawGeometry(&face.outline, &self.glass.rim, 1.35 * s, None);
             } else {
-                self.brush.SetColor(&color(0.23, 0.32, 0.45, 0.78 * amount));
-                d.FillEllipse(&self.avatar_circle, &self.brush);
-                text(&account.initial, &self.initial_format, rect(cx - 33.0 * s, cy - 33.0 * s, cx + 33.0 * s, cy + 33.0 * s), 0.95);
+                let half = self.time_size * 0.76;
+                text(&clock.time, &self.time_format, rect(0.0, self.clock_y - half, w, self.clock_y + half), 0.94);
             }
-            self.brush.SetColor(&color(1.0, 1.0, 1.0, 0.34 * amount));
-            d.DrawEllipse(&self.avatar_circle, &self.brush, s, None);
-            text(&account.name, &self.name_format, rect(16.0 * s, cy + 40.0 * s, w - 16.0 * s, cy + 67.0 * s), 0.96);
-            let hint_rect = rect(cx - 90.0 * s, cy + 74.0 * s, cx + 90.0 * s, cy + 105.0 * s);
-            let capsule = D2D1_ROUNDED_RECT { rect: hint_rect, radiusX: 15.5 * s, radiusY: 15.5 * s };
-            self.brush.SetColor(&color(1.0, 1.0, 1.0, 0.16 * amount));
-            d.FillRoundedRectangle(&capsule, &self.brush);
-            self.brush.SetColor(&color(1.0, 1.0, 1.0, 0.31 * amount));
-            d.DrawRoundedRectangle(&capsule, &self.brush, s, None);
-            text(&self.hint, &self.hint_format, hint_rect, 0.80);
+
+            if let Some(ui) = &self.sign_in {
+                ui.draw(self, account, amount, text);
+            }
+            d.SetTransform(&Matrix3x2::identity());
             d.EndDraw(None, None)?;
             self.opacity.SetOpacity2((amount * 2.5).min(1.0))?;
             self.gfx.dcomp.Commit()?;
@@ -830,6 +865,206 @@ impl Drop for MonitorWindow {
     }
 }
 
+struct SignIn {
+    avatar: Option<ID2D1BitmapBrush1>,
+    circle: D2D1_ELLIPSE,
+    button: D2D1_ROUNDED_RECT,
+    name_format: IDWriteTextFormat,
+    initial_format: IDWriteTextFormat,
+    label_format: IDWriteTextFormat,
+    label: Vec<u16>,
+}
+
+impl SignIn {
+    unsafe fn new(gfx: &Gfx, account: &Account, scale: f32) -> Result<Self> {
+        let (w, h) = (gfx.w as f32, gfx.h as f32);
+        let cx = w / 2.0;
+        let bottom = h - (h * 0.07).clamp(30.0 * scale, 95.0 * scale);
+        let circle = D2D1_ELLIPSE {
+            point: Vector2 { x: cx, y: bottom - 120.0 * scale },
+            radiusX: 36.0 * scale,
+            radiusY: 36.0 * scale,
+        };
+        let avatar = account.picture.as_ref().and_then(|image| avatar_brush(&gfx.d2d, image, circle).ok());
+        let button = D2D1_ROUNDED_RECT {
+            rect: rect(cx - 56.0 * scale, bottom - 42.0 * scale, cx + 56.0 * scale, bottom),
+            radiusX: 21.0 * scale,
+            radiusY: 21.0 * scale,
+        };
+        let family = w!("Segoe UI");
+        Ok(Self {
+            avatar, circle, button,
+            name_format: text_format(&gfx.dwrite, family, DWRITE_FONT_WEIGHT_SEMI_BOLD, 19.0 * scale)?,
+            initial_format: text_format(&gfx.dwrite, family, DWRITE_FONT_WEIGHT_MEDIUM, 33.0 * scale)?,
+            label_format: text_format(&gfx.dwrite, family, DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.0 * scale)?,
+            label: "Войти".encode_utf16().collect(),
+        })
+    }
+
+    fn contains(&self, point: Vector2) -> bool {
+        let a = self.button.rect;
+        let r = self.button.radiusX;
+        let x = point.x.clamp(a.left + r, a.right - r);
+        (point.x - x).hypot(point.y - (a.top + r)) <= r
+    }
+
+    unsafe fn draw(&self, window: &MonitorWindow, account: &Account, amount: f32,
+        text: impl Fn(&[u16], &IDWriteTextFormat, D2D_RECT_F, f32)) {
+        let d = &window.gfx.d2d;
+        let brush = &window.brush;
+        let s = window.scale;
+        let Vector2 { x: cx, y: cy } = self.circle.point;
+        let radius = self.circle.radiusX;
+        if let Some(avatar) = &self.avatar {
+            avatar.SetOpacity(amount);
+            d.FillEllipse(&self.circle, avatar);
+        } else {
+            brush.SetColor(&color(0.23, 0.33, 0.45, 0.92 * amount));
+            d.FillEllipse(&self.circle, brush);
+            text(&account.initial, &self.initial_format, rect(cx - radius, cy - radius, cx + radius, cy + radius), 0.98);
+        }
+        brush.SetColor(&color(1.0, 1.0, 1.0, 0.46 * amount));
+        d.DrawEllipse(&self.circle, brush, s, None);
+        let a = self.button.rect;
+        text(&account.name, &self.name_format, rect(16.0 * s, cy + 42.0 * s, window.gfx.w as f32 - 16.0 * s, a.top - 6.0 * s), 1.0);
+
+        window.glass.prepare(a, amount, 0.56);
+        if let Some((lens, _)) = &window.glass.lens {
+            d.FillRoundedRectangle(&self.button, lens);
+        }
+        brush.SetColor(&color(0.08, 0.11, 0.16, 0.35 * amount));
+        d.FillRoundedRectangle(&self.button, brush);
+        d.FillRoundedRectangle(&self.button, &window.glass.tint);
+        d.DrawRoundedRectangle(&self.button, &window.glass.rim, 1.15 * s, None);
+        text(&self.label, &self.label_format, rect(a.left + 10.0 * s, a.top, a.right - 31.0 * s, a.bottom), 1.0);
+
+        let y = (a.top + a.bottom) / 2.0;
+        let tip = Vector2 { x: a.right - 16.0 * s, y };
+        brush.SetColor(&color(1.0, 1.0, 1.0, amount));
+        for (dx, dy) in [(-12.0, 0.0), (-5.0, -5.0), (-5.0, 5.0)] {
+            let point = Vector2 { x: tip.x + dx * s, y: y + dy * s };
+            d.DrawLine(point, tip, brush, 1.55 * s, None);
+        }
+    }
+}
+
+struct Glass {
+    lens: Option<(ID2D1BitmapBrush1, Matrix3x2)>,
+    tint: ID2D1LinearGradientBrush,
+    rim: ID2D1LinearGradientBrush,
+}
+
+impl Glass {
+    unsafe fn new(gfx: &Gfx, wallpaper: Option<&ID2D1Bitmap1>) -> Result<Self> {
+        let d = &gfx.d2d;
+        let lens = wallpaper.and_then(|bitmap| {
+            let base = cover_transform(bitmap.GetSize(), gfx.w as f32, gfx.h as f32);
+            bitmap_brush(d, bitmap, base).ok().map(|brush| (brush, base))
+        });
+        let tint = glass_gradient(d, &[(0.0, 0.53), (0.42, 0.25), (0.75, 0.18), (1.0, 0.32)])?;
+        let rim = glass_gradient(d, &[(0.0, 0.91), (0.37, 0.46), (0.70, 0.21), (1.0, 0.58)])?;
+        Ok(Self { lens, tint, rim })
+    }
+
+    unsafe fn prepare(&self, bounds: D2D_RECT_F, amount: f32, tint_strength: f32) {
+        let (w, h) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+        let cx = bounds.left + w / 2.0;
+        let cy = bounds.top + h / 2.0;
+        if let Some((lens, base)) = &self.lens {
+            // Выборка обоев локально увеличена и смещена внутри силуэта.
+            let zoom = 1.045;
+            let transform = Matrix3x2 {
+                m11: base.m11 * zoom, m12: 0.0,
+                m21: 0.0, m22: base.m22 * zoom,
+                m31: base.m31 * zoom + cx * (1.0 - zoom) - 0.026 * h,
+                m32: base.m32 * zoom + cy * (1.0 - zoom) + 0.023 * h,
+            };
+            lens.SetTransform(&transform);
+            lens.SetOpacity(0.84 * amount);
+        }
+        let top = Vector2 { x: cx - w * 0.08, y: bounds.top };
+        let bottom = Vector2 { x: cx + w * 0.08, y: bounds.bottom };
+        self.tint.SetStartPoint(top);
+        self.tint.SetEndPoint(bottom);
+        self.tint.SetOpacity(tint_strength * amount);
+        self.rim.SetStartPoint(top);
+        self.rim.SetEndPoint(bottom);
+        self.rim.SetOpacity(amount);
+    }
+}
+
+unsafe fn glass_gradient(d: &ID2D1DeviceContext, values: &[(f32, f32)]) -> Result<ID2D1LinearGradientBrush> {
+    let stops: Vec<_> = values.iter().map(|&(position, alpha)| D2D1_GRADIENT_STOP {
+        position, color: color(0.96, 0.98, 1.0, alpha),
+    }).collect();
+    let collection = d.CreateGradientStopCollection(
+        &stops, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SRGB, D2D1_BUFFER_PRECISION_8BPC_UNORM,
+        D2D1_EXTEND_MODE_CLAMP, D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT,
+    )?;
+    let points = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+        startPoint: Vector2 { x: 0.0, y: 0.0 }, endPoint: Vector2 { x: 0.0, y: 1.0 },
+    };
+    d.CreateLinearGradientBrush(&points, None, &collection)
+}
+
+struct ClockFace {
+    outline: ID2D1TransformedGeometry,
+    bounds: D2D_RECT_F,
+    shadow: Option<(ID2D1Bitmap1, D2D_RECT_F)>,
+}
+
+impl ClockFace {
+    fn new(gfx: &Gfx, font: &IDWriteFontFace, time: &[u16], size: f32, y: f32, scale: f32) -> Result<Self> {
+        let codepoints: Vec<_> = time.iter().copied().map(u32::from).collect();
+        let mut glyphs = vec![0; time.len()];
+        unsafe {
+            font.GetGlyphIndices(codepoints.as_ptr(), codepoints.len() as u32, glyphs.as_mut_ptr())?;
+            let path = gfx.d2d_factory.CreatePathGeometry()?;
+            let sink = path.Open()?;
+            font.GetGlyphRunOutline(size, glyphs.as_ptr(), None, None, glyphs.len() as u32, false, false, &sink)?;
+            sink.Close()?;
+            let bounds = path.GetBounds(None)?;
+            let transform = translation(
+                (gfx.w as f32 - bounds.left - bounds.right) / 2.0,
+                y - (bounds.top + bounds.bottom) / 2.0,
+            );
+            let outline = gfx.d2d_factory.CreateTransformedGeometry(&path, &transform)?;
+            let bounds = outline.GetBounds(None)?;
+            let shadow = clock_shadow(&gfx.d2d, &outline, bounds, scale).ok();
+            Ok(Self { outline, bounds, shadow })
+        }
+    }
+}
+
+fn clock_font(dw: &IDWriteFactory) -> (PCWSTR, Option<IDWriteFontFace>) {
+    unsafe {
+        let mut collection = None;
+        let _ = dw.GetSystemFontCollection(&mut collection, false);
+        if let Some(collection) = collection {
+            for family in [w!("Segoe UI Variable Display"), w!("Segoe UI")] {
+                let (mut index, mut exists) = (0, windows::core::BOOL(0));
+                if collection.FindFamilyName(family, &mut index, &mut exists).is_ok() && exists.as_bool() {
+                    let face = collection.GetFontFamily(index).and_then(|f| f.GetFirstMatchingFont(
+                        DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                    )).and_then(|f| f.CreateFontFace());
+                    if let Ok(face) = face {
+                        return (family, Some(face));
+                    }
+                }
+            }
+        }
+        (w!("Segoe UI"), None)
+    }
+}
+
+fn text_format(dw: &IDWriteFactory, family: PCWSTR, weight: DWRITE_FONT_WEIGHT, size: f32) -> Result<IDWriteTextFormat> {
+    crate::ccenter::text_format(dw, family, weight, size, DWRITE_TEXT_ALIGNMENT_CENTER)
+}
+
+fn translation(x: f32, y: f32) -> Matrix3x2 {
+    Matrix3x2 { m31: x, m32: y, ..Matrix3x2::identity() }
+}
+
 fn bitmap_properties(options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PROPERTIES1 {
     D2D1_BITMAP_PROPERTIES1 {
         pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
@@ -837,6 +1072,15 @@ fn bitmap_properties(options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PROPERTIES1 {
         dpiY: 96.0,
         bitmapOptions: options,
         colorContext: std::mem::ManuallyDrop::new(None),
+    }
+}
+
+fn cover_transform(size: D2D_SIZE_F, w: f32, h: f32) -> Matrix3x2 {
+    let scale = (w / size.width).max(h / size.height);
+    Matrix3x2 {
+        m11: scale, m12: 0.0, m21: 0.0, m22: scale,
+        m31: (w - size.width * scale) / 2.0,
+        m32: (h - size.height * scale) / 2.0,
     }
 }
 
@@ -854,12 +1098,7 @@ unsafe fn blur_wallpaper(gfx: &Gfx, sharp: &ID2D1Bitmap1, desktop: D2D1_COLOR_F)
     // Маленькая копия в раскладке Fill. Эффект рисуется один раз в отдельный
     // bitmap, во время перехода меняется только доля резкого и размытого слоёв.
     let size = D2D_SIZE_U { width: gfx.w.div_ceil(4), height: gfx.h.div_ceil(4) };
-    let props = bitmap_properties(D2D1_BITMAP_OPTIONS_TARGET);
-    let small = d.CreateBitmap(size, None, 0, &props)?;
-    let blurred = d.CreateBitmap(size, None, 0, &props)?;
-    let effect = d.CreateEffect(&CLSID_D2D1GaussianBlur)?;
-    effect.SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, D2D1_PROPERTY_TYPE_FLOAT, &12.0f32.to_ne_bytes())?;
-    effect.SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32, D2D1_PROPERTY_TYPE_ENUM, &D2D1_BORDER_MODE_HARD.0.to_ne_bytes())?;
+    let small = d.CreateBitmap(size, None, 0, &bitmap_properties(D2D1_BITMAP_OPTIONS_TARGET))?;
     let old_target = d.GetTarget()?;
     d.SetTarget(&small);
     d.BeginDraw();
@@ -868,9 +1107,44 @@ unsafe fn blur_wallpaper(gfx: &Gfx, sharp: &ID2D1Bitmap1, desktop: D2D1_COLOR_F)
     let drawn = d.EndDraw(None, None);
     d.SetTarget(&old_target);
     drawn?;
+    blur_bitmap(d, &small, size, 12.0)
+}
 
-    effect.SetInput(0, &small, true);
+unsafe fn clock_shadow(d: &ID2D1DeviceContext, outline: &ID2D1TransformedGeometry, bounds: D2D_RECT_F, scale: f32) -> Result<(ID2D1Bitmap1, D2D_RECT_F)> {
+    let sigma = 6.5 * scale;
+    let pad = (4.0 * sigma).ceil();
+    let left = bounds.left.floor() - pad;
+    let top = bounds.top.floor() - pad;
+    let size = D2D_SIZE_U {
+        width: (bounds.right.ceil() + pad - left) as u32,
+        height: (bounds.bottom.ceil() + pad - top) as u32,
+    };
+    let mask = d.CreateBitmap(size, None, 0, &bitmap_properties(D2D1_BITMAP_OPTIONS_TARGET))?;
+    let black = d.CreateSolidColorBrush(&color(0.0, 0.0, 0.0, 0.68), None)?;
+    let old_target = d.GetTarget()?;
+    d.SetTarget(&mask);
+    d.BeginDraw();
+    d.Clear(None);
+    d.SetTransform(&translation(-left, -top));
+    d.FillGeometry(outline, &black, None);
+    d.SetTransform(&Matrix3x2::identity());
+    let drawn = d.EndDraw(None, None);
+    d.SetTarget(&old_target);
+    drawn?;
+
+    let y = top + 4.5 * scale;
+    let shadow = blur_bitmap(d, &mask, size, sigma)?;
+    Ok((shadow, rect(left, y, left + size.width as f32, y + size.height as f32)))
+}
+
+unsafe fn blur_bitmap(d: &ID2D1DeviceContext, source: &ID2D1Bitmap1, size: D2D_SIZE_U, sigma: f32) -> Result<ID2D1Bitmap1> {
+    let blurred = d.CreateBitmap(size, None, 0, &bitmap_properties(D2D1_BITMAP_OPTIONS_TARGET))?;
+    let effect = d.CreateEffect(&CLSID_D2D1GaussianBlur)?;
+    effect.SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, D2D1_PROPERTY_TYPE_FLOAT, &sigma.to_ne_bytes())?;
+    effect.SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32, D2D1_PROPERTY_TYPE_ENUM, &D2D1_BORDER_MODE_HARD.0.to_ne_bytes())?;
+    effect.SetInput(0, source, true);
     let output = effect.GetOutput()?;
+    let old_target = d.GetTarget()?;
     d.SetTarget(&blurred);
     d.BeginDraw();
     d.DrawImage(&output, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_COPY);
@@ -889,11 +1163,15 @@ unsafe fn avatar_brush(d: &ID2D1DeviceContext, image: &IWICBitmap, circle: D2D1_
         m31: circle.point.x - size.width * scale / 2.0,
         m32: circle.point.y - size.height * scale / 2.0,
     };
+    bitmap_brush(d, &bitmap, transform)
+}
+
+unsafe fn bitmap_brush(d: &ID2D1DeviceContext, bitmap: &ID2D1Bitmap1, transform: Matrix3x2) -> Result<ID2D1BitmapBrush1> {
     let props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
         extendModeX: D2D1_EXTEND_MODE_CLAMP,
         extendModeY: D2D1_EXTEND_MODE_CLAMP,
         interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
     };
     let brush = D2D1_BRUSH_PROPERTIES { opacity: 1.0, transform };
-    d.CreateBitmapBrush(&bitmap, Some(&props), Some(&brush))
+    d.CreateBitmapBrush(bitmap, Some(&props), Some(&brush))
 }

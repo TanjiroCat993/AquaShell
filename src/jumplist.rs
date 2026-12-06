@@ -23,7 +23,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use windows::core::{w, Interface, GUID, HSTRING, PCWSTR, PWSTR};
@@ -34,7 +34,7 @@ use windows::Win32::System::Com::*;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::*;
-use windows::Win32::UI::WindowsAndMessaging::{CharUpperBuffW, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::{CharUpperBuffW, PostMessageW, SW_SHOWNORMAL};
 
 use crate::menu::{Extra, MenuItem};
 
@@ -850,13 +850,52 @@ pub fn for_app_fast(exe_path: &str, aumid: Option<&str>, wait: std::time::Durati
     }
 }
 
-/// Прогреть кэш в фоне (например, при наведении на значок).
-pub fn prefetch(exe_path: &str, aumid: Option<&str>) {
-    if let Some(src) = locate(exe_path, aumid) {
-        if !matches!(cached(&src), Some((_, true))) {
-            let _ = spawn_load(src);
-        }
+/// Работа оболочки и с диском выполняется в одном фоновом потоке.
+#[derive(Default)]
+pub struct MenuData {
+    pub jump: JumpList,
+    pub can_reveal: bool,
+}
+
+pub fn request(exe_path: String, aumid: Option<String>, hwnd: isize) -> Option<std::sync::mpsc::Receiver<MenuData>> {
+    use std::sync::mpsc;
+    type Job = (String, Option<String>, isize, mpsc::Sender<MenuData>);
+    struct Worker {
+        latest: Arc<Mutex<Option<Job>>>,
+        wake: mpsc::SyncSender<()>,
     }
+    static WORKER: OnceLock<Option<Worker>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let latest = Arc::new(Mutex::new(None::<Job>));
+        let pending = latest.clone();
+        let (wake, rx) = mpsc::sync_channel(1);
+        std::thread::Builder::new().name("jumplist-menu".into()).spawn(move || unsafe {
+            quiet_errors();
+            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+            while rx.recv().is_ok() {
+                // Из очереди нужен только последний запрос: прежнее меню уже закрыто.
+                let job = pending.lock().ok().and_then(|mut slot| slot.take());
+                let Some((path, aumid, hwnd, reply)) = job else { continue };
+                let data = std::panic::catch_unwind(|| MenuData {
+                    jump: for_app(&path, aumid.as_deref()),
+                    can_reveal: std::path::Path::new(&path).exists(),
+                }).unwrap_or_default();
+                if reply.send(data).is_ok() {
+                    let _ = PostMessageW(Some(HWND(hwnd as *mut _)), crate::menu::WM_DOCK_JUMP_READY, WPARAM(0), LPARAM(0));
+                }
+            }
+            if com {
+                CoUninitialize();
+            }
+        }).ok().map(|_| Worker { latest, wake })
+    }).as_ref()?;
+    let (tx, rx) = mpsc::channel();
+    *worker.latest.lock().ok()? = Some((exe_path, aumid, hwnd, tx));
+    match worker.wake.try_send(()) {
+        Ok(()) | Err(mpsc::TrySendError::Full(())) => {}
+        Err(mpsc::TrySendError::Disconnected(())) => return None,
+    }
+    Some(rx)
 }
 
 /// Где лежат файлы списка программы.
@@ -1018,7 +1057,7 @@ pub fn menu_items(exe_path: &str, aumid: Option<&str>, scale: f32, other_rows: u
 
 /// Сколько строк меню (34 логических пикселя) помещается по высоте рабочей области экрана под курсором,
 /// с запасом под док и поля меню.
-fn fit_rows(scale: f32) -> usize {
+pub(crate) fn fit_rows(scale: f32) -> usize {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
     use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
     let s = if scale.is_finite() && scale > 0.1 { scale } else { 1.0 };

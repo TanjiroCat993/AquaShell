@@ -173,13 +173,14 @@ enum Id {
     Lockscreen,
     LockSounds,
     StartupSound,
+    VolumeTick,
     LockscreenPreview,
     OpenFolder,
     Restart,
     Exit,
     BannerRestart,
 }
-const N_ID: usize = 49;
+const N_ID: usize = 50;
 const _: () = assert!(Id::BannerRestart as usize == N_ID - 1);
 
 const ALL: [Id; N_ID] = {
@@ -187,7 +188,7 @@ const ALL: [Id; N_ID] = {
     [
         NotchSize, NotchHover, NotchVolume, NotchVolumeMs, NotchWings, NotchAllScreens, NotchClick, NotchStyle, NotchWidth, NotchCalls, NotchMic, NotchLeave, Autostart, Menubar, MenubarAppMenus, MenubarReserve, DockSize, MagOn, DockMag,
         DockMode, DockSpacing, DockMargin, DockHideMode, DockHideAnim, DockHideDelay, DockMinAnim, DockMinAnimMs, DockLabels, DockBounce, DockDots, DockRunning, DockLock, DockPreview, DockPreviewSize, DockPreviewDelay,
-        DockReserve, DockReservePx, DockHideTaskbar, DockVisible, DockLiquid, Accent, Lockscreen, LockSounds, StartupSound, LockscreenPreview, OpenFolder, Restart, Exit, BannerRestart,
+        DockReserve, DockReservePx, DockHideTaskbar, DockVisible, DockLiquid, Accent, Lockscreen, LockSounds, StartupSound, VolumeTick, LockscreenPreview, OpenFolder, Restart, Exit, BannerRestart,
     ]
 };
 
@@ -308,7 +309,7 @@ fn spec(id: Id) -> Spec {
         // нижняя граница и умолчание зависят от размера значков (см. Values)
         DockMag => sl("dock_mag", crate::dock::MIN_ICON_SIZE, 128.0, 2.0, 74.0, Unit::Px),
         DockMode => Spec { restart: true, ..ch("dock_mode", &DOCK_MODES, 0) },
-        DockSpacing => sl("dock_spacing", 0.0, 24.0, 1.0, 6.0, Unit::Px),
+        DockSpacing => sl("dock_spacing", 0.0, 48.0, 1.0, 6.0, Unit::Px),
         DockMargin => sl("dock_margin", 0.0, crate::dock::MAX_MARGIN, 1.0, crate::dock::DEFAULT_MARGIN, Unit::Px),
         DockHideMode => ch("dock_hide_mode", &HIDE_MODES, 0),
         DockHideAnim => ch("dock_hide_anim", &HIDE_ANIMS, 0),
@@ -322,7 +323,7 @@ fn spec(id: Id) -> Spec {
         DockLock => tg("dock_lock_icons", false),
         DockPreview => tg("dock_preview", true),
         DockPreviewSize => sl("dock_preview_size", 120.0, 360.0, 10.0, 220.0, Unit::Px),
-        DockPreviewDelay => sl("dock_preview_delay_ms", 0.0, 1000.0, 50.0, 350.0, Unit::Ms),
+        DockPreviewDelay => sl("dock_preview_delay_ms", 0.0, 1000.0, 50.0, 0.0, Unit::Ms),
         DockReserve => tg("dock_reserve", true),
         // Резерв рабочей области. По умолчанию 58 px для размера значков 42 px.
         DockReservePx => sl("dock_reserve_px", 30.0, crate::dock::MAX_RESERVE, 1.0, 58.0, Unit::Px),
@@ -333,6 +334,7 @@ fn spec(id: Id) -> Spec {
         Lockscreen => tg(crate::lockscreen::ENABLED, true),
         LockSounds => tg(crate::lockscreen::LOCK_SOUNDS, true),
         StartupSound => tg(crate::lockscreen::STARTUP_SOUND, true),
+        VolumeTick => tg(crate::sound::VOLUME_TICK, true),
         LockscreenPreview | OpenFolder | Restart | Exit | BannerRestart => Spec { key: "", kind: Kind::Action, restart: false },
     }
 }
@@ -837,6 +839,7 @@ fn layout(section: usize) -> Lay {
             b.card(Some("Содержимое"));
             b.row("Показывать громкость", None, Ctl::Toggle(NotchVolume));
             b.row("Время показа громкости", None, Ctl::Slider(NotchVolumeMs));
+            b.row("Звук при изменении громкости", Some("Короткий «тук» с новой громкостью"), Ctl::Toggle(VolumeTick));
             b.row("Музыка в свёрнутой чёлке", Some("Обложка и полоски по бокам"), Ctl::Toggle(NotchWings));
             b.row("Звонки Discord и Telegram", Some("Кружок сбоку, микрофон и звук в один клик"), Ctl::Toggle(NotchCalls));
             b.row("Сочетание Discord: микрофон", Some("Не задано"), Ctl::Hotkey(NotchMic));
@@ -1612,6 +1615,8 @@ struct St {
     drag: Option<Id>,
     /// перетаскивание бегунка прокрутки: (y мыши в начале, прокрутка в начале)
     sb_drag: Option<(f32, f32)>,
+    /// колесо над ползунком
+    wheel: crate::ccenter::WheelAcc,
     sbar_timer: bool,
     tracking: bool,
     active: bool,
@@ -1682,6 +1687,7 @@ impl St {
             recorded_vk: None,
             drag: None,
             sb_drag: None,
+            wheel: crate::ccenter::WheelAcc::new(),
             sbar_timer: false,
             tracking: false,
             active: true,
@@ -1948,6 +1954,22 @@ impl St {
         let rc = ctl_rect(row, &bw);
         let t = (x - rc.left) / (rc.right - rc.left).max(1.0);
         if self.vals.set_slider_t(id, t) {
+            persist(id, &self.vals);
+            self.sync(false);
+        }
+        self.need_frame = true;
+    }
+
+    /// Колесо над ползунком: щелчок двигает на 1/50 диапазона (кратно шагу шкалы), с Shift на один шаг шкалы.
+    fn wheel_slider(&mut self, id: Id, delta: i32, fine: bool) {
+        let (lo, hi, step) = self.vals.range(id);
+        let notch = if fine { step } else { (((hi - lo) / 50.0) / step).round().max(1.0) * step };
+        let n = self.wheel.feed(delta, 1, Instant::now());
+        if n == 0 {
+            return;
+        }
+        let v = (self.vals.slider(id) + n as f32 * notch).clamp(lo, hi);
+        if hi - lo > 1e-6 && self.vals.set_slider_t(id, (v - lo) / (hi - lo)) {
             persist(id, &self.vals);
             self.sync(false);
         }
@@ -2784,7 +2806,24 @@ impl St {
                 Some(LRESULT(0))
             }
             WM_MOUSEWHEEL => {
-                let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as f32;
+                let raw = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                let delta = raw as f32;
+                // колесо над ползунком меняет значение (Shift: мелкий шаг), в остальных местах прокручивает окно
+                if !self.popup_open() && self.drag.is_none() && self.sb_drag.is_none() {
+                    let mut pt = POINT { x: client().0, y: client().1 };
+                    unsafe {
+                        let _ = ScreenToClient(self.hwnd, &mut pt);
+                    }
+                    let (lx, ly) = self.to_logical(pt.x, pt.y);
+                    if let Some(Hit::Ctl(id)) = self.hit(lx, ly) {
+                        if matches!(spec(id).kind, Kind::Slider { .. }) {
+                            if self.vals.enabled(id) {
+                                self.wheel_slider(id, raw, wp.0 & 0x0004 != 0);
+                            }
+                            return Some(LRESULT(0));
+                        }
+                    }
+                }
                 if self.popup_open() {
                     self.close_popup();
                 }
@@ -3477,7 +3516,7 @@ mod tests {
         assert!(v.on(DockReserve), "окна не заходят под док: теперь по умолчанию вкл");
         assert!(v.on(DockHideTaskbar) && !v.on(DockVisible) && v.on(DockLiquid) && v.on(DockPreview));
         assert_eq!(v.get(DockPreviewSize), 220.0);
-        assert_eq!(v.get(DockPreviewDelay), 350.0);
+        assert_eq!(v.get(DockPreviewDelay), 0.0);
         // оформление
         assert_eq!(ACCENTS[v.choice(Accent)].0, "blue");
         assert!(v.on(Lockscreen) && v.on(LockSounds) && v.on(StartupSound));

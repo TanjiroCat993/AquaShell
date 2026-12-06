@@ -3,8 +3,11 @@
 //! Срабатывает только для медиасайтов в браузерах и для известных плееров: звук игры или Дискорда не считается музыкой.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use windows::core::{Interface, Result, BOOL, PWSTR};
+use windows::core::{Interface, Result, BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::*;
@@ -215,6 +218,118 @@ pub fn detect(last_exe: Option<&str>) -> Option<Found> {
         }
     }
     None
+}
+
+// ---------------- звук при изменении громкости ----------------
+
+/// Ключ в settings.txt: «Звук при изменении громкости» (по умолчанию включён).
+pub const VOLUME_TICK: &str = "volume_tick";
+/// Тишина после последнего изменения, после которой играет «тук» (и минимальный интервал между «туками»).
+const TICK_QUIET_MS: u64 = 120;
+
+struct TickState {
+    deadline: Option<Instant>,
+    running: bool,
+}
+
+static TICK: Mutex<TickState> = Mutex::new(TickState { deadline: None, running: false });
+/// Ползунок сейчас тащат: «тук» ждёт отпускания.
+static TICK_HOLD: AtomicBool = AtomicBool::new(false);
+static TICK_WAV: OnceLock<Vec<u8>> = OnceLock::new();
+
+/// Свой «тук» в памяти: синус 940 Гц с обертоном, атака 3 мс, затухание около 70 мс. Моно, 16 бит, 44,1 кГц.
+fn tick_wav() -> Vec<u8> {
+    const RATE: u32 = 44_100;
+    let n = (RATE as f32 * 0.085) as usize;
+    let mut pcm: Vec<i16> = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = i as f32 / RATE as f32;
+        let attack = (t / 0.003).min(1.0);
+        let decay = (-t / 0.020).exp();
+        let tail = ((0.085 - t) / 0.012).clamp(0.0, 1.0);
+        let tau = std::f32::consts::TAU;
+        let wave = (tau * 940.0 * t).sin() + 0.22 * (tau * 1880.0 * t).sin();
+        pcm.push((wave / 1.22 * attack * decay * tail * 0.55 * 32767.0) as i16);
+    }
+    let data = (pcm.len() * 2) as u32;
+    let mut w = Vec::with_capacity(44 + data as usize);
+    w.extend_from_slice(b"RIFF");
+    w.extend_from_slice(&(36 + data).to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt ");
+    w.extend_from_slice(&16u32.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&RATE.to_le_bytes());
+    w.extend_from_slice(&(RATE * 2).to_le_bytes());
+    w.extend_from_slice(&2u16.to_le_bytes());
+    w.extend_from_slice(&16u16.to_le_bytes());
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&data.to_le_bytes());
+    for s in pcm {
+        w.extend_from_slice(&s.to_le_bytes());
+    }
+    w
+}
+
+fn tick_enabled() -> bool {
+    crate::setting(VOLUME_TICK).map(|v| v.trim() != "0").unwrap_or(true)
+}
+
+fn play_tick() {
+    if !tick_enabled() {
+        return;
+    }
+    let wav = TICK_WAV.get_or_init(tick_wav);
+    unsafe {
+        // SND_MEMORY + SND_ASYNC: буфер статический, живёт до конца программы
+        let _ = PlaySoundW(PCWSTR(wav.as_ptr() as *const u16), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+    }
+}
+
+/// Ползунок громкости взяли (true) или отпустили (false). «Тук» играет только после отпускания.
+pub fn volume_tick_hold(hold: bool) {
+    TICK_HOLD.store(hold, Ordering::Release);
+}
+
+/// Громкость изменили из панели или колёсиком: сыграть «тук» уже с новой громкостью.
+/// Пачка вызовов подряд (колёсико, перетаскивание) даёт один звук через 120 мс после последнего.
+pub fn volume_tick_request() {
+    let spawn = {
+        let Ok(mut st) = TICK.lock() else { return };
+        st.deadline = Some(Instant::now() + Duration::from_millis(TICK_QUIET_MS));
+        !std::mem::replace(&mut st.running, true)
+    };
+    if !spawn {
+        return;
+    }
+    let started = std::thread::Builder::new().name("volume-tick".into()).spawn(|| loop {
+        std::thread::sleep(Duration::from_millis(15));
+        let fire = {
+            let Ok(mut st) = TICK.lock() else { return };
+            match st.deadline {
+                // ползунок держат: ждём отпускания (но не дольше 2 с на случай потерянного отпускания)
+                Some(d) if Instant::now() >= d && (!TICK_HOLD.load(Ordering::Acquire) || Instant::now() >= d + Duration::from_secs(2)) => {
+                    st.deadline = None;
+                    st.running = false;
+                    true
+                }
+                Some(_) => false,
+                None => {
+                    st.running = false;
+                    return;
+                }
+            }
+        };
+        if fire {
+            play_tick();
+            return;
+        }
+    });
+    if started.is_err() {
+        if let Ok(mut st) = TICK.lock() {
+            st.running = false;
+        }
+    }
 }
 
 #[cfg(test)]

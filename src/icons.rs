@@ -49,7 +49,41 @@ fn wide(s: &str) -> Vec<u16> {
 /// size: сторона в пикселях (например 128 или 256).
 /// Сначала родной значок программы в самом крупном размере (native_icon), потом оболочка.
 pub fn for_path(path: &str, size: u32) -> Option<Icon> {
+    if size == 0 {
+        return None;
+    }
+    // Корзина и Finder (explorer.exe) остаются в обычном виде, без подложки squircle
+    let plain = {
+        let l = path.trim().trim_matches('"').to_lowercase().replace('/', "\\");
+        l.starts_with("::{645ff040") || l.ends_with("\\windows\\explorer.exe")
+    };
+    if plain {
+        return for_path_original(path, size);
+    }
+    // свой значок MyDockFinder: runpng, имя exe + .png
+    if let Some(ic) = mdf_runpng(path, size) {
+        return Some(dock_shape(ic));
+    }
     for_path_original(path, size).map(dock_shape)
+}
+
+const MDF_RUNPNG: &str = "C:\\MyDockFinder\\runpng";
+
+/// Картинка из MyDockFinder (runpng) с именем exe (ayugram.exe -> ayugram.png).
+fn mdf_runpng(path: &str, size: u32) -> Option<Icon> {
+    let p = path.trim().trim_matches('"');
+    if !p.to_lowercase().ends_with(".exe") {
+        return None;
+    }
+    let stem = file_name_of(p).rsplit_once('.')?.0.to_lowercase();
+    if stem.is_empty() || stem.contains(['/', '\\', ':']) {
+        return None;
+    }
+    let f = format!("{MDF_RUNPNG}\\{stem}.png");
+    if !std::path::Path::new(&f).is_file() {
+        return None;
+    }
+    from_file_original(&f, size)
 }
 
 /// Значок исходной формы для компактных списков приложений.
@@ -125,6 +159,11 @@ pub fn for_window(hwnd: isize, size: u32) -> Option<Icon> {
 /// Своя картинка PNG/ICO с диска (например, иконки из MyDockFinder\runpng), вписанная в квадрат size.
 pub fn from_file(path: &str, size: u32) -> Option<Icon> {
     from_file_original(path, size).map(dock_shape)
+}
+
+/// То же без подложки squircle: готовые значки MDF (Корзина, Finder) как есть.
+pub fn from_file_plain(path: &str, size: u32) -> Option<Icon> {
+    from_file_original(path, size)
 }
 
 fn from_file_original(path: &str, size: u32) -> Option<Icon> {
@@ -579,7 +618,7 @@ fn already_rounded_square(ic: &Icon) -> bool {
     let Some((l, t, r, b)) = alpha_box(ic, 128) else { return false };
     let (w, h) = ((r - l) as f32, (b - t) as f32);
     let side = ic.w as f32;
-    if w.min(h) < side * 0.75 || (w - h).abs() > side * 0.08
+    if w.min(h) < side * 0.70 || (w - h).abs() > side * 0.08
         || (l as f32 + w / 2.0 - side / 2.0).abs() > side * 0.08
         || (t as f32 + h / 2.0 - side / 2.0).abs() > side * 0.08
     {
@@ -596,8 +635,8 @@ fn already_rounded_square(ic: &Icon) -> bool {
         .count();
     filled >= 24 && [-1.0, 1.0].into_iter().all(|x| {
         [-1.0, 1.0].into_iter().all(|y| {
-            solid(0.76 * x, 0.76 * y) && solid(0.94 * x, 0.50 * y)
-                && solid(0.50 * x, 0.94 * y) && !solid(0.97 * x, 0.97 * y)
+            solid(0.76 * x, 0.76 * y) && solid(0.92 * x, 0.50 * y)
+                && solid(0.50 * x, 0.92 * y) && !solid(0.97 * x, 0.97 * y)
         })
     })
 }

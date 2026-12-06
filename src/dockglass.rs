@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -88,6 +89,7 @@ pub struct DockGlass {
     backdrop_srv: ID3D11ShaderResourceView,
     sample_bounds: Cell<[f32; 4]>,
     wall: RefCell<Option<WallCache>>,
+    popup_wall: RefCell<Option<(RECT, Rc<PopupFrame>)>>,
 }
 
 fn compile_src(entry: PCSTR, target: PCSTR) -> std::result::Result<ID3DBlob, String> {
@@ -242,6 +244,7 @@ impl DockGlass {
                 backdrop_srv: srv.ok_or_else(missing)?,
                 sample_bounds: Cell::new([0.0, 0.0, w as f32, h as f32]),
                 wall: RefCell::new(None),
+                popup_wall: RefCell::new(None),
             })
         }
     }
@@ -355,7 +358,58 @@ impl DockGlass {
     /// Режим «видно на скринах» (окно не исключено из захвата): фон = обои этого монитора.
     /// win: прямоугольник окна дока в экранных координатах, mon: прямоугольник монитора.
     pub fn backdrop_from_wallpaper(&self, g: &Gfx, mon: RECT, win: RECT) -> bool {
-        self.wallpaper_to(&g.ctx, mon, win)
+        let ok = self.wallpaper_to(&g.ctx, mon, win);
+        if ok && !self.popup_wall.borrow().as_ref().is_some_and(|(r, _)| *r == mon) {
+            if let Some(c) = self.wall.borrow().as_ref() {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: c.mw as u32, Height: c.mh as u32, MipLevels: 1, ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_IMMUTABLE, ..Default::default()
+                };
+                let data = D3D11_SUBRESOURCE_DATA {
+                    pSysMem: c.pixels.as_ptr().cast(), SysMemPitch: desc.Width * 4, SysMemSlicePitch: 0,
+                };
+                let mut texture = None;
+                if unsafe { g.d3d.CreateTexture2D(&desc, Some(&data), Some(&mut texture)) }.is_ok() {
+                    if let Some(texture) = texture {
+                        let frame = PopupFrame::publish(mon, texture, [c.mw, c.mh], None);
+                        *self.popup_wall.borrow_mut() = Some((mon, frame));
+                    }
+                }
+            }
+        }
+        ok
+    }
+
+    /// Копирует уже готовый кадр дока. При прежней версии кадра GPU-команд нет.
+    pub fn popup_backdrop(&self, g: &Gfx, mon: RECT, x: i32, y: i32, wallpaper: bool, last: Option<u64>) -> Option<u64> {
+        POPUP_FRAMES.with(|frames| {
+            let mut frames = frames.borrow_mut();
+            frames.retain(|(_, _, src)| src.strong_count() > 0);
+            let lookup = |capture| frames.iter().find(|(r, live, _)| *r == mon && *live == capture)
+                .and_then(|(_, _, src)| src.upgrade());
+            let frame = (!wallpaper).then(|| lookup(true)).flatten().or_else(|| lookup(false))?;
+            if last == Some(frame.id) {
+                return None;
+            }
+            let device = unsafe { frame.texture.GetDevice() }.ok()?;
+            if device.as_raw() != g.d3d.as_raw() {
+                return None;
+            }
+            self.copy_monitor(&g.ctx, &frame.texture, mon, x, y, frame.size).then_some(frame.id)
+        })
+    }
+
+    fn copy_monitor(&self, ctx: &ID3D11DeviceContext, texture: &ID3D11Texture2D, mon: RECT, x: i32, y: i32, size: [i32; 2]) -> bool {
+        let Some((dx, dy, b)) = copy_box(x - mon.left, y - mon.top, self.w, self.h, size[0], size[1]) else {
+            return false;
+        };
+        unsafe {
+            ctx.CopySubresourceRegion(&self.backdrop, 0, dx, dy, 0, texture, 0, Some(&b));
+            ctx.GenerateMips(&self.backdrop_srv);
+        }
+        self.sample_bounds.set([dx as f32, dy as f32, (dx + b.right - b.left) as f32, (dy + b.bottom - b.top) as f32]);
+        true
     }
 
     fn wallpaper_to(&self, ctx: &ID3D11DeviceContext, mon: RECT, win: RECT) -> bool {
@@ -372,6 +426,7 @@ impl DockGlass {
         let mut cache = self.wall.borrow_mut();
         let fresh = matches!(&*cache, Some(c) if c.path == path && c.pos == pos.0 && c.mw == mw && c.mh == mh);
         if !fresh {
+            self.popup_wall.borrow_mut().take();
             match load_wallpaper(&path, mw as u32, mh as u32, pos == DWPOS_STRETCH) {
                 Ok(pixels) => *cache = Some(WallCache { path, pos: pos.0, mw, mh, pixels }),
                 Err(e) => {
@@ -480,6 +535,46 @@ fn load_wallpaper(path: &str, mw: u32, mh: u32, stretch: bool) -> Result<Vec<u32
     }
 }
 
+/// Кадр монитора, который док уже получил для своего стекла.
+struct PopupFrame {
+    id: u64,
+    texture: ID3D11Texture2D,
+    size: [i32; 2],
+    // Буфер WGC остаётся занят, пока попап может скопировать его.
+    capture: Option<Direct3D11CaptureFrame>,
+}
+
+thread_local! {
+    static POPUP_FRAMES: RefCell<Vec<(RECT, bool, Weak<PopupFrame>)>> = const { RefCell::new(Vec::new()) };
+    static POPUP_FRAME_ID: Cell<u64> = const { Cell::new(0) };
+}
+
+impl PopupFrame {
+    fn publish(mon: RECT, texture: ID3D11Texture2D, size: [i32; 2], capture: Option<Direct3D11CaptureFrame>) -> Rc<Self> {
+        let live = capture.is_some();
+        let id = POPUP_FRAME_ID.with(|id| {
+            let next = id.get().wrapping_add(1);
+            id.set(next);
+            next
+        });
+        let frame = Rc::new(Self { id, texture, size, capture });
+        POPUP_FRAMES.with(|frames| {
+            let mut frames = frames.borrow_mut();
+            frames.retain(|(r, was_live, src)| src.strong_count() > 0 && (*r != mon || *was_live != live));
+            frames.push((mon, live, Rc::downgrade(&frame)));
+        });
+        frame
+    }
+}
+
+impl Drop for PopupFrame {
+    fn drop(&mut self) {
+        if let Some(frame) = self.capture.take() {
+            let _ = frame.Close();
+        }
+    }
+}
+
 /// Захват монитора (Windows.Graphics.Capture) для фона под доком. Окно дока должно быть исключено из захвата
 /// (SetWindowDisplayAffinity WDA_EXCLUDEFROMCAPTURE), это делает сам Backdrop::start.
 pub struct Backdrop {
@@ -493,6 +588,7 @@ pub struct Backdrop {
     hwnd: isize,
     /// кадр, отложенный ручным троттлингом
     held: Option<Direct3D11CaptureFrame>,
+    popup: Option<Rc<PopupFrame>>,
     /// ручной троттлинг (если SetMinUpdateInterval недоступен), 0 = выключен
     min_interval: Cell<Duration>,
     last_copy: Option<Instant>,
@@ -507,7 +603,7 @@ impl Backdrop {
             let item: GraphicsCaptureItem = interop.CreateForMonitor(hmon)?;
             let device: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&g.dxgi)?.cast()?;
             let size = item.Size()?;
-            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)?;
+            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, size)?;
             let pending = Arc::new(AtomicBool::new(false));
             let p2 = pending.clone();
             let h = hwnd.0 as isize;
@@ -537,6 +633,7 @@ impl Backdrop {
                 mon,
                 hwnd: h,
                 held: None,
+                popup: None,
                 min_interval: Cell::new(Duration::ZERO),
                 last_copy: None,
                 waking: Arc::new(AtomicBool::new(false)),
@@ -586,37 +683,39 @@ impl Backdrop {
             }
         }
         let Some(frame) = self.held.take() else { return false };
-        let ok = self.copy_frame(g, glass, &frame, win_x, win_y).unwrap_or_else(|e| {
-            crate::log(&format!("dock: кадр фона не скопирован: {e}"));
-            false
-        });
-        let _ = frame.Close();
-        if ok {
-            self.last_copy = Some(Instant::now());
+        match self.copy_frame(g, glass, &frame, win_x, win_y) {
+            Ok(Some((tex, size))) => {
+                self.last_copy = Some(Instant::now());
+                self.popup = Some(PopupFrame::publish(self.mon, tex, size, Some(frame)));
+                true
+            }
+            result => {
+                let _ = frame.Close();
+                if let Err(e) = result {
+                    crate::log(&format!("dock: кадр фона не скопирован: {e}"));
+                }
+                false
+            }
         }
-        ok
     }
 
-    fn copy_frame(&mut self, g: &Gfx, glass: &DockGlass, frame: &Direct3D11CaptureFrame, win_x: i32, win_y: i32) -> Result<bool> {
+    fn copy_frame(&mut self, g: &Gfx, glass: &DockGlass, frame: &Direct3D11CaptureFrame, win_x: i32, win_y: i32) -> Result<Option<(ID3D11Texture2D, [i32; 2])>> {
         let cs = frame.ContentSize()?;
+        if cs.Width <= 0 || cs.Height <= 0 {
+            return Ok(None);
+        }
         if cs.Width != self.size.Width || cs.Height != self.size.Height {
-            // сменилось разрешение монитора: пересоздаём пул, кадр пропускаем
+            self.popup = None;
+            frame.Close()?;
+            self.pool.Recreate(&self.device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, cs)?;
             self.size = cs;
-            self.pool.Recreate(&self.device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, cs)?;
-            return Ok(false);
+            return Ok(None);
         }
         let surface = frame.Surface()?;
         let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
         let tex: ID3D11Texture2D = unsafe { access.GetInterface()? };
-        let Some((dx, dy, b)) = copy_box(win_x - self.mon.left, win_y - self.mon.top, glass.w, glass.h, cs.Width, cs.Height) else {
-            return Ok(false);
-        };
-        unsafe {
-            g.ctx.CopySubresourceRegion(&glass.backdrop, 0, dx, dy, 0, &tex, 0, Some(&b));
-            g.ctx.GenerateMips(&glass.backdrop_srv);
-        }
-        glass.sample_bounds.set([dx as f32, dy as f32, (dx + b.right - b.left) as f32, (dy + b.bottom - b.top) as f32]);
-        Ok(true)
+        let size = [cs.Width, cs.Height];
+        Ok(glass.copy_monitor(&g.ctx, &tex, self.mon, win_x, win_y, size).then_some((tex, size)))
     }
 
     /// Ручной троттлинг: разбудить UI-поток, когда отложенный кадр можно показать.
@@ -652,6 +751,7 @@ impl Drop for Backdrop {
         if let Some(f) = self.held.take() {
             let _ = f.Close();
         }
+        self.popup = None;
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }
