@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::anim::Spring;
 use crate::ccenter::{
     self as cc, circle_rect, draw_mute_raw, draw_round_raw, draw_slider_raw, inflate, inside, pct, place, render_panel, retune, slider_zone, white, window_rect, Bg,
-    PanelView, Res, WheelAcc, AQUA_CTX, G_SETTINGS, G_SPEAKER, IDLE_FPS, MARGIN, TOGGLE_GUARD,
+    PanelView, Res, WheelAcc, AQUA_CTX, G_SETTINGS, G_SPEAKER, HOVER_RESPONSE, IDLE_FPS, MARGIN, TOGGLE_GUARD,
 };
 use crate::dockglass::{Backdrop, WM_APP_BACKDROP};
 use crate::gfx::rect;
@@ -529,6 +529,7 @@ struct St {
     want_live: bool,
     op: Spring,
     sc: Spring,
+    glass_hover: Spring,
     hov: [Spring; N_HIT],
     press: [Spring; N_HIT],
     master: (f32, bool),
@@ -539,7 +540,6 @@ struct St {
     /// значки строк для текущего устройства D2D (по ключу группы)
     bitmaps: HashMap<String, ID2D1Bitmap1>,
     en: Option<IMMDeviceEnumerator>,
-    mouse: Option<(f32, f32)>,
     hover: Option<Hit>,
     pressed: Option<Hit>,
     drag: Option<Hit>,
@@ -611,7 +611,8 @@ impl St {
             want_live: bg == Bg::Screen,
             op: Spring::unit(0.0, 0.30, 0.86),
             sc: Spring::unit(0.96, 0.32, 0.80),
-            hov: [Spring::unit(0.0, 0.18, 1.0); N_HIT],
+            glass_hover: Spring::unit(0.0, HOVER_RESPONSE, 1.0),
+            hov: [Spring::unit(0.0, HOVER_RESPONSE, 1.0); N_HIT],
             press: [Spring::unit(0.0, 0.14, 0.72); N_HIT],
             master,
             master_t: Spring::unit(master.0, 0.16, 0.95),
@@ -620,7 +621,6 @@ impl St {
             rows,
             bitmaps: HashMap::new(),
             en: None,
-            mouse: None,
             hover: None,
             pressed: None,
             drag: None,
@@ -637,11 +637,11 @@ impl St {
     }
 
     fn view(&self) -> PanelView {
-        PanelView { s: self.s, k: self.sc.value, op: self.op.value, anchor: self.anchor, pw: self.pw, ph: self.ph, mouse: self.mouse }
+        PanelView { s: self.s, k: self.sc.value, op: self.op.value, anchor: self.anchor, pw: self.pw, ph: self.ph, hover: self.glass_hover.value }
     }
 
     fn springs(&self) -> impl Iterator<Item = &Spring> {
-        [&self.op, &self.sc, &self.master_t, &self.master_mk]
+        [&self.op, &self.sc, &self.glass_hover, &self.master_t, &self.master_mk]
             .into_iter()
             .chain(self.hov.iter())
             .chain(self.press.iter())
@@ -649,7 +649,7 @@ impl St {
     }
 
     fn step_springs(&mut self, dt: f32) {
-        for sp in [&mut self.op, &mut self.sc, &mut self.master_t, &mut self.master_mk].into_iter().chain(self.hov.iter_mut()).chain(self.press.iter_mut()) {
+        for sp in [&mut self.op, &mut self.sc, &mut self.glass_hover, &mut self.master_t, &mut self.master_mk].into_iter().chain(self.hov.iter_mut()).chain(self.press.iter_mut()) {
             sp.step(dt);
         }
         for r in self.rows.iter_mut() {
@@ -730,9 +730,13 @@ impl St {
         self.closing = true;
         self.op = retune(&self.op, 0.18, 1.0, 0.0);
         self.sc = retune(&self.sc, 0.18, 1.0, 0.97);
+        self.glass_hover.set(0.0);
+        self.set_hover(None);
         self.drag = None;
         crate::sound::volume_tick_hold(false);
-        self.pressed = None;
+        if let Some(h) = self.pressed.take() {
+            self.press[h.idx()].set(0.0);
+        }
         post.capture = Some(false);
         unsafe {
             let _ = KillTimer(Some(self.hwnd), T_POLL);
@@ -929,10 +933,8 @@ impl St {
     #[allow(clippy::too_many_arguments)]
     fn draw_row(&self, res: &Res, rc: D2D_RECT_F, name: &str, icon: RowIcon, t: f32, mk: f32, muted: bool, slider: Hit, mute: Hit, enabled: bool, lw: f32) {
         let f = &res.f;
-        let rh = self.hv(slider).max(self.hv(mute));
-        if rh > 0.003 {
-            res.glass_tile(inflate(rc, 0.0, -2.0), 10.0, rh, lw);
-        }
+        let rh = (self.hv(slider) + self.hv(mute)).min(1.0);
+        res.highlight_rr(inflate(rc, 0.0, -2.0), 10.0, rh, 0.0, lw);
         let ir = row_icon(rc);
         match icon {
             RowIcon::Bitmap(b) => unsafe {
@@ -984,10 +986,7 @@ impl St {
         let fr = footer_rect(n);
         let h = Hit::Settings;
         let hv = self.hv(h);
-        if hv > 0.003 {
-            res.fill_rr(inflate(fr, 0.0, -1.0), 8.0, white(0.08 * hv + 0.05 * self.pr(h).min(1.0)));
-            res.rim_rr(inflate(fr, 0.0, -1.0), 8.0, 0.35 * hv, lw);
-        }
+        res.highlight_rr(inflate(fr, 0.0, -1.0), 8.0, hv, self.pr(h).min(1.0), lw);
         res.text("Настройки звука", &f.text, rect(fr.left + 10.0, fr.top, fr.right - 36.0, fr.bottom), white(0.88));
         res.glyph(G_SETTINGS, &f.icon_s, rect(fr.right - 34.0, fr.top, fr.right - 8.0, fr.bottom), white(0.55 + 0.35 * hv));
     }
@@ -1000,33 +999,26 @@ impl St {
             WM_MOUSEMOVE => {
                 let (x, y) = client();
                 let (lx, ly) = self.to_logical(x, y);
-                self.mouse = Some((lx, ly));
                 if !self.tracking {
                     let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
-                    unsafe {
-                        let _ = TrackMouseEvent(&mut tme);
-                    }
-                    self.tracking = true;
+                    self.tracking = unsafe { TrackMouseEvent(&mut tme) }.is_ok();
                 }
                 if self.closing {
                     return Some(LRESULT(0));
                 }
+                self.glass_hover.set(if self.inside_panel(lx, ly) { 1.0 } else { 0.0 });
                 if let Some(h) = self.drag {
                     self.drag_to(h, lx);
                 } else {
                     let h = self.hit(lx, ly);
                     self.set_hover(h);
                 }
-                self.need_frame = true;
                 Some(LRESULT(0))
             }
             WM_MOUSELEAVE => {
                 self.tracking = false;
-                if self.drag.is_none() {
-                    self.mouse = None;
-                    self.set_hover(None);
-                }
-                self.need_frame = true;
+                self.glass_hover.set(0.0);
+                self.set_hover(None);
                 Some(LRESULT(0))
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN => {
@@ -1069,6 +1061,7 @@ impl St {
                 }
                 self.pressed = None;
                 if !self.closing {
+                    self.glass_hover.set(if self.inside_panel(lx, ly) { 1.0 } else { 0.0 });
                     let h = self.hit(lx, ly);
                     self.set_hover(h);
                 }
@@ -1322,8 +1315,24 @@ fn open_inner(anchor_right_x: i32, top_y: i32, mut prev_fg: HWND) -> Result<()> 
     Ok(())
 }
 
-/// Открыт ли микшер (закрывающийся не считается). Для строки меню и будущих горячих клавиш.
-#[allow(dead_code)]
+pub(crate) fn dismiss() {
+    let mut post = Post::default();
+    let hwnd = STATE.with(|c| {
+        let mut g = c.try_borrow_mut().ok()?;
+        let st = g.as_mut()?;
+        if unsafe { GetForegroundWindow() } == st.hwnd {
+            st.close(&mut post);
+        } else {
+            st.close_quiet(&mut post);
+        }
+        Some(st.hwnd)
+    });
+    if let Some(h) = hwnd {
+        apply(h, post);
+    }
+}
+
+/// Открыт ли микшер (закрывающийся не считается).
 pub fn is_open() -> bool {
     STATE.with(|c| c.try_borrow().map(|g| g.as_ref().map(|st| !st.closing).unwrap_or(false)).unwrap_or(true))
 }

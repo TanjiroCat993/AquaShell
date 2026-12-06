@@ -54,7 +54,7 @@ pub struct DockParams {
     /// 0..1: общая непрозрачность панели (для появления/скрытия)
     pub opacity: f32,
     pub _pad: f32,
-    /// выравнивание cbuffer до 16 байт
+    /// Параметры матовой подложки и минимальной яркости фона, задаёт draw_popup.
     pub _pad2: [f32; 2],
 }
 
@@ -87,6 +87,7 @@ pub struct DockGlass {
     blend: ID3D11BlendState,
     backdrop: ID3D11Texture2D,
     backdrop_srv: ID3D11ShaderResourceView,
+    backdrop_rtv: ID3D11RenderTargetView,
     sample_bounds: Cell<[f32; 4]>,
     wall: RefCell<Option<WallCache>>,
     popup_wall: RefCell<Option<(RECT, Rc<PopupFrame>)>>,
@@ -231,6 +232,8 @@ impl DockGlass {
             let backdrop = tex.ok_or_else(missing)?;
             let mut srv = None;
             d3d.CreateShaderResourceView(&backdrop, None, Some(&mut srv))?;
+            let mut backdrop_rtv = None;
+            d3d.CreateRenderTargetView(&backdrop, None, Some(&mut backdrop_rtv))?;
 
             Ok(DockGlass {
                 w,
@@ -242,6 +245,7 @@ impl DockGlass {
                 blend: blend.ok_or_else(missing)?,
                 backdrop,
                 backdrop_srv: srv.ok_or_else(missing)?,
+                backdrop_rtv: backdrop_rtv.ok_or_else(missing)?,
                 sample_bounds: Cell::new([0.0, 0.0, w as f32, h as f32]),
                 wall: RefCell::new(None),
                 popup_wall: RefCell::new(None),
@@ -256,6 +260,15 @@ impl DockGlass {
 
     pub(crate) fn draw_panel(&self, g: &Gfx, p: &DockParams) {
         let params = DockParams { _pad: 1.0, ..*p };
+        self.draw(g, &params);
+    }
+
+    pub(crate) fn draw_popup(&self, g: &Gfx, p: &DockParams, mix: f32) {
+        let params = DockParams {
+            liquid: p.liquid * mix,
+            _pad2: [1.0 - mix, 1.0],
+            ..*p
+        };
         self.draw(g, &params);
     }
 
@@ -372,7 +385,7 @@ impl DockGlass {
                 let mut texture = None;
                 if unsafe { g.d3d.CreateTexture2D(&desc, Some(&data), Some(&mut texture)) }.is_ok() {
                     if let Some(texture) = texture {
-                        let frame = PopupFrame::publish(mon, texture, [c.mw, c.mh], None);
+                        let frame = PopupFrame::publish(mon, None, texture, [c.mw, c.mh], None);
                         *self.popup_wall.borrow_mut() = Some((mon, frame));
                     }
                 }
@@ -381,23 +394,32 @@ impl DockGlass {
         ok
     }
 
-    /// Копирует уже готовый кадр дока. При прежней версии кадра GPU-команд нет.
-    pub fn popup_backdrop(&self, g: &Gfx, mon: RECT, x: i32, y: i32, wallpaper: bool, last: Option<u64>) -> Option<u64> {
-        POPUP_FRAMES.with(|frames| {
-            let mut frames = frames.borrow_mut();
-            frames.retain(|(_, _, src)| src.strong_count() > 0);
-            let lookup = |capture| frames.iter().find(|(r, live, _)| *r == mon && *live == capture)
-                .and_then(|(_, _, src)| src.upgrade());
-            let frame = (!wallpaper).then(|| lookup(true)).flatten().or_else(|| lookup(false))?;
-            if last == Some(frame.id) {
-                return None;
+    /// Копирует фон только для текущего показа всплывающего окна.
+    fn popup_backdrop(&self, g: &Gfx, request: &PopupBackdrop) -> bool {
+        let source = (!request.wallpaper).then_some(request.hmon);
+        let frame = POPUP_FRAMES.with(|frames| {
+            frames.borrow().iter().find(|(r, h, _)| *r == request.mon && *h == source)
+                .and_then(|(_, _, src)| src.upgrade())
+        });
+        let Some(frame) = frame else { return false };
+        if frame.size != [request.mon.right - request.mon.left, request.mon.bottom - request.mon.top] {
+            return false;
+        }
+        if !request.wallpaper {
+            let (Some(after), Some(captured), Some(now)) = (request.capture_after, frame.captured, qpc_100ns()) else {
+                return false;
+            };
+            if captured < after || captured > now || now - captured > 7_500_000 {
+                return false;
             }
-            let device = unsafe { frame.texture.GetDevice() }.ok()?;
-            if device.as_raw() != g.d3d.as_raw() {
-                return None;
-            }
-            self.copy_monitor(&g.ctx, &frame.texture, mon, x, y, frame.size).then_some(frame.id)
-        })
+        }
+        let Ok(device) = (unsafe { frame.texture.GetDevice() }) else { return false };
+        if device.as_raw() != g.d3d.as_raw() {
+            return false;
+        }
+        // При частичном перекрытии монитора mip-уровни не должны читать пиксели прошлого показа.
+        unsafe { g.ctx.ClearRenderTargetView(&self.backdrop_rtv, &[0.11, 0.11, 0.125, 1.0]); }
+        self.copy_monitor(&g.ctx, &frame.texture, request.mon, request.x, request.y, frame.size)
     }
 
     fn copy_monitor(&self, ctx: &ID3D11DeviceContext, texture: &ID3D11Texture2D, mon: RECT, x: i32, y: i32, size: [i32; 2]) -> bool {
@@ -535,33 +557,108 @@ fn load_wallpaper(path: &str, mw: u32, mh: u32, stretch: bool) -> Result<Vec<u32
     }
 }
 
-/// Кадр монитора, который док уже получил для своего стекла.
+const POPUP_WAIT: Duration = Duration::from_millis(1200);
+const POPUP_FADE: Duration = Duration::from_millis(180);
+
+/// Фон привязан к одному показу и положению окна на мониторе.
+pub(crate) struct PopupBackdrop {
+    hmon: isize,
+    mon: RECT,
+    x: i32,
+    y: i32,
+    wallpaper: bool,
+    requested: Instant,
+    capture_after: Option<i64>,
+    ready: Option<Instant>,
+}
+
+impl PopupBackdrop {
+    pub(crate) fn new(hmon: HMONITOR, mon: RECT, x: i32, y: i32, wallpaper: bool) -> Self {
+        Self {
+            hmon: hmon.0 as isize, mon, x, y, wallpaper,
+            requested: Instant::now(),
+            // Даём композитору время скрыть закрытое превью и применить исключение из захвата.
+            capture_after: if wallpaper { None } else { qpc_100ns().map(|t| t + 400_000) },
+            ready: None,
+        }
+    }
+
+    pub(crate) fn move_to(&mut self, x: i32, y: i32) {
+        if (self.x, self.y) != (x, y) {
+            *self = Self::new(HMONITOR(self.hmon as *mut _), self.mon, x, y, self.wallpaper);
+        }
+    }
+
+    fn waiting(&self) -> bool {
+        self.ready.is_none() && self.requested.elapsed() < POPUP_WAIT
+    }
+
+    pub(crate) fn update(&mut self, glass: &DockGlass, g: &Gfx) -> bool {
+        if self.waiting() && glass.popup_backdrop(g, self) {
+            self.ready = Some(Instant::now());
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn mix(&self) -> f32 {
+        self.ready.map_or(0.0, |t| {
+            let u = (t.elapsed().as_secs_f32() / POPUP_FADE.as_secs_f32()).min(1.0);
+            u * u * (3.0 - 2.0 * u)
+        })
+    }
+
+    pub(crate) fn fading_at(&self, at: Instant) -> bool {
+        self.ready.is_some_and(|t| at.saturating_duration_since(t) < POPUP_FADE)
+    }
+
+    pub(crate) fn needs_update(&self) -> bool {
+        self.waiting() || self.fading_at(Instant::now())
+    }
+}
+
+// SystemRelativeTime использует QPC в единицах по 100 нс. Модуль Win32_System_Performance
+// в Cargo.toml выключен, поэтому берём две функции kernel32 с их системными сигнатурами.
+#[link(name = "kernel32")]
+extern "system" {
+    fn QueryPerformanceCounter(value: *mut i64) -> windows::core::BOOL;
+    fn QueryPerformanceFrequency(value: *mut i64) -> windows::core::BOOL;
+}
+
+fn qpc_100ns() -> Option<i64> {
+    static FREQ: OnceLock<i64> = OnceLock::new();
+    let freq = *FREQ.get_or_init(|| {
+        let mut freq = 0;
+        unsafe { QueryPerformanceFrequency(&mut freq) }.as_bool().then_some(freq).unwrap_or(0)
+    });
+    let mut count = 0;
+    if freq <= 0 || !unsafe { QueryPerformanceCounter(&mut count) }.as_bool() {
+        return None;
+    }
+    i64::try_from(i128::from(count) * 10_000_000 / i128::from(freq)).ok()
+}
+
+/// Кадр монитора, который док уже получил для своего стекла, или текстура обоев.
 struct PopupFrame {
-    id: u64,
     texture: ID3D11Texture2D,
     size: [i32; 2],
+    captured: Option<i64>,
     // Буфер WGC остаётся занят, пока попап может скопировать его.
     capture: Option<Direct3D11CaptureFrame>,
 }
 
 thread_local! {
-    static POPUP_FRAMES: RefCell<Vec<(RECT, bool, Weak<PopupFrame>)>> = const { RefCell::new(Vec::new()) };
-    static POPUP_FRAME_ID: Cell<u64> = const { Cell::new(0) };
+    static POPUP_FRAMES: RefCell<Vec<(RECT, Option<isize>, Weak<PopupFrame>)>> = const { RefCell::new(Vec::new()) };
 }
 
 impl PopupFrame {
-    fn publish(mon: RECT, texture: ID3D11Texture2D, size: [i32; 2], capture: Option<Direct3D11CaptureFrame>) -> Rc<Self> {
-        let live = capture.is_some();
-        let id = POPUP_FRAME_ID.with(|id| {
-            let next = id.get().wrapping_add(1);
-            id.set(next);
-            next
-        });
-        let frame = Rc::new(Self { id, texture, size, capture });
+    fn publish(mon: RECT, hmon: Option<isize>, texture: ID3D11Texture2D, size: [i32; 2], capture: Option<(Direct3D11CaptureFrame, i64)>) -> Rc<Self> {
+        let captured = capture.as_ref().map(|(_, time)| *time);
+        let frame = Rc::new(Self { texture, size, captured, capture: capture.map(|(frame, _)| frame) });
         POPUP_FRAMES.with(|frames| {
             let mut frames = frames.borrow_mut();
-            frames.retain(|(r, was_live, src)| src.strong_count() > 0 && (*r != mon || *was_live != live));
-            frames.push((mon, live, Rc::downgrade(&frame)));
+            frames.retain(|(r, h, src)| src.strong_count() > 0 && (*r != mon || *h != hmon));
+            frames.push((mon, hmon, Rc::downgrade(&frame)));
         });
         frame
     }
@@ -589,6 +686,7 @@ pub struct Backdrop {
     /// кадр, отложенный ручным троттлингом
     held: Option<Direct3D11CaptureFrame>,
     popup: Option<Rc<PopupFrame>>,
+    popup_monitor: Option<isize>,
     /// ручной троттлинг (если SetMinUpdateInterval недоступен), 0 = выключен
     min_interval: Cell<Duration>,
     last_copy: Option<Instant>,
@@ -597,6 +695,12 @@ pub struct Backdrop {
 }
 
 impl Backdrop {
+    pub(crate) fn for_dock(g: &Gfx, hmon: HMONITOR, mon: RECT, hwnd: HWND) -> Result<Self> {
+        let mut backdrop = Self::start(g, hmon, mon, hwnd)?;
+        backdrop.popup_monitor = Some(hmon.0 as isize);
+        Ok(backdrop)
+    }
+
     pub fn start(g: &Gfx, hmon: HMONITOR, mon: RECT, hwnd: HWND) -> Result<Backdrop> {
         unsafe {
             let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
@@ -634,6 +738,7 @@ impl Backdrop {
                 hwnd: h,
                 held: None,
                 popup: None,
+                popup_monitor: None,
                 min_interval: Cell::new(Duration::ZERO),
                 last_copy: None,
                 waking: Arc::new(AtomicBool::new(false)),
@@ -686,7 +791,12 @@ impl Backdrop {
         match self.copy_frame(g, glass, &frame, win_x, win_y) {
             Ok(Some((tex, size))) => {
                 self.last_copy = Some(Instant::now());
-                self.popup = Some(PopupFrame::publish(self.mon, tex, size, Some(frame)));
+                let capture = self.popup_monitor.and_then(|hmon| frame.SystemRelativeTime().ok().map(|time| (hmon, time)));
+                if let Some((hmon, time)) = capture {
+                    self.popup = Some(PopupFrame::publish(self.mon, Some(hmon), tex, size, Some((frame, time.duration))));
+                } else {
+                    let _ = frame.Close();
+                }
                 true
             }
             result => {
@@ -714,6 +824,11 @@ impl Backdrop {
         let surface = frame.Surface()?;
         let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
         let tex: ID3D11Texture2D = unsafe { access.GetInterface()? };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { tex.GetDesc(&mut desc); }
+        if desc.Width < cs.Width as u32 || desc.Height < cs.Height as u32 || desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+            return Ok(None);
+        }
         let size = [cs.Width, cs.Height];
         Ok(glass.copy_monitor(&g.ctx, &tex, self.mon, win_x, win_y, size).then_some((tex, size)))
     }

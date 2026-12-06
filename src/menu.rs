@@ -1,4 +1,4 @@
-//! Своё тёмное контекстное меню в стиле macOS: чёрная плашка с тонким ободком, мягкая тень,
+//! Своё тёмное контекстное меню в стиле macOS: матовая подложка с тонким ободком, мягкая тень,
 //! подсветка пункта «переезжает» пружиной. Отдельное окно WS_POPUP + DirectComposition,
 //! состояние в thread_local, всё на UI-потоке (цикл сообщений приложения уже разбирает его окна).
 //! В покое (ничего не анимируется) таймера нет и процессор не тратится.
@@ -22,6 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::Matrix3x2;
 
 use crate::anim::Spring;
+use crate::dockglass::PopupBackdrop;
 use crate::gfx::{color, rect, Gfx};
 
 pub const WM_APP_MENU: u32 = 0x8000 + 10;
@@ -141,9 +142,7 @@ pub(crate) struct DockJump {
 struct DockPopup {
     mon: RECT,
     y: i32,
-    screen: (i32, i32),
-    visible: bool,
-    bg_frame: Option<u64>,
+    left: i32,
     jump: Option<(DockJump, Receiver<crate::jumplist::MenuData>)>,
 }
 
@@ -226,8 +225,9 @@ struct Menu {
     s: f32,
     /// панель в координатах окна
     panel: D2D_RECT_F,
-    /// жидкое стекло под меню (снимок экрана под ним); None: чёрная панель
+    /// Шейдер матовой подложки и жидкого стекла.
     glass: Option<crate::dockglass::DockGlass>,
+    background: Option<PopupBackdrop>,
     /// форма панели и ободка той же кривой, что у шейдера стекла: углы без светлых «ушек»
     shape: Option<ID2D1PathGeometry1>,
     rim_shape: Option<ID2D1PathGeometry1>,
@@ -252,7 +252,6 @@ struct Menu {
     t_open: Instant,
     last_tick: Instant,
     dock: Option<DockPopup>,
-    glass_ready: bool,
 }
 
 /// Действия, которые нельзя делать, пока занят RefCell (они синхронно шлют сообщения окну меню).
@@ -318,6 +317,11 @@ pub(crate) fn show_dock(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale
 
 pub fn is_open() -> bool {
     OPEN.with(|o| o.get())
+}
+
+/// Меню занимает место на экране до конца растворения.
+pub(crate) fn blocks_preview() -> bool {
+    MENU.with(|m| m.try_borrow().map_or(true, |state| state.is_some()))
 }
 
 pub(crate) fn dismiss() {
@@ -532,15 +536,12 @@ fn show_inner(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32, doc
             None => MenuGraphics::new(owner, bounds, capacity, s)?,
         };
         let MenuGraphics { hwnd, g, fade, glass, brush, text_fmt, icon_fmt, check_fmt, .. } = graphics;
-        let mut wallpaper_only = true;
-        let glass_ready = if let Some((visible, _, _)) = &dock {
-            let affinity = if *visible { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE };
-            wallpaper_only = SetWindowDisplayAffinity(hwnd, affinity).is_err() || *visible;
-            false
-        } else {
-            glass.as_ref().is_some_and(|gl| gl.backdrop_from_screen(&g, bounds.left, bounds.top))
-        };
-        let first_frame_opacity = if dock.is_some() { 0.72 } else { 0.0 };
+        crate::preview::hide_for_menu();
+        let visible = dock.as_ref().map_or_else(crate::dock::popups_visible, |(visible, _, _)| *visible);
+        let affinity = if visible { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE };
+        let wallpaper = SetWindowDisplayAffinity(hwnd, affinity).is_err() || visible;
+        let background = glass.as_ref().map(|_| PopupBackdrop::new(hmon, mon, bounds.left, bounds.top, wallpaper));
+        let first_item_opacity = if dock.is_some() { 1.0 } else { 0.72 };
         let mut menu = {
             let mf = m as f32;
             let panel = rect(mf, mf, mf + pw as f32, mf + ph as f32);
@@ -560,7 +561,7 @@ fn show_inner(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32, doc
                 })
                 .collect();
             let any_glyph = items.iter().any(|it| it.glyph.is_some() && !it.separator);
-            let mut opacity = Spring::unit(first_frame_opacity, 0.25, 1.0);
+            let mut opacity = Spring::unit(0.85, 0.25, 1.0);
             opacity.set(1.0);
             let mut scale_sp = Spring::unit(0.96, 0.28, 1.0);
             scale_sp.set(1.0);
@@ -580,6 +581,7 @@ fn show_inner(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32, doc
                 s,
                 panel,
                 glass,
+                background,
                 shape,
                 rim_shape,
                 // появление растёт от края, ближнего к точке вызова
@@ -592,7 +594,7 @@ fn show_inner(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32, doc
                 check_fmt,
                 opacity,
                 scale: scale_sp,
-                items_k: vec![Spring::unit(if dock.is_some() { 1.0 } else { 0.0 }, 0.30, 0.85); n],
+                items_k: vec![Spring::unit(first_item_opacity, 0.30, 0.85); n],
                 hl_y: Spring::apple(0.0, 0.25, 0.90),
                 hl_a: Spring::unit(0.0, 0.20, 1.0),
                 hover: None,
@@ -603,14 +605,11 @@ fn show_inner(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32, doc
                 t_open: now,
                 last_tick: now,
                 dock: dock.as_ref().map(|_| DockPopup {
-                    mon, y, screen: (bounds.left, bounds.top),
-                    visible: wallpaper_only,
-                    bg_frame: None, jump: None,
+                    mon, y, left: bounds.left, jump: None,
                 }),
-                glass_ready,
             }
         };
-        // Первый кадр дока уже содержит команды и простую панель.
+        // Первый кадр уже содержит команды и матовую подложку.
         if !menu.render() {
             let _ = DestroyWindow(hwnd);
             drop(menu);
@@ -737,9 +736,9 @@ impl Menu {
         let edge = (6.0 * self.s).round() as i32;
         let pt = (dock.y - ph).min(dock.mon.bottom - edge - ph).max(dock.mon.top);
         let pw = (self.panel.right - self.panel.left) as i32;
-        dock.screen = (dock.screen.0, pt - m);
-        dock.bg_frame = None;
-        self.glass_ready = false;
+        if let Some(background) = &mut self.background {
+            background.move_to(dock.left, pt - m);
+        }
         self.panel.bottom = (m + ph) as f32;
         self.anchor.1 = self.panel.bottom;
         let r = RADIUS * self.s;
@@ -753,8 +752,8 @@ impl Menu {
             self.hl_a.snap(0.0);
         }
         post.reposition = Some(RECT {
-            left: dock.screen.0, top: dock.screen.1,
-            right: dock.screen.0 + pw + 2 * m, bottom: dock.screen.1 + ph + 2 * m,
+            left: dock.left, top: pt - m,
+            right: dock.left + pw + 2 * m, bottom: pt + ph + m,
         });
     }
 
@@ -886,11 +885,8 @@ impl Menu {
         let t = self.t_open.elapsed().as_secs_f32();
         if !self.closing {
             self.load_jump(post);
-            if !self.glass_ready {
-                if let (Some(dock), Some(gl)) = (&mut self.dock, &self.glass) {
-                    dock.bg_frame = gl.popup_backdrop(&self.g, dock.mon, dock.screen.0, dock.screen.1, dock.visible, dock.bg_frame);
-                    self.glass_ready = dock.bg_frame.is_some();
-                }
+            if let (Some(background), Some(gl)) = (&mut self.background, &self.glass) {
+                background.update(gl, &self.g);
             }
         }
         let closing = self.closing;
@@ -914,8 +910,7 @@ impl Menu {
             return;
         }
         let items_done = self.items_k.iter().all(|k| k.settled() && (closing || k.target >= 1.0));
-        let loading = self.dock.is_some() && !self.glass_ready && self.glass.is_some()
-            && self.t_open.elapsed() < Duration::from_millis(750);
+        let loading = self.background.as_ref().is_some_and(PopupBackdrop::needs_update);
         if !loading && items_done && self.opacity.settled() && self.scale.settled() && self.hl_y.settled() && self.hl_a.settled() {
             self.stop_timer();
         }
@@ -954,7 +949,7 @@ impl Menu {
         let opacity = self.opacity.value.clamp(0.0, 1.0);
         let op = if self.fade.is_some() { 1.0 } else { opacity };
         self.g.clear();
-        if let Some(gl) = self.glass.as_ref().filter(|_| self.glass_ready) {
+        if let Some(gl) = &self.glass {
             if op > 0.003 {
                 // та же пружина масштаба, что у D2D-содержимого
                 let k = self.scale.value;
@@ -970,9 +965,11 @@ impl Menu {
                     dpi: s,
                     mouse: [-1.0, -1.0],
                     opacity: op,
+                    _pad: 1.0,
                     ..Default::default()
                 };
-                gl.draw_panel(&self.g, &params);
+                let mix = self.background.as_ref().map_or(0.0, PopupBackdrop::mix);
+                gl.draw_popup(&self.g, &params, mix);
             }
         }
         let res = unsafe {
@@ -1018,14 +1015,14 @@ impl Menu {
     fn draw_body(&self, s: f32) {
         let p = self.panel;
         let r = RADIUS * s;
-        if !self.glass_ready {
-            // без стекла: мягкая тень из расширяющихся скруглений и чёрная панель
+        if self.glass.is_none() {
+            // Запасная матовая подложка с мягкой тенью, если шейдер недоступен.
             let dy = 3.0 * s;
             for i in (1..=8).rev() {
                 let e = i as f32 * 2.1 * s;
                 self.fill_rr(rect(p.left - e, p.top - e + dy, p.right + e, p.bottom + e + dy), r + e, color(0.0, 0.0, 0.0, 0.035));
             }
-            self.fill_shape(p, r, color(0.0, 0.0, 0.0, 1.0));
+            self.fill_shape(p, r, color(0.11, 0.11, 0.13, 1.0));
         }
 
         // скользящая подсветка
@@ -1431,7 +1428,6 @@ pub(crate) mod jumplist_preview {
                     })
                 })
                 .collect();
-            let have_glass = glass.is_some();
             let mut menu = Menu {
                 hwnd,
                 owner: HWND::default(),
@@ -1446,6 +1442,7 @@ pub(crate) mod jumplist_preview {
                 s,
                 panel: rect(mf, mf, mf + pw as f32, mf + ph as f32),
                 glass,
+                background: None,
                 shape: squircle(&g.d2d_factory, rect(mf, mf, mf + pw as f32, mf + ph as f32), RADIUS * s),
                 rim_shape: squircle(&g.d2d_factory, rect(mf + 0.5, mf + 0.5, mf + pw as f32 - 0.5, mf + ph as f32 - 0.5), RADIUS * s - 0.5),
                 anchor: (mf + pw as f32 / 2.0, mf + ph as f32),
@@ -1468,7 +1465,6 @@ pub(crate) mod jumplist_preview {
                 t_open: now,
                 last_tick: now,
                 dock: None,
-                glass_ready: have_glass,
             };
             // подсветка на первом выбираемом пункте (как под курсором)
             if let Some(i) = (0..n).find(|&i| menu.selectable(i)) {

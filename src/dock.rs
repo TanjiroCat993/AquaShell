@@ -36,7 +36,7 @@ use crate::dockglass::{Backdrop, DockGlass, DockParams, WM_APP_BACKDROP};
 use crate::gfx::{color, rect, Gfx};
 use crate::icons;
 use crate::menu::{self, MenuItem, WM_APP_MENU};
-use crate::winlist::{self, AppWindow, Watcher, WM_APP_DESKTOP_SWITCH, WM_APP_WINDOWS};
+use crate::winlist::{self, AppWindow, DockCoverage, Watcher, WM_APP_DESKTOP_SWITCH, WM_APP_WINDOWS};
 
 const MDF: &str = "C:\\MyDockFinder";
 const TRASH: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
@@ -46,15 +46,18 @@ const WM_MOUSELEAVE_: u32 = 0x02A3;
 const T_HOUSE: usize = 1;
 const T_REFRESH: usize = 2;
 const T_BACKDROP: usize = 3;
-/// автоскрытие: задержка появления и проверка ухода курсора
+/// срок скрытия после ухода курсора
 const T_HIDE: usize = 4;
 /// превью окон: задержка наведения
 const T_PREVIEW: usize = 5;
-/// превью окон: курсор ушёл с дока, закрыть, если не на превью
-const T_PVHIDE: usize = 6;
+/// проверка ухода, если Windows не прислала WM_MOUSELEAVE
+const T_HOVER: usize = 6;
 /// перетаскивание значка: опрос Esc (док не получает фокус клавиатуры, WM_KEYDOWN к нему не приходит)
 const T_DRAGKEY: usize = 7;
 const T_DESKTOP_ACTIVATE: usize = 8;
+/// опрос нижнего края, пока док убран
+const T_EDGE: usize = 9;
+const DEFAULT_HIDE_DELAY_MS: u32 = 1000;
 /// поток корзины закончил перемещение файлов: обновить значок корзины
 const WM_APP_TRASHED: u32 = 0x8000 + 31;
 /// RegisterShellHookWindow: HSHELL_REDRAW и старший бит (вместе это HSHELL_FLASH)
@@ -410,6 +413,13 @@ fn num(key: &str, d: f32) -> f32 {
     crate::setting(key).and_then(|v| v.parse::<f32>().ok()).unwrap_or(d)
 }
 
+fn delay_ms(key: &str, default: u32) -> u32 {
+    crate::setting(key)
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map_or(default, |v| v.clamp(0.0, 3000.0) as u32)
+}
+
 /// Прочитать настройки дока из settings.txt.
 fn load_cfg(sh: &mut Shared) {
     sh.size = num("dock_size", 42.0).clamp(MIN_ICON_SIZE, 80.0);
@@ -425,7 +435,7 @@ fn load_cfg(sh: &mut Shared) {
         _ => HideMode::Always,
     };
     sh.hide_fade = crate::setting("dock_hide_anim").as_deref() == Some("fade");
-    sh.hide_delay = num("dock_hide_delay_ms", 200.0).clamp(0.0, 1000.0) as u32;
+    sh.hide_delay = delay_ms("dock_hide_delay_ms", DEFAULT_HIDE_DELAY_MS);
     sh.spacing = num("dock_spacing", 6.0).clamp(0.0, 48.0);
     sh.margin = num("dock_margin", DEFAULT_MARGIN).clamp(0.0, MAX_MARGIN);
     sh.labels = flag("dock_labels", true);
@@ -434,7 +444,7 @@ fn load_cfg(sh: &mut Shared) {
     sh.show_running = flag("dock_show_running", true);
     sh.liquid_on = flag("dock_liquid", true);
     sh.preview_on = flag("dock_preview", true);
-    sh.preview_delay = num("dock_preview_delay_ms", 0.0).clamp(0.0, 1000.0) as u32;
+    sh.preview_delay = delay_ms("dock_preview_delay_ms", crate::preview::DEFAULT_DELAY_MS);
     sh.lock_icons = flag("dock_lock_icons", false);
 }
 
@@ -481,7 +491,7 @@ struct Dock {
     slots: Vec<Slot>,
     panel: (f32, f32, f32, f32),
     region: (i32, i32, i32, i32),
-    hidden: bool,
+    fullscreen: bool,
     appbar: bool,
     menu_key: Option<String>,
     desktop_activation: Option<DesktopActivation>,
@@ -504,15 +514,16 @@ struct Dock {
     last_move: Instant,
     /// 1 = док на месте, 0 = спрятан (автоскрытие)
     shown: Spring,
-    /// ждём задержку появления (курсор у края экрана)
-    reveal_pending: bool,
-    /// активное окно заходит на док (умное скрытие)
+    /// когда курсор покинул док или изменился режим, требующий скрытия
+    hide_since: Option<Instant>,
+    /// верхнее окно приложения на этом мониторе заходит на док (умное скрытие)
     overlapped: bool,
     /// когда закрылось меню дока: клик, который его закрыл, не должен запускать программу
     menu_closed: Option<Instant>,
     /// значок, для которого ждём или показываем превью окон
     preview_key: Option<String>,
     hover_pos: Option<(f32, f32)>,
+    hover_watch: bool,
     // ---- перетаскивание ----
     /// нажатие на значок (станет перетаскиванием после сдвига)
     press: Option<Press>,
@@ -1216,7 +1227,7 @@ pub fn start(hinst: HINSTANCE) {
         force_visible,
         hide_mode: HideMode::Always,
         hide_fade: false,
-        hide_delay: 200,
+        hide_delay: DEFAULT_HIDE_DELAY_MS,
         spacing: 6.0,
         margin: DEFAULT_MARGIN,
         labels: true,
@@ -1225,7 +1236,7 @@ pub fn start(hinst: HINSTANCE) {
         show_running: true,
         liquid_on: true,
         preview_on: true,
-        preview_delay: 0,
+        preview_delay: crate::preview::DEFAULT_DELAY_MS,
         lock_icons: false,
         _watcher: None,
     };
@@ -1308,13 +1319,17 @@ pub fn wants_frames() -> bool {
     with_docks(|d| d.docks.iter().any(|k| k.wants_frames())).unwrap_or(false)
 }
 
+pub(crate) fn popups_visible() -> bool {
+    with_docks(|d| d.sh.visible_mode).unwrap_or(true)
+}
+
 pub fn frame() {
     with_docks(|d| {
         if LOST_DESKTOP_SWITCH.with(|c| c.replace(false)) {
             d.on_desktop_switch();
         }
         if LOST_WINDOWS.with(|c| c.replace(false)) {
-            d.refresh();
+            d.refresh_windows();
             for k in d.docks.iter_mut() {
                 k.set_appbar_pos(&d.sh);
             }
@@ -1399,7 +1414,7 @@ pub fn reload_settings() {
     let restart = with_docks(|d| {
         let old_visible = d.sh.visible_mode;
         let old_taskbar = d.sh.hide_taskbar;
-        let old_mode = d.sh.hide_mode;
+        let old_hide = (d.sh.hide_mode, d.sh.hide_delay);
         let old_size = (d.sh.size, d.sh.reserve_px);
         let old_preview = (d.sh.preview_on, d.sh.preview_delay);
         load_cfg(&mut d.sh);
@@ -1424,8 +1439,8 @@ pub fn reload_settings() {
                 k.last_appbar = None;
                 k.set_appbar_pos(sh);
             }
-            if sh.hide_mode != old_mode {
-                k.apply_hide_mode(sh);
+            if old_hide != (sh.hide_mode, sh.hide_delay) {
+                k.cancel_hide();
             }
             if old_preview != (sh.preview_on, sh.preview_delay) {
                 k.preview_key = None;
@@ -1434,7 +1449,7 @@ pub fn reload_settings() {
             }
             k.need_frame = true;
         }
-        d.refresh();
+        d.refresh_windows();
         false
     })
     .unwrap_or(false);
@@ -2044,8 +2059,7 @@ impl Docks {
         self.refresh();
         let Docks { sh, docks } = self;
         for d in docks {
-            d.check_fullscreen(sh.fg);
-            d.check_overlap(sh);
+            d.check_window_policy(sh);
         }
     }
 
@@ -2095,10 +2109,10 @@ impl Docks {
                 } else {
                     self.docks[i].menu_closed = Some(Instant::now());
                     let Docks { sh, docks } = self;
-                    docks[i].schedule_hide_check(sh, 400);
+                    docks[i].evaluate_hide(sh);
                 }
-                // меню закрылось: если курсор не над доком, снять увеличение и жидкое стекло
-                self.docks[i].leave_if_outside();
+                let Docks { sh, docks } = self;
+                docks[i].sample_hover(sh);
                 Some(LRESULT(0))
             }
             m if m != 0 && m == SHELL_MSG.with(|c| c.get()) => {
@@ -2137,9 +2151,9 @@ impl Docks {
                 }
                 // опрос корзины трогает все диски: не чаще раза в 5 с
                 self.check_trash(false);
-                let fg = winlist::foreground();
                 for d in self.docks.iter_mut() {
-                    d.check_fullscreen(fg);
+                    d.check_window_policy(&self.sh);
+                    d.reveal_at_edge();
                 }
                 Some(LRESULT(0))
             }
@@ -2235,7 +2249,7 @@ impl Docks {
     fn ext_enter(&mut self, i: usize, files: Vec<String>, pt: POINT, allowed: u32) -> u32 {
         let Docks { sh, docks } = self;
         let d = &mut docks[i];
-        if files.is_empty() || d.hidden {
+        if files.is_empty() {
             d.ext = None;
             return 0;
         }
@@ -2244,9 +2258,8 @@ impl Docks {
         d.ext = Some(ExtDrag { files, apps, pinnable, target: ExtTarget::None });
         d.gap_w = sh.size * d.s + (sh.spacing * d.s).round();
         // спрятанный док показываем сразу, подсказку и превью убираем
-        d.reveal_pending = false;
+        d.cancel_hide();
         unsafe {
-            let _ = KillTimer(Some(d.hwnd), T_HIDE);
             let _ = KillTimer(Some(d.hwnd), T_PREVIEW);
         }
         d.set_shown(true);
@@ -2589,7 +2602,7 @@ impl Dock {
             if sh.visible_mode {
                 gl.backdrop_from_wallpaper(&g, mon, win_rc);
             } else {
-                match Backdrop::start(&g, HMONITOR(hmon as *mut _), mon, hwnd) {
+                match Backdrop::for_dock(&g, HMONITOR(hmon as *mut _), mon, hwnd) {
                     Ok(b) => {
                         b.set_fps(2);
                         backdrop = Some(b);
@@ -2622,7 +2635,7 @@ impl Dock {
             slots: Vec::new(),
             panel: (0.0, 0.0, 0.0, 0.0),
             region: (0, 0, 0, 0),
-            hidden: false,
+            fullscreen: false,
             appbar: false,
             menu_key: None,
             desktop_activation: None,
@@ -2639,11 +2652,12 @@ impl Dock {
             last_pull: Instant::now(),
             last_move: Instant::now(),
             shown: Spring::unit(1.0, 0.34, 0.88),
-            reveal_pending: false,
+            hide_since: None,
             overlapped: false,
             menu_closed: None,
             preview_key: None,
             hover_pos: None,
+            hover_watch: false,
             press: None,
             drag: None,
             land: None,
@@ -2672,9 +2686,6 @@ impl Dock {
         crate::preview::warm(HMONITOR(self.hmon as *mut _), self.mon, self.s, preview_anchor, sh.visible_mode);
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            if sh.hide_mode != HideMode::Always {
-                SetTimer(Some(self.hwnd), T_HIDE, 1500, None);
-            }
             if OLE_INIT.with(|c| c.get()) {
                 let target: IDropTarget = DropTarget { hwnd: self.hwnd.0 as isize }.into();
                 match RegisterDragDrop(self.hwnd, &target) {
@@ -2683,6 +2694,7 @@ impl Dock {
                 }
             }
         }
+        self.check_window_policy(sh);
     }
 
     // ---------------- AppBar: резерв места внизу экрана ----------------
@@ -2863,39 +2875,27 @@ impl Dock {
         unsafe { self.g.d2d.CreateBitmap(D2D_SIZE_U { width: ic.w, height: ic.h }, Some(ic.pixels.as_ptr() as *const _), ic.w * 4, &props).ok() }
     }
 
-    fn check_fullscreen(&mut self, fg: isize) {
-        let mut full = false;
-        if fg != 0 {
-            unsafe {
-                let h = HWND(fg as *mut _);
-                let mut rc = RECT::default();
-                let mut cls = [0u16; 64];
-                let n = GetClassNameW(h, &mut cls);
-                let cname = String::from_utf16_lossy(&cls[..n.max(0) as usize]);
-                let shell = matches!(cname.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd");
-                // развёрнутое окно тоже вылезает за края на рамку, но у него есть заголовок; у полноэкранного нет
-                let style = GetWindowLongW(h, GWL_STYLE) as u32;
-                let captioned = style & WS_CAPTION.0 == WS_CAPTION.0;
-                let ours = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize == self.hmon;
-                // развёрнутые окна без рамки (Telegram, Discord) тоже закрывают весь экран, но это не полноэкранный режим
-                let zoomed = IsZoomed(h).as_bool();
-                if ours && !shell && !captioned && !zoomed && GetWindowRect(h, &mut rc).is_ok() {
-                    full = rc.left <= self.mon.left && rc.top <= self.mon.top && rc.right >= self.mon.right && rc.bottom >= self.mon.bottom;
-                }
-            }
+    fn check_window_policy(&mut self, sh: &Shared) {
+        let (pl, _, pr, _) = self.panel;
+        let (left, right) = if pr > pl {
+            (self.mon.left + pl.floor() as i32, self.mon.left + pr.ceil() as i32)
+        } else {
+            (self.mon.left, self.mon.right)
+        };
+        let dock = RECT { left, top: self.mon.bottom - self.visible_height(sh), right, bottom: self.mon.bottom };
+        let coverage = winlist::dock_coverage(HMONITOR(self.hmon as *mut _), self.mon, dock);
+        let fullscreen = coverage == DockCoverage::Fullscreen;
+        self.need_frame |= self.fullscreen != fullscreen;
+        self.fullscreen = fullscreen;
+        self.overlapped = sh.hide_mode == HideMode::Smart && coverage == DockCoverage::Window;
+        self.evaluate_hide(sh);
+        if !self.fullscreen || (self.shown.target > 0.5 && self.cursor_at_edge()) {
+            self.raise_dock();
         }
-        if full != self.hidden {
-            self.hidden = full;
-            // скрыт: захват фона почти выключаем (не мешать полноэкранной игре)
-            if let Some(b) = &self.backdrop {
-                b.set_fps(if full { 1 } else { 2 });
-            }
-            unsafe {
-                let _ = ShowWindow(self.hwnd, if full { SW_HIDE } else { SW_SHOWNOACTIVATE });
-            }
-            self.need_frame = true;
-        }
-        if !full && !crate::lockscreen::is_showing() {
+    }
+
+    fn raise_dock(&self) {
+        if !crate::lockscreen::is_showing() {
             unsafe {
                 let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
             }
@@ -2909,9 +2909,6 @@ impl Dock {
     }
 
     fn wants_frames(&self) -> bool {
-        if self.hidden {
-            return false;
-        }
         self.need_frame
             || self.backdrop_fresh
             || !self.mag.settled()
@@ -3038,9 +3035,12 @@ impl Dock {
             WHY[r].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let now = Instant::now();
-        let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.0, 0.05);
+        let elapsed = now.duration_since(self.last_frame).as_secs_f32();
+        // После простоя начинаем с одного кадра, чтобы новая цель пружины не перескочила вперёд.
+        let dt = if elapsed > 0.05 { 1.0 / 60.0 } else { elapsed };
         self.last_frame = now;
         self.need_frame = false;
+        self.sample_hover(sh);
         if let Some(x) = self.mag_cursor() {
             // Критически затухающая пружина. Скорость сохраняется между кадрами при смене цели.
             let offset = self.last_mx - x;
@@ -3050,7 +3050,7 @@ impl Dock {
                 self.last_mx = x;
                 self.mag_cursor_velocity = 0.0;
             } else {
-                let response = 100.0;
+                let response = 60.0;
                 let momentum = self.mag_cursor_velocity + response * offset;
                 let decay = (-response * dt).exp();
                 self.last_mx = x + (offset + momentum * dt) * decay;
@@ -3412,8 +3412,12 @@ impl Dock {
             rg.2 = end(rg.2, c.2);
         }
         if self.shown.target < 0.5 && hv < 0.02 {
-            // спрятан: остаётся полоска 2 px у края экрана, подвод курсора к ней показывает док
-            rg = (pl.floor().max(0.0) as i32, self.g.h as i32 - 2, pr.ceil() as i32, self.g.h as i32);
+            // В полноэкранном режиме убираем и область кликов. Иначе полоска принимает файлы из Проводника.
+            rg = if self.fullscreen {
+                (0, 0, 0, 0)
+            } else {
+                (pl.floor().max(0.0) as i32, self.g.h as i32 - 2, pr.ceil() as i32, self.g.h as i32)
+            };
         }
         if self.drag.is_some() || self.land.is_some() || self.poof.is_some() {
             // значок летает по всему окну дока: регион не должен его резать (мышь и так захвачена)
@@ -3518,34 +3522,47 @@ impl Dock {
             && self.items[idx].hole.settled() && self.items.iter().all(|t| t.pre.settled())
         {
             self.land = None;
-            if !self.leave_if_outside() {
-                self.last_mx = self.cursor_local().0;
-                self.mag_cursor_velocity = 0.0;
-                self.begin_hover(sh);
-            }
+            self.sample_hover(sh);
+            self.evaluate_hide(sh);
             self.need_frame = true;
         }
     }
 
-    /// Курсор в координатах окна дока.
-    fn cursor_local(&self) -> (f32, f32) {
+    /// Курсор в координатах окна, если он над актуальным регионом дока.
+    fn hover_cursor(&self) -> Option<(f32, f32)> {
         let mut pt = POINT::default();
         let mut wr = RECT::default();
         unsafe {
-            let _ = GetCursorPos(&mut pt);
-            let _ = GetWindowRect(self.hwnd, &mut wr);
+            GetCursorPos(&mut pt).ok()?;
+            if WindowFromPoint(pt) != self.hwnd {
+                return None;
+            }
+            GetWindowRect(self.hwnd, &mut wr).ok()?;
         }
-        ((pt.x - wr.left) as f32, (pt.y - wr.top) as f32)
+        Some(((pt.x - wr.left) as f32, (pt.y - wr.top) as f32))
     }
 
-    /// Курсор над доком (с запасом над значками) или у самого края экрана под ним.
-    fn cursor_on_dock(&self) -> bool {
-        let (x, y) = self.cursor_local();
-        let (pl, pt_, pr, _) = self.panel;
-        let h = self.g.h as f32;
-        let edge = y >= h - 3.0 && x >= pl - 4.0 && x <= pr + 4.0;
-        let over = self.shown.target > 0.5 && x >= pl - 4.0 && x <= pr + 4.0 && y >= pt_ - self.s * 60.0 && y <= h;
-        edge || over
+    /// Нижняя полоса в экранных координатах работает и под полноэкранным окном.
+    fn cursor_at_edge(&self) -> bool {
+        let (left, _, right, _) = self.panel;
+        if right <= left || crate::lockscreen::is_showing() {
+            return false;
+        }
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            return false;
+        }
+        let x = (pt.x - self.mon.left) as f32;
+        pt.y >= self.mon.bottom - 3 && pt.y < self.mon.bottom
+            && pt.x >= self.mon.left && pt.x < self.mon.right
+            && x >= left - 4.0 && x <= right + 4.0
+    }
+
+    fn reveal_at_edge(&mut self) {
+        if self.shown.target < 0.5 && self.cursor_at_edge() {
+            self.set_shown(true);
+            self.watch_hover(true);
+        }
     }
 
     fn set_shown(&mut self, v: bool) {
@@ -3556,11 +3573,14 @@ impl Dock {
         let t = if v { 1.0 } else { 0.0 };
         if (self.shown.target - t).abs() > 0.5 {
             self.shown.set(t);
-            if !v {
-                self.mag.set(0.0);
-                self.liquid.set(0.0);
-                self.tip.set(0.0);
+            if v {
+                unsafe { let _ = KillTimer(Some(self.hwnd), T_EDGE); }
+                self.raise_dock();
+                self.backdrop_fresh = self.backdrop.is_some();
+            } else {
+                self.stop_pointer_hover();
                 crate::preview::hide();
+                unsafe { let _ = SetTimer(Some(self.hwnd), T_EDGE, 40, None); }
             }
             if let Some(b) = &self.backdrop {
                 b.set_fps(if v { 2 } else { 1 });
@@ -3569,16 +3589,13 @@ impl Dock {
         }
     }
 
-    /// Проверить автоскрытие через ms (курсор ушёл, меню закрылось).
-    fn schedule_hide_check(&mut self, sh: &Shared, ms: u32) {
-        if sh.hide_mode != HideMode::Always {
-            unsafe {
-                SetTimer(Some(self.hwnd), T_HIDE, ms, None);
-            }
+    fn cancel_hide(&mut self) {
+        if self.hide_since.take().is_some() {
+            unsafe { let _ = KillTimer(Some(self.hwnd), T_HIDE); }
         }
     }
 
-    /// Решить, показан ли док сейчас (автоскрытие и умное скрытие).
+    /// Один срок скрытия от момента ухода. Повторная проверка его не сдвигает.
     fn evaluate_hide(&mut self, sh: &Shared) {
         if self.ext.is_some() && self.drag.is_none() && !any_button_down() {
             // OLE не прислал DragLeave (источник упал или состояние было занято): кнопки отпущены, файлов над доком нет
@@ -3587,70 +3604,38 @@ impl Dock {
             self.mouse = None;
             self.need_frame = true;
         }
-        if self.drag.is_some() || self.land.is_some() || self.ext.is_some() {
-            // проверим, когда перетаскивание закончится
-            self.schedule_hide_check(sh, 500);
+        let hide = self.fullscreen || sh.hide_mode == HideMode::Auto || self.overlapped;
+        if !hide {
+            self.cancel_hide();
+            self.set_shown(true);
             return;
         }
-        if sh.hide_mode == HideMode::Smart {
-            self.check_overlap(sh);
-        }
-        match sh.hide_mode {
-            HideMode::Always => self.set_shown(true),
-            _ if menu::is_open() || crate::preview::contains_cursor() => self.schedule_hide_check(sh, 300),
-            _ if self.cursor_on_dock() => self.set_shown(true),
-            HideMode::Auto => self.set_shown(false),
-            HideMode::Smart => self.set_shown(!self.overlapped),
-        }
-    }
-
-    /// Смена режима скрытия из настроек.
-    fn apply_hide_mode(&mut self, sh: &Shared) {
-        self.reveal_pending = false;
-        match sh.hide_mode {
-            HideMode::Always => self.set_shown(true),
-            HideMode::Auto => self.schedule_hide_check(sh, 600),
-            HideMode::Smart => {
-                self.check_overlap(sh);
-                self.schedule_hide_check(sh, 600);
-            }
-        }
-    }
-
-    /// Умное скрытие: заходит ли активное окно на место дока.
-    fn check_overlap(&mut self, sh: &Shared) {
-        if sh.hide_mode != HideMode::Smart {
+        if self.shown.target < 0.5 || self.drag.is_some() || self.land.is_some() || self.ext.is_some()
+            || menu::blocks_preview() || crate::preview::contains_cursor()
+            || self.hover_cursor().is_some() || self.cursor_at_edge()
+        {
+            self.cancel_hide();
             return;
         }
-        let mut over = false;
-        if sh.fg != 0 {
-            unsafe {
-                let h = HWND(sh.fg as *mut _);
-                let mut cls = [0u16; 64];
-                let n = GetClassNameW(h, &mut cls);
-                let cname = String::from_utf16_lossy(&cls[..n.max(0) as usize]);
-                let shell = matches!(cname.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd");
-                let mut rc = RECT::default();
-                let mut wr = RECT::default();
-                let _ = GetWindowRect(self.hwnd, &mut wr);
-                if !shell && !IsIconic(h).as_bool() && IsWindowVisible(h).as_bool() && GetWindowRect(h, &mut rc).is_ok() {
-                    let band_top = self.mon.bottom - self.visible_height(sh);
-                    let (pl, _, pr, _) = self.panel;
-                    let (l, r) = (wr.left + pl as i32, wr.left + pr as i32);
-                    over = rc.bottom > band_top && rc.top < self.mon.bottom && rc.right > l && rc.left < r;
-                }
-            }
-        }
-        if over != self.overlapped {
-            self.overlapped = over;
-            if !self.cursor_on_dock() && !menu::is_open() {
-                self.set_shown(!over);
-            }
+        let delay = Duration::from_millis(u64::from(sh.hide_delay));
+        if delay.is_zero() || self.hide_since.is_some_and(|since| since.elapsed() >= delay) {
+            self.cancel_hide();
+            self.set_shown(false);
+        } else if let Some(since) = self.hide_since {
+            // таймер Windows может сработать на пару мс раньше: дожидаемся остатка, а не целого второго срока
+            let left = delay.saturating_sub(since.elapsed()).as_millis() as u32 + 5;
+            unsafe { let _ = SetTimer(Some(self.hwnd), T_HIDE, left, None); }
+        } else {
+            self.hide_since = Some(Instant::now());
+            unsafe { let _ = SetTimer(Some(self.hwnd), T_HIDE, sh.hide_delay, None); }
         }
     }
 
     /// Показать превью окон значка key (если у него есть окна).
     fn show_preview(&mut self, sh: &Shared, key: &str) {
+        if menu::blocks_preview() {
+            return;
+        }
         let started = Instant::now();
         let Some(t) = self.items.iter().find(|t| t.key == key && t.kind == Kind::App) else { return };
         // Список дока уже ограничен текущим виртуальным рабочим столом.
@@ -3677,6 +3662,9 @@ impl Dock {
 
     /// Пришёл кадр фона: в покое не чаще 2 раз в секунду, при наведении 30.
     fn backdrop_arrived(&mut self) {
+        if self.shown.target < 0.5 && self.shown.settled() {
+            return;
+        }
         // живое стекло 30 к/с, только пока мышь двигается над доком
         let live = self.liquid.target > 0.5 && self.last_move.elapsed() < Duration::from_millis(1500);
         let interval = if live { 33 } else { 500 };
@@ -3725,23 +3713,11 @@ impl Dock {
         self.items.iter().position(|t| t.key == key && !t.removing)
     }
 
-    /// Курсор не над доком (меню закрыли, мышь ушла давно): снять увеличение.
-    fn leave_if_outside(&mut self) -> bool {
-        let (x, y) = self.cursor_local();
-        let (pl, pt_, pr, pb) = self.panel;
-        let inside = x >= pl - 4.0 && x <= pr + 4.0 && y >= pt_ - self.s * 60.0 && y <= pb + 6.0;
-        if !inside {
-            self.mouse = None;
-            self.mag.set(0.0);
-            self.liquid.set(0.0);
-            self.tip.set(0.0);
-            self.pressed_key = None;
-            if let Some(b) = &self.backdrop {
-                b.set_fps(2);
-            }
-            self.need_frame = true;
+    /// После перетаскивания снимаем увеличение, если курсор вышел из окна.
+    fn leave_if_outside(&mut self) {
+        if self.hover_cursor().is_none() {
+            self.stop_pointer_hover();
         }
-        !inside
     }
 
     fn begin_hover(&mut self, sh: &Shared) {
@@ -3754,6 +3730,108 @@ impl Dock {
         }
         if self.backdrop_timer {
             self.reschedule_backdrop();
+        }
+    }
+
+    fn clear_hover_preview(&mut self) {
+        if self.preview_key.take().is_some() {
+            unsafe { let _ = KillTimer(Some(self.hwnd), T_PREVIEW); }
+        }
+        self.hover_pos = None;
+        self.tip.set(0.0);
+    }
+
+    fn watch_hover(&mut self, watch: bool) {
+        if self.hover_watch == watch {
+            return;
+        }
+        self.hover_watch = unsafe {
+            if watch {
+                SetTimer(Some(self.hwnd), T_HOVER, 50, None) != 0
+            } else {
+                let _ = KillTimer(Some(self.hwnd), T_HOVER);
+                false
+            }
+        };
+    }
+
+    fn stop_pointer_hover(&mut self) {
+        self.mouse = None;
+        self.watch_hover(false);
+        self.clear_hover_preview();
+        self.mag.set(0.0);
+        self.liquid.set(0.0);
+        self.pressed_key = None;
+        if let Some(b) = &self.backdrop {
+            b.set_fps(2);
+        }
+        self.need_frame = true;
+    }
+
+    /// Реальная позиция мыши для кадра: регион окна может меняться во время анимации.
+    fn sample_hover(&mut self, sh: &Shared) {
+        if self.drag.is_some() || self.land.is_some() || self.ext.is_some() {
+            self.watch_hover(false);
+            return;
+        }
+        if self.shown.target < 0.5 {
+            self.reveal_at_edge();
+            if self.shown.target < 0.5 {
+                return;
+            }
+        }
+        let was_over = self.mouse.is_some();
+        let active = was_over || self.mag.target > 0.5 || self.hover_watch;
+        if menu::blocks_preview() {
+            self.cancel_hide();
+            self.clear_hover_preview();
+            self.mouse = None;
+            self.need_frame |= was_over;
+            self.watch_hover(active);
+            return;
+        }
+        let Some(pos) = self.hover_cursor() else {
+            if active && crate::preview::contains_cursor() {
+                self.cancel_hide();
+                self.clear_hover_preview();
+                self.mouse = None;
+                self.need_frame |= was_over;
+                self.watch_hover(true);
+            } else if active {
+                if self.cursor_at_edge() {
+                    self.cancel_hide();
+                    if was_over || self.mag.target > 0.5 {
+                        self.stop_pointer_hover();
+                        self.watch_hover(true);
+                    }
+                } else {
+                    self.stop_pointer_hover();
+                    self.evaluate_hide(sh);
+                }
+            }
+            return;
+        };
+        self.cancel_hide();
+        self.watch_hover(true);
+        if !was_over {
+            self.track_mouse_leave();
+        }
+        if self.mouse != Some(pos) {
+            let was_idle = self.last_move.elapsed() >= Duration::from_millis(1500);
+            self.last_move = Instant::now();
+            if was_idle && self.backdrop_timer {
+                self.reschedule_backdrop();
+            }
+            self.mouse = Some(pos);
+            self.need_frame = true;
+        }
+        if self.shown.target > 0.5 && self.mag.target < 0.5 {
+            if self.mag.value <= self.mag.eps {
+                self.last_mx = pos.0;
+                self.mag_cursor_velocity = 0.0;
+            }
+            self.begin_hover(sh);
+            self.need_frame = true;
         }
     }
 
@@ -4026,7 +4104,7 @@ impl Dock {
     fn end_hover(&mut self, sh: &Shared) {
         self.mouse = None;
         self.leave_if_outside();
-        self.schedule_hide_check(sh, 350);
+        self.evaluate_hide(sh);
         self.need_frame = true;
     }
 
@@ -4080,7 +4158,8 @@ impl Dock {
 
     /// Подсказка и превью используют границы последнего показанного кадра.
     fn update_hover_hit(&mut self, sh: &Shared, x: f32, y: f32) {
-        if menu::is_open() {
+        if menu::blocks_preview() {
+            self.clear_hover_preview();
             return;
         }
         let hit = if self.hover_pos == Some((x, y))
@@ -4158,93 +4237,16 @@ impl Dock {
                         return Some(LRESULT(0));
                     }
                 }
-                // Windows шлёт «движение» и без движения (после SetWindowRgn, показа окон): пропускаем
-                if self.mouse == Some((x, y)) {
-                    return Some(LRESULT(0));
-                }
-                let was_idle = self.last_move.elapsed() >= Duration::from_millis(1500);
-                self.last_move = Instant::now();
-                if was_idle && self.backdrop_timer {
-                    self.reschedule_backdrop();
-                }
-                if self.mouse.is_none() {
-                    self.track_mouse_leave();
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd), T_PVHIDE);
-                    }
-                }
-                // спрятан: курсор у края экрана, показаться после задержки
-                if sh.hide_mode != HideMode::Always && self.shown.target < 0.5 {
-                    if sh.hide_delay == 0 {
-                        self.set_shown(true);
-                    } else if !self.reveal_pending {
-                        self.reveal_pending = true;
-                        unsafe {
-                            SetTimer(Some(self.hwnd), T_HIDE, sh.hide_delay, None);
-                        }
-                    }
-                    self.mouse = Some((x, y));
-                    return Some(LRESULT(0));
-                }
-                if self.land.is_none() && self.mag.target < 0.5 {
-                    if self.mag.value <= self.mag.eps {
-                        self.last_mx = x;
-                        self.mag_cursor_velocity = 0.0;
-                    }
-                    self.begin_hover(sh);
-                }
-                self.mouse = Some((x, y));
-                self.need_frame = true;
-                Some(LRESULT(0))
-            }
-            // мышь захвачена перетаскиванием: уход с окна не считается
-            WM_MOUSELEAVE_ if self.drag.is_some() => Some(LRESULT(0)),
-            WM_MOUSELEAVE_ if crate::preview::contains_cursor() => {
-                // курсор ушёл на превью окон: док не сжимаем, следим, когда уйдёт и оттуда
-                self.mouse = None;
-                unsafe {
-                    let _ = KillTimer(Some(self.hwnd), T_PREVIEW);
-                    SetTimer(Some(self.hwnd), T_PVHIDE, 120, None);
-                }
+                self.need_frame |= self.mouse != Some((x, y));
                 Some(LRESULT(0))
             }
             WM_MOUSELEAVE_ => {
-                let mut pt = POINT::default();
-                if unsafe { GetCursorPos(&mut pt).is_ok() && WindowFromPoint(pt) == self.hwnd } {
+                let was_over = self.mouse.is_some();
+                self.sample_hover(sh);
+                if was_over && self.mouse.is_some() && self.hover_watch {
+                    // Пока сообщение было в очереди, курсор мог вернуться в регион дока.
                     self.track_mouse_leave();
-                    return Some(LRESULT(0));
                 }
-                if menu::is_open() {
-                    // меню дока открыто: увеличение держим
-                    self.mouse = None;
-                    return Some(LRESULT(0));
-                }
-                self.mouse = None;
-                self.mag.set(0.0);
-                self.liquid.set(0.0);
-                self.tip.set(0.0);
-                self.pressed_key = None;
-                self.preview_key = None;
-                self.hover_pos = None;
-                if let Some(b) = &self.backdrop {
-                    b.set_fps(2);
-                }
-                unsafe {
-                    let _ = KillTimer(Some(self.hwnd), T_PREVIEW);
-                    if crate::preview::is_visible() {
-                        SetTimer(Some(self.hwnd), T_PVHIDE, 250, None);
-                    }
-                }
-                if self.reveal_pending {
-                    // ушёл от края раньше задержки: не показываемся
-                    self.reveal_pending = false;
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd), T_HIDE);
-                    }
-                } else {
-                    self.schedule_hide_check(sh, 350);
-                }
-                self.need_frame = true;
                 Some(LRESULT(0))
             }
             WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MBUTTONDBLCLK | WM_RBUTTONDOWN if self.click_eaten() => {
@@ -4285,7 +4287,7 @@ impl Dock {
                 self.pressed_key = None;
                 self.drag_release(sh, x, y);
                 self.leave_if_outside();
-                self.schedule_hide_check(sh, 350);
+                self.evaluate_hide(sh);
                 Some(LRESULT(0))
             }
             WM_CAPTURECHANGED => {
@@ -4293,7 +4295,7 @@ impl Dock {
                 if self.drag.is_some() && lp.0 != self.hwnd.0 as isize {
                     self.cancel_drag(false);
                     self.leave_if_outside();
-                    self.schedule_hide_check(sh, 350);
+                    self.evaluate_hide(sh);
                 }
                 Some(LRESULT(0))
             }
@@ -4310,7 +4312,7 @@ impl Dock {
                 } else if unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } as u16 & 0x8000 != 0 {
                     self.cancel_drag(true);
                     self.leave_if_outside();
-                    self.schedule_hide_check(sh, 350);
+                    self.evaluate_hide(sh);
                 }
                 Some(LRESULT(0))
             }
@@ -4348,52 +4350,34 @@ impl Dock {
                 if self.shown.target < 0.5 {
                     return Some(LRESULT(0));
                 }
-                crate::preview::hide();
-                unsafe { let _ = KillTimer(Some(self.hwnd), T_PREVIEW); }
+                self.clear_hover_preview();
                 self.need_frame = true;
                 let hit = self.hit_key(x, y).or_else(|| self.hit_sep(x, y)).and_then(|k| self.index_of(&k));
                 self.show_menu(sh, hit, x, started);
                 Some(LRESULT(0))
             }
             WM_TIMER if wp.0 == T_HIDE => {
-                unsafe {
-                    let _ = KillTimer(Some(self.hwnd), T_HIDE);
-                }
-                if self.reveal_pending {
-                    self.reveal_pending = false;
-                    if self.cursor_on_dock() {
-                        self.set_shown(true);
-                    }
-                } else {
-                    self.evaluate_hide(sh);
-                }
+                self.evaluate_hide(sh);
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wp.0 == T_EDGE => {
+                self.reveal_at_edge();
                 Some(LRESULT(0))
             }
             WM_TIMER if wp.0 == T_PREVIEW => {
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), T_PREVIEW);
                 }
-                if let (Some(k), Some((x, y))) = (self.preview_key.clone(), self.mouse) {
-                    if (self.hover_pos == Some((x, y)) || self.hit_key(x, y).as_deref() == Some(k.as_str()))
-                        && !menu::is_open() {
+                if let (Some(k), Some((x, y))) = (self.preview_key.clone(), self.hover_cursor()) {
+                    if self.hover_pos == Some((x, y)) || self.hit_key(x, y).as_deref() == Some(k.as_str()) {
                         self.show_preview(sh, &k);
                     }
                 }
                 Some(LRESULT(0))
             }
-            WM_TIMER if wp.0 == T_PVHIDE => {
-                if !crate::preview::contains_cursor() && !self.cursor_on_dock() {
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd), T_PVHIDE);
-                    }
-                    crate::preview::hide();
-                    self.preview_key = None;
-                    self.leave_if_outside();
-                    self.schedule_hide_check(sh, 200);
-                } else if !crate::preview::is_visible() {
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd), T_PVHIDE);
-                    }
+            WM_TIMER if wp.0 == T_HOVER => {
+                if self.hover_watch {
+                    self.sample_hover(sh);
                 }
                 Some(LRESULT(0))
             }
@@ -4414,7 +4398,7 @@ impl Dock {
                     ABN_POSCHANGED => self.set_appbar_pos(sh),
                     ABN_FULLSCREENAPP => {
                         // полноэкранная игра/видео: проверим, на нашем ли экране
-                        self.check_fullscreen(winlist::foreground());
+                        self.check_window_policy(sh);
                     }
                     _ => {}
                 }
@@ -4989,7 +4973,7 @@ mod tests {
             force_visible: true,
             hide_mode: HideMode::Always,
             hide_fade: false,
-            hide_delay: 200,
+            hide_delay: DEFAULT_HIDE_DELAY_MS,
             spacing: 6.0,
             margin: DEFAULT_MARGIN,
             labels: true,
@@ -4998,7 +4982,7 @@ mod tests {
             show_running: true,
             liquid_on: true,
             preview_on: false,
-            preview_delay: 0,
+            preview_delay: crate::preview::DEFAULT_DELAY_MS,
             lock_icons: false,
             _watcher: None,
         }

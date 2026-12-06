@@ -206,6 +206,66 @@ pub fn list_other_desktops() -> Vec<AppWindow> {
     collect_windows(|h| cloak_flags(h) & !DWM_CLOAKED_SHELL == 0 && !is_on_current_desktop(h))
 }
 
+#[derive(PartialEq)]
+pub(crate) enum DockCoverage {
+    Uncovered,
+    Window,
+    Fullscreen,
+}
+
+struct DockWindowSearch {
+    own_pid: u32,
+    monitor: HMONITOR,
+    screen: RECT,
+    dock: RECT,
+    coverage: DockCoverage,
+}
+
+unsafe extern "system" fn find_dock_window(h: HWND, arg: LPARAM) -> BOOL {
+    let search = &mut *(arg.0 as *mut DockWindowSearch);
+    if IsIconic(h).as_bool() || MonitorFromWindow(h, MONITOR_DEFAULTTONULL) != search.monitor
+        || !eligible(h, search.own_pid) || cloak_flags(h) != 0
+    {
+        return BOOL(1);
+    }
+
+    let mut bounds = RECT::default();
+    if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut bounds as *mut RECT).cast(), std::mem::size_of::<RECT>() as u32).is_err()
+        && GetWindowRect(h, &mut bounds).is_err()
+    {
+        return BOOL(1);
+    }
+    let dock = search.dock;
+    if bounds.right <= dock.left || bounds.left >= dock.right
+        || bounds.bottom <= dock.top || bounds.top >= dock.bottom
+        || bounds.right <= bounds.left || bounds.bottom <= bounds.top
+    {
+        return BOOL(1);
+    }
+    let mon = search.screen;
+    let style = GetWindowLongW(h, GWL_STYLE) as u32;
+    let zoomed = IsZoomed(h).as_bool();
+    let fullscreen = !zoomed && style & WS_CAPTION.0 != WS_CAPTION.0
+        && bounds.left <= mon.left && bounds.top <= mon.top
+        && bounds.right >= mon.right && bounds.bottom >= mon.bottom;
+    let topmost = GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+    // Плавающие окна поверх приложений, в том числе браузерные мини-плееры.
+    if (topmost && !fullscreen && !zoomed) || !is_on_current_desktop(h) {
+        return BOOL(1);
+    }
+    search.coverage = if fullscreen { DockCoverage::Fullscreen } else { DockCoverage::Window };
+    BOOL(0)
+}
+
+/// Первое окно приложения в Z-порядке, которое заходит на место дока. Плавающие окна пропускаются.
+pub(crate) fn dock_coverage(monitor: HMONITOR, screen: RECT, dock: RECT) -> DockCoverage {
+    let mut search = DockWindowSearch { own_pid: unsafe { GetCurrentProcessId() }, monitor, screen, dock, coverage: DockCoverage::Uncovered };
+    unsafe {
+        let _ = EnumWindows(Some(find_dock_window), LPARAM((&mut search as *mut DockWindowSearch) as isize));
+    }
+    search.coverage
+}
+
 fn collect_windows(accept: fn(HWND) -> bool) -> Vec<AppWindow> {
     let own = unsafe { GetCurrentProcessId() };
     let mut ctx = EnumCtx { own, accept, out: Vec::new() };

@@ -229,8 +229,8 @@ impl Media {
                             }
                         }
                     }
-                    // Заголовок вкладки без медиасессии даёт только информацию о текущей музыке.
-                    if !ns.has_session {
+                    // Звучащая вкладка без GSMTC важнее оставшейся на паузе карточки.
+                    if !ns.playing {
                         match crate::sound::detect(fb_exe.as_deref()) {
                             Some(f) => {
                                 if fb_exe.as_deref() != Some(f.exe.as_str()) {
@@ -243,7 +243,7 @@ impl Media {
                                 let recent = fb_heard.map(|t| t.elapsed() < Duration::from_millis(2500)).unwrap_or(false);
                                 // на паузе держим карточку 2 минуты, пока вкладка открыта
                                 let alive = fb_heard.map(|t| t.elapsed() < Duration::from_secs(120)).unwrap_or(false);
-                                if recent || alive {
+                                if (!ns.has_session && alive) || (recent && (f.audible || fb_exe.is_some())) {
                                     fb_exe = Some(f.exe.clone());
                                     ns = MediaState {
                                         has_session: true,
@@ -272,6 +272,8 @@ impl Media {
                         let mut g = st.lock().unwrap();
                         let changed = g.title != ns.title
                             || g.session != ns.session
+                            || g.app != ns.app
+                            || g.fallback != ns.fallback
                             || g.artist != ns.artist
                             || g.playing != ns.playing
                             || g.has_session != ns.has_session
@@ -358,7 +360,11 @@ fn pick_session(mgr: &GlobalSystemMediaTransportControlsSessionManager, previous
     -> Option<(Session, GlobalSystemMediaTransportControlsSessionMediaProperties, String, String, bool)>
 {
     let current = mgr.GetCurrentSession().ok();
-    let mut candidates: Vec<_> = sessions(mgr).into_iter().filter_map(|s| {
+    let mut available = sessions(mgr);
+    if let Some(s) = current.as_ref().filter(|s| !available.contains(s)) {
+        available.push(s.clone());
+    }
+    let mut candidates: Vec<_> = available.into_iter().filter_map(|s| {
         let app = s.SourceAppUserModelId().ok()?.to_string_lossy();
         if app.trim().is_empty() || !is_music_app(&app) {
             return None;
@@ -447,5 +453,9 @@ mod tests {
         assert!(!is_music_app("https://127.0.0.1"));
         assert!(is_music_app("TelegramDesktop"), "плеер Telegram может играть музыку (звонки без названия отсекаются отдельно)");
         assert!(is_music_app("Chrome"));
+        assert!(is_music_app("chrome.exe"));
+        assert!(is_music_app("Chrome._crx_example"));
+        assert!(is_music_app("firefox.exe"));
+        assert!(is_music_app("browser.exe"));
     }
 }

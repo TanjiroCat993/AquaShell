@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::anim::{lerp, Spring};
-use crate::calls::{Hotkey, DISCORD_LEAVE_KEY, DISCORD_MIC_KEY};
+use crate::calls::{Hotkey, DISCORD_LEAVE_KEY, DISCORD_MIC_KEY, DISCORD_OUT_KEY};
 use crate::dockglass::{Backdrop, DockGlass, DockParams, WM_APP_BACKDROP};
 use crate::gfx::{color, rect, Gfx};
 
@@ -140,6 +140,7 @@ enum Id {
     NotchWidth,
     NotchCalls,
     NotchMic,
+    NotchOut,
     NotchLeave,
     Autostart,
     Menubar,
@@ -180,13 +181,13 @@ enum Id {
     Exit,
     BannerRestart,
 }
-const N_ID: usize = 50;
+const N_ID: usize = 51;
 const _: () = assert!(Id::BannerRestart as usize == N_ID - 1);
 
 const ALL: [Id; N_ID] = {
     use Id::*;
     [
-        NotchSize, NotchHover, NotchVolume, NotchVolumeMs, NotchWings, NotchAllScreens, NotchClick, NotchStyle, NotchWidth, NotchCalls, NotchMic, NotchLeave, Autostart, Menubar, MenubarAppMenus, MenubarReserve, DockSize, MagOn, DockMag,
+        NotchSize, NotchHover, NotchVolume, NotchVolumeMs, NotchWings, NotchAllScreens, NotchClick, NotchStyle, NotchWidth, NotchCalls, NotchMic, NotchOut, NotchLeave, Autostart, Menubar, MenubarAppMenus, MenubarReserve, DockSize, MagOn, DockMag,
         DockMode, DockSpacing, DockMargin, DockHideMode, DockHideAnim, DockHideDelay, DockMinAnim, DockMinAnimMs, DockLabels, DockBounce, DockDots, DockRunning, DockLock, DockPreview, DockPreviewSize, DockPreviewDelay,
         DockReserve, DockReservePx, DockHideTaskbar, DockVisible, DockLiquid, Accent, Lockscreen, LockSounds, StartupSound, VolumeTick, LockscreenPreview, OpenFolder, Restart, Exit, BannerRestart,
     ]
@@ -294,8 +295,12 @@ fn spec(id: Id) -> Spec {
         NotchStyle => ch("notch_style", &NOTCH_STYLES, 0),
         NotchWidth => sl("notch_width", 0.8, 1.3, 0.05, 1.0, Unit::Pct),
         NotchCalls => tg("notch_calls", true),
-        NotchMic | NotchLeave => Spec {
-            key: if id == NotchMic { DISCORD_MIC_KEY } else { DISCORD_LEAVE_KEY },
+        NotchMic | NotchOut | NotchLeave => Spec {
+            key: match id {
+                NotchMic => DISCORD_MIC_KEY,
+                NotchOut => DISCORD_OUT_KEY,
+                _ => DISCORD_LEAVE_KEY,
+            },
             kind: Kind::Hotkey,
             restart: false,
         },
@@ -313,7 +318,7 @@ fn spec(id: Id) -> Spec {
         DockMargin => sl("dock_margin", 0.0, crate::dock::MAX_MARGIN, 1.0, crate::dock::DEFAULT_MARGIN, Unit::Px),
         DockHideMode => ch("dock_hide_mode", &HIDE_MODES, 0),
         DockHideAnim => ch("dock_hide_anim", &HIDE_ANIMS, 0),
-        DockHideDelay => sl("dock_hide_delay_ms", 0.0, 1000.0, 50.0, 200.0, Unit::Ms),
+        DockHideDelay => sl("dock_hide_delay_ms", 0.0, 3000.0, 50.0, 1000.0, Unit::Ms),
         DockMinAnim => ch("dock_min_anim", &MIN_ANIMS, 0),
         DockMinAnimMs => sl("dock_min_anim_ms", 200.0, 1000.0, 50.0, 500.0, Unit::Ms),
         DockLabels => tg("dock_labels", true),
@@ -322,8 +327,8 @@ fn spec(id: Id) -> Spec {
         DockRunning => tg("dock_show_running", true),
         DockLock => tg("dock_lock_icons", false),
         DockPreview => tg("dock_preview", true),
-        DockPreviewSize => sl("dock_preview_size", 120.0, 360.0, 10.0, 220.0, Unit::Px),
-        DockPreviewDelay => sl("dock_preview_delay_ms", 0.0, 1000.0, 50.0, 0.0, Unit::Ms),
+        DockPreviewSize => sl("dock_preview_size", 120.0, 360.0, 10.0, crate::preview::DEFAULT_THUMB_W, Unit::Px),
+        DockPreviewDelay => sl("dock_preview_delay_ms", 0.0, 3000.0, 100.0, crate::preview::DEFAULT_DELAY_MS as f32, Unit::Ms),
         DockReserve => tg("dock_reserve", true),
         // Резерв рабочей области. По умолчанию 58 px для размера значков 42 px.
         DockReservePx => sl("dock_reserve_px", 30.0, crate::dock::MAX_RESERVE, 1.0, 58.0, Unit::Px),
@@ -350,7 +355,7 @@ struct Values {
     v: [f32; N_ID],
     /// dock_mag записан явно (иначе он следует за размером значков)
     mag_set: bool,
-    hotkeys: [Option<Hotkey>; 2],
+    hotkeys: [Option<Hotkey>; 3],
 }
 
 impl Values {
@@ -386,16 +391,16 @@ impl Values {
         let ds = v[Id::DockSize.idx()];
         let mag = num("dock_mag");
         v[Id::DockMag.idx()] = mag.unwrap_or(ds * 1.75).clamp(ds, 128.0);
-        let hotkeys = [DISCORD_MIC_KEY, DISCORD_LEAVE_KEY].map(|key| get(key).and_then(|v| Hotkey::parse(&v)));
+        let hotkeys = [DISCORD_MIC_KEY, DISCORD_OUT_KEY, DISCORD_LEAVE_KEY].map(|key| get(key).and_then(|v| Hotkey::parse(&v)));
         Values { v, mag_set: mag.is_some(), hotkeys }
     }
 
     fn hotkey(&self, id: Id) -> Option<Hotkey> {
-        self.hotkeys[usize::from(id == Id::NotchLeave)]
+        self.hotkeys[id.idx() - Id::NotchMic.idx()]
     }
 
     fn set_hotkey(&mut self, id: Id, key: Option<Hotkey>) {
-        self.hotkeys[usize::from(id == Id::NotchLeave)] = key;
+        self.hotkeys[id.idx() - Id::NotchMic.idx()] = key;
     }
 
     fn get(&self, id: Id) -> f32 {
@@ -843,6 +848,7 @@ fn layout(section: usize) -> Lay {
             b.row("Музыка в свёрнутой чёлке", Some("Обложка и полоски по бокам"), Ctl::Toggle(NotchWings));
             b.row("Звонки Discord и Telegram", Some("Кружок сбоку, микрофон и звук в один клик"), Ctl::Toggle(NotchCalls));
             b.row("Сочетание Discord: микрофон", Some("Не задано"), Ctl::Hotkey(NotchMic));
+            b.row("Сочетание Discord: не слышать", Some("Не задано"), Ctl::Hotkey(NotchOut));
             b.row("Сочетание Discord: покинуть звонок", Some("Не задано"), Ctl::Hotkey(NotchLeave));
             b.end();
             b.note("Назначьте такие же сочетания в Discord в разделе «Горячие клавиши»");
@@ -1008,7 +1014,7 @@ fn is_caption(x: f32, y: f32) -> bool {
     x >= 0.0 && x < PW && y >= 0.0 && y < HEADER && !inside(lights_zone(), x, y)
 }
 
-fn hit_test(lay: &Lay, x: f32, y: f32, scroll: f32, bw: &[f32; N_ID], banner: Option<D2D_RECT_F>) -> Option<Hit> {
+fn hit_test(lay: &Lay, x: f32, y: f32, scroll: f32, bw: &[f32; N_ID], banner: Option<D2D_RECT_F>, whole_slider_row: bool) -> Option<Hit> {
     if let Some(b) = banner {
         if inside(b, x, y) {
             let br = banner_button(b, bw);
@@ -1046,6 +1052,7 @@ fn hit_test(lay: &Lay, x: f32, y: f32, scroll: f32, bw: &[f32; N_ID], banner: Op
         let zone = match row.ctl {
             // переключатель: вся строка
             Ctl::Toggle(_) => rect(CL, row.y, CR, row.y + row.h),
+            Ctl::Slider(_) if whole_slider_row => rect(CL, row.y, CR, row.y + row.h),
             Ctl::Slider(_) => rect(rc.left - 10.0, rc.top - 12.0, rc.right + 10.0, rc.bottom + 12.0),
             Ctl::Accent(_) => inflate(rc, 2.0, 0.0),
             _ => inflate(rc, 2.0, 2.0),
@@ -1900,7 +1907,7 @@ impl St {
         self.popup.map(|p| !p.closing).unwrap_or(false)
     }
 
-    fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+    fn hit(&self, x: f32, y: f32, whole_slider_row: bool) -> Option<Hit> {
         if let Some(p) = self.popup.filter(|p| !p.closing) {
             return Some(if inside(p.rc, x, y) { Hit::Pop(p.item_at(x, y)) } else { Hit::PopOut });
         }
@@ -1909,7 +1916,7 @@ impl St {
         if !on_banner && self.sb_geom().is_some() && (SB_X0 - 1.0..PW).contains(&x) && (VIEW_TOP..PH - 6.0).contains(&y) {
             return Some(Hit::Scrollbar);
         }
-        hit_test(&self.lay, x, y, self.scroll.value, &self.bw(), banner)
+        hit_test(&self.lay, x, y, self.scroll.value, &self.bw(), banner, whole_slider_row)
     }
 
     fn row_of(&self, id: Id) -> Option<&Row> {
@@ -2044,7 +2051,7 @@ impl St {
                 Id::Exit => self.close(After::Quit, post),
                 Id::OpenFolder => post.open_folder = true,
                 Id::LockscreenPreview => post.preview_lockscreen = true,
-                Id::NotchMic | Id::NotchLeave => {
+                Id::NotchMic | Id::NotchOut | Id::NotchLeave => {
                     if recording != Some(id) {
                         self.recording_hotkey = Some(id);
                     }
@@ -2698,7 +2705,7 @@ impl St {
                 } else if let Some(id) = self.drag {
                     self.drag_slider(id, lx);
                 } else {
-                    let h = self.hit(lx, ly);
+                    let h = self.hit(lx, ly, false);
                     self.set_hover(h);
                     let in_lights = !self.popup_open() && inside(lights_zone(), lx, ly);
                     self.lights.set(if in_lights { 1.0 } else { 0.0 });
@@ -2722,7 +2729,7 @@ impl St {
                 }
                 let (x, y) = client();
                 let (lx, ly) = self.to_logical(x, y);
-                let h = self.hit(lx, ly);
+                let h = self.hit(lx, ly, false);
                 self.need_frame = true;
                 if self.popup_open() {
                     // меню открыто: щелчок по пункту выбирает (на отпускании), мимо закрывает
@@ -2776,7 +2783,7 @@ impl St {
                     if let Hit::Ctl(id) = p {
                         self.press[id.idx()].set(0.0);
                     }
-                    if !self.closing && self.hit(lx, ly) == Some(p) {
+                    if !self.closing && self.hit(lx, ly, false) == Some(p) {
                         let ok = match p {
                             Hit::Ctl(id) => self.vals.enabled(id),
                             _ => true,
@@ -2789,7 +2796,7 @@ impl St {
                 self.pressed = None;
                 // после отпускания подсветка по текущему месту
                 if !self.closing {
-                    let h = self.hit(lx, ly);
+                    let h = self.hit(lx, ly, false);
                     self.set_hover(h);
                 }
                 self.need_frame = true;
@@ -2808,18 +2815,16 @@ impl St {
             WM_MOUSEWHEEL => {
                 let raw = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
                 let delta = raw as f32;
-                // колесо над ползунком меняет значение (Shift: мелкий шаг), в остальных местах прокручивает окно
+                // Колесо над строкой доступного ползунка меняет значение, с Shift используется мелкий шаг.
                 if !self.popup_open() && self.drag.is_none() && self.sb_drag.is_none() {
                     let mut pt = POINT { x: client().0, y: client().1 };
                     unsafe {
                         let _ = ScreenToClient(self.hwnd, &mut pt);
                     }
                     let (lx, ly) = self.to_logical(pt.x, pt.y);
-                    if let Some(Hit::Ctl(id)) = self.hit(lx, ly) {
-                        if matches!(spec(id).kind, Kind::Slider { .. }) {
-                            if self.vals.enabled(id) {
-                                self.wheel_slider(id, raw, wp.0 & 0x0004 != 0);
-                            }
+                    if let Some(Hit::Ctl(id)) = self.hit(lx, ly, true) {
+                        if matches!(spec(id).kind, Kind::Slider { .. }) && self.vals.enabled(id) {
+                            self.wheel_slider(id, raw, wp.0 & 0x0004 != 0);
                             return Some(LRESULT(0));
                         }
                     }
@@ -3505,7 +3510,8 @@ mod tests {
         assert_eq!(v.choice(DockMode), 0);
         assert_eq!(v.choice(DockHideMode), 0);
         assert_eq!(v.choice(DockHideAnim), 0);
-        assert_eq!(v.get(DockHideDelay), 200.0);
+        assert_eq!(v.get(DockHideDelay), 1000.0);
+        assert_eq!(v.range(DockHideDelay), (0.0, 3000.0, 50.0));
         assert_eq!(MIN_ANIMS[v.choice(DockMinAnim)].val, "genie");
         assert_eq!(v.get(DockMinAnimMs), 500.0);
         assert!(v.enabled(DockMinAnimMs));
@@ -3515,8 +3521,9 @@ mod tests {
         assert!(v.on(DockLabels) && v.on(DockBounce) && v.on(DockDots) && v.on(DockRunning));
         assert!(v.on(DockReserve), "окна не заходят под док: теперь по умолчанию вкл");
         assert!(v.on(DockHideTaskbar) && !v.on(DockVisible) && v.on(DockLiquid) && v.on(DockPreview));
-        assert_eq!(v.get(DockPreviewSize), 220.0);
-        assert_eq!(v.get(DockPreviewDelay), 0.0);
+        assert_eq!(v.get(DockPreviewSize), crate::preview::DEFAULT_THUMB_W);
+        assert_eq!(v.get(DockPreviewDelay), 1200.0);
+        assert_eq!(v.range(DockPreviewDelay), (0.0, 3000.0, 100.0));
         // оформление
         assert_eq!(ACCENTS[v.choice(Accent)].0, "blue");
         assert!(v.on(Lockscreen) && v.on(LockSounds) && v.on(StartupSound));
@@ -3571,13 +3578,17 @@ mod tests {
         persist(NotchVolumeMs, &v2);
         assert_eq!(store_get("notch_volume_ms").as_deref(), Some("4000"));
         let mic = Hotkey::parse("ctrl+shift+m");
+        let out = Hotkey::parse("ctrl+shift+d");
         let leave = Hotkey::parse("alt+shift+f12");
         v2.set_hotkey(NotchMic, mic);
+        v2.set_hotkey(NotchOut, out);
         v2.set_hotkey(NotchLeave, leave);
         persist(NotchMic, &v2);
+        persist(NotchOut, &v2);
         persist(NotchLeave, &v2);
         let saved = Values::load(&store_get, false);
         assert_eq!(saved.hotkey(NotchMic), mic);
+        assert_eq!(saved.hotkey(NotchOut), out);
         assert_eq!(saved.hotkey(NotchLeave), leave);
         v2.set_hotkey(NotchMic, None);
         persist(NotchMic, &v2);
@@ -3696,15 +3707,21 @@ mod tests {
         // переключатель: и сам контрол, и подпись строки
         let r = row(Id::MagOn);
         let (x, y) = center(ctl_rect(r, &bw));
-        assert_eq!(hit_test(&lay, x, y, 0.0, &bw, None), Some(Hit::Ctl(Id::MagOn)));
-        assert_eq!(hit_test(&lay, CL + 30.0, y, 0.0, &bw, None), Some(Hit::Ctl(Id::MagOn)));
+        assert_eq!(hit_test(&lay, x, y, 0.0, &bw, None, false), Some(Hit::Ctl(Id::MagOn)));
+        assert_eq!(hit_test(&lay, CL + 30.0, y, 0.0, &bw, None, false), Some(Hit::Ctl(Id::MagOn)));
 
         // слайдер: дорожка с запасом по высоте, подпись мимо
         let r = row(Id::DockSize);
         let rc = ctl_rect(r, &bw);
         let (x, y) = center(rc);
-        assert_eq!(hit_test(&lay, x, y + 8.0, 0.0, &bw, None), Some(Hit::Ctl(Id::DockSize)));
-        assert_eq!(hit_test(&lay, CL + 30.0, y, 0.0, &bw, None), None);
+        assert_eq!(hit_test(&lay, x, y + 8.0, 0.0, &bw, None, false), Some(Hit::Ctl(Id::DockSize)));
+        assert_eq!(hit_test(&lay, CL + 30.0, y, 0.0, &bw, None, false), None);
+        // Колесо работает над подписью, дорожкой и числом при прокрутке содержимого.
+        let scroll = 20.0;
+        for wheel_x in [CL + 30.0, x, rc.right + VAL_W / 2.0] {
+            assert_eq!(hit_test(&lay, wheel_x, y - scroll, scroll, &bw, None, true), Some(Hit::Ctl(Id::DockSize)));
+        }
+        assert_eq!(hit_test(&lay, CL + 30.0, VIEW_TOP - 1.0, y - VIEW_TOP + 1.0, &bw, None, true), None);
         let mut v = Values::load(&|_| None, false);
         v.set_slider_t(Id::DockSize, 0.0);
         assert_eq!(v.get(Id::DockSize), 20.0);
@@ -3716,15 +3733,15 @@ mod tests {
         let rc = ctl_rect(r, &bw);
         assert!((rc.right - (CR - PADX)).abs() < 0.01 && (rc.bottom - rc.top - DROP_H).abs() < 0.01);
         let (x, y) = center(rc);
-        assert_eq!(hit_test(&lay, x, y, 0.0, &bw, None), Some(Hit::Ctl(Id::DockMode)));
-        assert_eq!(hit_test(&lay, rc.left - 30.0, y, 0.0, &bw, None), None);
+        assert_eq!(hit_test(&lay, x, y, 0.0, &bw, None, false), Some(Hit::Ctl(Id::DockMode)));
+        assert_eq!(hit_test(&lay, rc.left - 30.0, y, 0.0, &bw, None, false), None);
 
         // сегменты из двух вариантов (строка ниже первого экрана: попадание с прокруткой)
         let r = row(Id::DockHideAnim);
         let rc = ctl_rect(r, &bw);
         let (_, y) = center(rc);
         let scroll = (y - 200.0).max(0.0);
-        assert_eq!(hit_test(&lay, rc.left + 5.0, y - scroll, scroll, &bw, None), Some(Hit::Ctl(Id::DockHideAnim)));
+        assert_eq!(hit_test(&lay, rc.left + 5.0, y - scroll, scroll, &bw, None, false), Some(Hit::Ctl(Id::DockHideAnim)));
         assert_eq!(seg_index(rc, rc.left + 5.0, 2), 0);
         assert_eq!(seg_index(rc, rc.right - 1.0, 2), 1);
 
@@ -3733,27 +3750,27 @@ mod tests {
         let (x, y) = center(ctl_rect(r, &bw));
         assert!(r.y + r.h > PH * 2.0, "раздел «Док» длиннее двух окон: {}", r.y + r.h);
         let sc = y - 300.0;
-        assert_eq!(hit_test(&lay, x, 300.0, sc, &bw, None), Some(Hit::Ctl(Id::DockLiquid)));
-        assert_eq!(hit_test(&lay, x, y, 0.0, &bw, None), None);
+        assert_eq!(hit_test(&lay, x, 300.0, sc, &bw, None, false), Some(Hit::Ctl(Id::DockLiquid)));
+        assert_eq!(hit_test(&lay, x, y, 0.0, &bw, None, false), None);
 
         // шапка, светофор, сайдбар (свой порядок)
         assert!(is_caption(400.0, 20.0));
         assert!(!is_caption(LIGHT_X0, LIGHT_Y));
         assert!(!is_caption(400.0, HEADER + 2.0));
-        assert_eq!(hit_test(&lay, LIGHT_X0, LIGHT_Y, 0.0, &bw, None), Some(Hit::Light(0)));
-        assert_eq!(hit_test(&lay, LIGHT_X0 + 2.0 * LIGHT_GAP, LIGHT_Y, 0.0, &bw, None), Some(Hit::Light(2)));
+        assert_eq!(hit_test(&lay, LIGHT_X0, LIGHT_Y, 0.0, &bw, None, false), Some(Hit::Light(0)));
+        assert_eq!(hit_test(&lay, LIGHT_X0 + 2.0 * LIGHT_GAP, LIGHT_Y, 0.0, &bw, None, false), Some(Hit::Light(2)));
         let (x, y) = center(side_item(1));
-        assert_eq!(hit_test(&lay, x, y, 0.0, &bw, None), Some(Hit::Side(SECTION_MENUBAR)));
+        assert_eq!(hit_test(&lay, x, y, 0.0, &bw, None, false), Some(Hit::Side(SECTION_MENUBAR)));
         let (x, y) = center(side_item(side_pos(SECTION_DOCK)));
-        assert_eq!(hit_test(&lay, x, y, 0.0, &bw, None), Some(Hit::Side(SECTION_DOCK)));
+        assert_eq!(hit_test(&lay, x, y, 0.0, &bw, None, false), Some(Hit::Side(SECTION_DOCK)));
         assert!(side_item(N_SEC - 1).bottom < PH - 44.0, "сайдбар влезает над подписью версии");
 
         // плашка перезапуска перекрывает контент под собой
         let b = banner_rect(&bw, 190.0);
         let br = banner_button(b, &bw);
         let (x, y) = center(br);
-        assert_eq!(hit_test(&lay, x, y, 0.0, &bw, Some(b)), Some(Hit::Ctl(Id::BannerRestart)));
-        assert_eq!(hit_test(&lay, b.left + 20.0, y, 0.0, &bw, Some(b)), None);
+        assert_eq!(hit_test(&lay, x, y, 0.0, &bw, Some(b), false), Some(Hit::Ctl(Id::BannerRestart)));
+        assert_eq!(hit_test(&lay, b.left + 20.0, y, 0.0, &bw, Some(b), false), None);
 
         // кружки акцента: девять ячеек, попадание в каждую
         let lay3 = layout(SECTION_APPEARANCE);
@@ -3762,7 +3779,7 @@ mod tests {
         assert!(rc.left > CL + PADX + 100.0, "подпись «Цвет акцента» влезает слева от кружков");
         for i in 0..ACCENTS.len() {
             let (cx, cy) = accent_center(rc, i);
-            assert_eq!(hit_test(&lay3, cx, cy, 0.0, &bw, None), Some(Hit::Ctl(Id::Accent)));
+            assert_eq!(hit_test(&lay3, cx, cy, 0.0, &bw, None, false), Some(Hit::Ctl(Id::Accent)));
             assert_eq!(seg_index(rc, cx, ACCENTS.len()), i);
         }
 
@@ -3770,7 +3787,7 @@ mod tests {
         let lay2 = layout(SECTION_GENERAL);
         let r = lay2.rows.iter().find(|r| r.ctl.id() == Some(Id::Exit)).expect("выход");
         let (x, y) = center(ctl_rect(r, &bw));
-        assert_eq!(hit_test(&lay2, x, y, 0.0, &bw, None), Some(Hit::Ctl(Id::Exit)));
+        assert_eq!(hit_test(&lay2, x, y, 0.0, &bw, None, false), Some(Hit::Ctl(Id::Exit)));
         let lm = layout(SECTION_MENUBAR);
         assert_eq!(lm.rows.iter().filter(|r| matches!(r.ctl, Ctl::Toggle(_))).count(), 3);
         // все разделы: слева от контролов остаётся место под подпись

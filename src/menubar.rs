@@ -56,7 +56,7 @@ const T_LANG: usize = 6;
 const UIA_SKIP: &[&str] = &[
     "chrome.exe", "msedge.exe", "firefox.exe", "browser.exe", "opera.exe", "brave.exe", "vivaldi.exe", "blender.exe", "discord.exe", "code.exe", "claude.exe",
     "telegram.exe", "steam.exe", "steamwebhelper.exe", "spotify.exe", "slack.exe", "obsidian.exe", "notion.exe", "figma.exe", "explorer.exe", "searchhost.exe",
-    "startmenuexperiencehost.exe", "ayugram.exe", "antigravity.exe",
+    "startmenuexperiencehost.exe", "ayugram.exe", "antigravity.exe", "robloxplayerbeta.exe",
 ];
 
 const MONTHS: [&str; 12] = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
@@ -108,6 +108,8 @@ enum Source {
     Win32(isize),
     Uia,
     Generic,
+    ShellSettings,
+    ShellAbout,
     /// меню программ выключено
     Off,
 }
@@ -211,7 +213,7 @@ fn generic_tops(acts: &[AppAction]) -> Vec<String> {
 }
 
 struct Shared {
-    /// корневое окно настоящего переднего плана (не наше): раскладка, смена языка
+    /// корневое окно активного приложения: раскладка, смена языка
     fg: isize,
     clock: String,
     lang: String,
@@ -308,6 +310,7 @@ enum Deferred {
     Menu { owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32, opts: menu::Opts },
     CCenter(crate::ccenter::Kind, i32, i32),
     ClosePopup { ccenter: bool },
+    CloseMixer,
     Nudge(i32),
     /// окно «Об этом ПК» (создаёт окно и активирует его: вне заимствования)
     About,
@@ -362,6 +365,7 @@ fn run_deferred_inner() {
                     Deferred::CCenter(k, x, y) => crate::ccenter::open(k, x, y),
                     Deferred::ClosePopup { ccenter: true } => crate::ccenter::dismiss(),
                     Deferred::ClosePopup { ccenter: false } => menu::dismiss(),
+                    Deferred::CloseMixer => crate::mixer::dismiss(),
                     Deferred::Nudge(d) => crate::ccenter::volume_nudge(d),
                     Deferred::About => crate::aboutpc::open(),
                     Deferred::Wheel(d) => crate::ccenter::volume_wheel(d),
@@ -616,12 +620,19 @@ fn is_desktop_class(c: &str) -> bool {
     matches!(c, "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
 }
 
+fn shell_app(class: &str) -> Option<(Source, &'static str)> {
+    match class {
+        "AquaShellSettings" => Some((Source::ShellSettings, "Системные настройки")),
+        "AquaShellAbout" => Some((Source::ShellAbout, "Об этом ПК")),
+        _ => None,
+    }
+}
+
 /// Окна оболочки Windows (Пуск, поиск, панель задач, Alt+Tab, представление задач, центр уведомлений):
 /// для строки меню они не «программа», активное приложение остаётся прежним.
-fn is_shell_overlay(root: HWND) -> bool {
-    let cls = class_of(root);
+fn is_shell_overlay(root: HWND, cls: &str) -> bool {
     if matches!(
-        cls.as_str(),
+        cls,
         "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "XamlExplorerHostIslandWindow" | "MultitaskingViewFrame" | "TaskSwitcherWnd"
             | "TaskListThumbnailWnd" | "TopLevelWindowForOverflowXamlIsland" | "NotifyIconOverflowWindow" | "ForegroundStaging"
             | "Windows.UI.Input.InputSite.WindowClass" | "TaskListOverlayWnd"
@@ -897,10 +908,10 @@ fn cloaked(h: HWND) -> bool {
     }
 }
 
-/// Окно программы, которое может стоять в строке: видимое, не свёрнутое, не наше, не служебное.
+/// Окно программы, которое может стоять в строке: видимое, не свёрнутое, не служебное.
 fn is_app_window(h: HWND, own: u32) -> bool {
     unsafe {
-        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || pid_of(h) == own {
+        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || (pid_of(h) == own && shell_app(&class_of(h)).is_none()) {
             return false;
         }
         let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
@@ -955,6 +966,10 @@ unsafe extern "system" fn on_fg_event(_hook: HWINEVENTHOOK, event: u32, h: HWND,
     if matches!(event, EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED)
         && (h.0.is_null() || obj != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 || GetAncestor(h, GA_ROOT) != h)
     {
+        return;
+    }
+    // Из окон AquaShell в строку попадают только настройки и «Об этом ПК».
+    if event != EVENT_SYSTEM_DESKTOPSWITCH && !h.0.is_null() && pid_of(h) == GetCurrentProcessId() && shell_app(&class_of(h)).is_none() {
         return;
     }
     let n = NOTIFY.with(|c| c.get());
@@ -1228,7 +1243,7 @@ pub fn start(hinst: HINSTANCE) {
     }
     let notify = bars[0].hwnd;
     NOTIFY.with(|c| c.set(notify.0 as isize));
-    let hook = unsafe { SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_fg_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) };
+    let hook = unsafe { SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_fg_event), 0, 0, WINEVENT_OUTOFCONTEXT) };
     if hook.0.is_null() {
         crate::log("строка меню: хук смены активного окна не поставился");
     }
@@ -1242,10 +1257,7 @@ pub fn start(hinst: HINSTANCE) {
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         ]
             .iter()
-            .map(|&(a, b)| {
-                let flags = if a == EVENT_SYSTEM_DESKTOPSWITCH { WINEVENT_OUTOFCONTEXT } else { WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS };
-                SetWinEventHook(a, b, None, Some(on_fg_event), 0, 0, flags)
-            })
+            .map(|&(a, b)| SetWinEventHook(a, b, None, Some(on_fg_event), 0, 0, WINEVENT_OUTOFCONTEXT))
             .filter(|h| !h.0.is_null())
             .collect()
     };
@@ -1481,22 +1493,24 @@ impl Bars {
     fn on_foreground(&mut self) {
         let fg = unsafe { GetForegroundWindow() };
         let own = unsafe { GetCurrentProcessId() };
-        let mut ours = fg.0.is_null() || pid_of(fg) == own;
+        let mut overlay = fg.0.is_null();
         let mut fg_root = HWND::default();
         let mut fg_mon = 0isize;
         let mut fg_desktop = false;
-        if !ours {
+        if !overlay {
             fg_root = unsafe { GetAncestor(fg, GA_ROOT) };
             if fg_root.0.is_null() {
                 fg_root = fg;
             }
-            // Пуск, поиск, Alt+Tab: активная программа в строке остаётся прежней
-            if !is_desktop_class(&class_of(fg_root)) && is_shell_overlay(fg_root) {
-                ours = true;
-            }
+            let cls = class_of(fg_root);
+            fg_desktop = is_desktop_class(&cls);
+            overlay = if pid_of(fg_root) == own {
+                shell_app(&cls).is_none()
+            } else {
+                !fg_desktop && is_shell_overlay(fg_root, &cls)
+            };
         }
-        if !ours {
-            fg_desktop = is_desktop_class(&class_of(fg_root));
+        if !overlay {
             if fg_desktop || winlist::is_on_current_desktop(fg_root) {
                 self.sh.fg = fg_root.0 as isize;
             } else {
@@ -1521,13 +1535,13 @@ impl Bars {
         for i in 0..self.bars.len() {
             let hm = hmons[i];
             let cur = &self.bars[i].app;
-            let want = if !ours && fg_mon == hm {
+            let want = if !overlay && fg_mon == hm {
                 if fg_desktop {
                     HWND::default()
                 } else {
                     fg_root
                 }
-            } else if ours && cur.fg != -1 && (cur.desktop || on_monitor(cur.fg, hm)) {
+            } else if overlay && cur.fg != -1 && (cur.desktop || on_monitor(cur.fg, hm)) {
                 // впереди наше окно (меню, панель): программа этого экрана остаётся, пока её окно здесь
                 continue;
             } else {
@@ -1556,6 +1570,16 @@ impl Bars {
         if !root.0.is_null() {
             let cls = class_of(root);
             a.pid = pid_of(root);
+            if let Some((source, name)) = shell_app(&cls).filter(|_| a.pid == unsafe { GetCurrentProcessId() }) {
+                a.desktop = false;
+                a.app = name.into();
+                a.source = source;
+                if self.sh.app_menus && source == Source::ShellSettings {
+                    a.tops.push("Окно".into());
+                }
+                self.bars[i].app = a;
+                return;
+            }
             a.desktop = is_desktop_class(&cls);
             a.path = exe_path(a.pid);
         }
@@ -1672,9 +1696,10 @@ impl Bars {
                 let cls = class_of(fg);
                 let style = GetWindowLongW(fg, GWL_STYLE) as u32;
                 let captioned = style & WS_CAPTION.0 == WS_CAPTION.0;
+                let own_app = shell_app(&cls).is_some() && pid_of(fg) == GetCurrentProcessId();
                 let here = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST).0 as isize == b.hmon;
                 let mut rc = RECT::default();
-                if here && !is_desktop_class(&cls) && !captioned && GetWindowRect(fg, &mut rc).is_ok() {
+                if here && !is_desktop_class(&cls) && !captioned && !own_app && GetWindowRect(fg, &mut rc).is_ok() {
                     full = rc.left <= b.mon.left && rc.top <= b.mon.top && rc.right >= b.mon.right && rc.bottom >= b.mon.bottom;
                 }
             }
@@ -1757,6 +1782,13 @@ impl Bars {
     fn app_menu(&self, bar: usize) -> MB {
         let mut m = MB::default();
         let a = &self.bars[bar].app;
+        if matches!(a.source, Source::ShellSettings | Source::ShellAbout) {
+            if a.source == Source::ShellSettings {
+                m.item("Об этом ПК", Action::Do(Cmd::About));
+            }
+            m.item("Закрыть", Action::Do(Cmd::CloseWin));
+            return m;
+        }
         let name = a.app.clone();
         if a.desktop || a.exe == "explorer.exe" {
             m.item("Новое окно Finder", Action::Do(Cmd::NewFinder));
@@ -1786,6 +1818,10 @@ impl Bars {
 
     fn window_menu(&self, bar: usize) -> MB {
         let mut m = MB::default();
+        if self.bars[bar].app.source == Source::ShellSettings {
+            m.item("Свернуть", Action::Do(Cmd::Minimize));
+            return m;
+        }
         let h = self.fg_hwnd(bar);
         let zoomed = h.map(|h| unsafe { IsZoomed(h).as_bool() }).unwrap_or(false);
         let top = h.map(|h| unsafe { GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }).unwrap_or(false);
@@ -2022,6 +2058,21 @@ impl Bars {
         }
     }
 
+    fn dismiss_on_empty(&mut self) {
+        if let Some(open) = &self.open {
+            if !open.ccenter {
+                defer(Deferred::ClosePopup { ccenter: false });
+            }
+            self.close_open();
+        }
+        if crate::ccenter::is_open() {
+            defer(Deferred::ClosePopup { ccenter: true });
+        }
+        if crate::mixer::is_open() {
+            defer(Deferred::CloseMixer);
+        }
+    }
+
     fn close_open(&mut self) {
         self.open = None;
         for b in self.bars.iter_mut() {
@@ -2090,7 +2141,11 @@ impl Bars {
                 }
                 Cmd::Minimize => {
                     if let Some(h) = app {
-                        crate::winlist::minimize(h.0 as isize);
+                        if self.bars[bar].app.source == Source::ShellSettings {
+                            defer(Deferred::Show(h, SW_MINIMIZE));
+                        } else {
+                            crate::winlist::minimize(h.0 as isize);
+                        }
                     }
                 }
                 Cmd::Maximize => {
@@ -2250,6 +2305,8 @@ impl Bars {
                     b.need_frame = true;
                     self.activate(bi, k);
                     self.sync_pills();
+                } else {
+                    self.dismiss_on_empty();
                 }
                 Some(LRESULT(0))
             }
@@ -2263,7 +2320,8 @@ impl Bars {
             }
             WM_RBUTTONUP => {
                 let (x, _) = xy();
-                if self.bars[bi].hit(x) == Some(Kind::Volume) {
+                let hit = self.bars[bi].hit(x);
+                if hit == Some(Kind::Volume) {
                     // правый клик по значку звука: микшер приложений под значком
                     let b = &self.bars[bi];
                     if let Some(sl) = b.slots.iter().find(|s| s.kind == Kind::Volume) {
@@ -2273,6 +2331,8 @@ impl Bars {
                         }
                         defer(Deferred::Mixer(wr.left + sl.r.round() as i32, wr.top + b.g.h as i32));
                     }
+                } else if hit.is_none() {
+                    self.dismiss_on_empty();
                 }
                 Some(LRESULT(0))
             }

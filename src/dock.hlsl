@@ -15,7 +15,8 @@ cbuffer Params : register(b0)
     float2 Mouse;
     float  Opacity;
     float  Popup;
-    float2 Pad1;
+    float  Matte;
+    float  PopupBackdrop;
     float4 SampleBounds;
 };
 
@@ -146,14 +147,20 @@ float4 PSMain(VSOutput input) : SV_Target0
     float2 avail = min(px - SampleBounds.xy, SampleBounds.zw - px);
     float edgeSafe = smoothstep(0.0, 7.0 * dpi, min(avail.x, avail.y));
     float bend = lerp(6.0, 2.8, Popup) * dpi * lq;
-    float3 col = BlurredBackdrop(px - n * (bend * edge * edgeSafe), lvl);
-
-    // ---- насыщенность и тонировка ----
-    float sat = lerp(1.10, 0.96, Popup);
-    col = max(lerp(Luma(col).xxx, col, sat), 0.0);
     float3 tint = float3(28.0, 28.0, 32.0) / 255.0;
-    float panelTint = lerp(0.48, 0.68, smoothstep(0.18, 0.85, Luma(col)));
-    col = lerp(col, tint, lerp(lerp(0.38, 0.20, lq), panelTint, Popup));
+    float3 col = tint;
+    [branch]
+    if (Matte < 1.0)
+    {
+        float3 sampled = BlurredBackdrop(px - n * (bend * edge * edgeSafe), lvl);
+        float sat = lerp(1.10, 0.96, Popup);
+        sampled = max(lerp(Luma(sampled).xxx, sampled, sat), 0.0);
+        float panelTint = lerp(0.48, 0.68, smoothstep(0.18, 0.85, Luma(sampled)));
+        sampled = lerp(sampled, tint, lerp(lerp(0.38, 0.20, lq), panelTint, Popup));
+        // Кадр с защищённым содержимым может вернуть чёрные пиксели.
+        sampled = max(sampled, tint * (0.90 * PopupBackdrop));
+        col = lerp(sampled, tint, Matte);
+    }
 
     // лёгкий объём: верх панели чуть светлее (свет сверху)
     float yN = clamp(p.y / h.y, -1.0, 1.0);
