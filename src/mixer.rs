@@ -27,10 +27,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::anim::Spring;
 use crate::ccenter::{
-    self as cc, circle_rect, draw_mute_raw, draw_round_raw, draw_slider_raw, inflate, inside, pct, place, render_panel, retune, slider_zone, white, window_rect, Bg,
-    PanelView, Res, WheelAcc, AQUA_CTX, G_SETTINGS, G_SPEAKER, HOVER_RESPONSE, IDLE_FPS, MARGIN, TOGGLE_GUARD,
+    self as cc, circle_rect, draw_mute_raw, draw_round_raw, draw_slider_raw, inflate, inside, panel_frame_dt, pct, place, render_panel, retune, slider_zone, white, window_rect, Bg,
+    PanelView, Res, WheelAcc, AQUA_CTX, G_SETTINGS, G_SPEAKER, HOVER_RESPONSE, MARGIN, TOGGLE_GUARD,
 };
-use crate::dockglass::{Backdrop, WM_APP_BACKDROP};
+use crate::dockglass::WM_APP_BACKDROP;
 use crate::gfx::rect;
 
 const CLASS: PCWSTR = w!("AquaShellMixer");
@@ -205,8 +205,8 @@ fn read_groups(en: &IMMDeviceEnumerator) -> Result<Vec<Group>> {
         let me = GetCurrentProcessId();
         let mut out: Vec<Group> = Vec::new();
         for i in 0..n {
-            let Ok(ctl) = list.GetSession(i) else { continue };
-            if ctl.GetState().map(|s| s == AudioSessionStateExpired).unwrap_or(true) {
+            let ctl = list.GetSession(i)?;
+            if ctl.GetState()? == AudioSessionStateExpired {
                 continue;
             }
             let Ok(c2) = ctl.cast::<IAudioSessionControl2>() else { continue };
@@ -430,11 +430,14 @@ pub(crate) struct InlineMixer {
 }
 
 impl InlineMixer {
-    pub(crate) fn poll(&mut self, en: Option<&IMMDeviceEnumerator>, res: Option<&Res>) {
-        let groups = en.and_then(|en| read_groups(en).ok()).unwrap_or_default();
-        refresh_rows(&mut self.rows, groups);
+    pub(crate) fn poll(&mut self, en: Option<&IMMDeviceEnumerator>, res: Option<&Res>, has_output: bool) -> bool {
+        let changed = match en.map(read_groups) {
+            Some(Ok(groups)) => refresh_rows(&mut self.rows, groups),
+            _ if !has_output => refresh_rows(&mut self.rows, Vec::new()),
+            _ => false,
+        };
         self.bitmaps.retain(|k, _| self.rows.iter().any(|r| &r.g.key == k));
-        self.sync_icons(res);
+        self.sync_icons(res) || changed
     }
 
     pub(crate) fn sync_icons(&mut self, res: Option<&Res>) -> bool {
@@ -526,7 +529,6 @@ struct St {
     ph: f32,
     res: Option<Res>,
     visible_mode: bool,
-    want_live: bool,
     op: Spring,
     sc: Spring,
     glass_hover: Spring,
@@ -547,7 +549,7 @@ struct St {
     closing: bool,
     need_frame: bool,
     backdrop_fresh: bool,
-    last_frame: Instant,
+    last_frame: Option<Instant>,
 }
 
 thread_local! {
@@ -593,7 +595,7 @@ impl St {
     #[allow(clippy::too_many_arguments)]
     fn new(hwnd: HWND, s: f32, hmon: HMONITOR, mon: RECT, win: (i32, i32), anchor_x: f32, visible: bool, bg: Bg, rows: Vec<Row>) -> Result<St> {
         let (pw, ph) = panel_size(rows.len());
-        let res = Res::new(hwnd, win.0, win.1, hmon, mon, bg)?;
+        let res = Res::new(hwnd, win.0, win.1, hmon, mon, bg, crate::settings::glass_style("mixer"))?;
         let master = cc::local_volume();
         let mut st = St {
             hwnd,
@@ -608,7 +610,6 @@ impl St {
             ph,
             res: Some(res),
             visible_mode: visible,
-            want_live: bg == Bg::Screen,
             op: Spring::unit(0.0, 0.30, 0.86),
             sc: Spring::unit(0.96, 0.32, 0.80),
             glass_hover: Spring::unit(0.0, HOVER_RESPONSE, 1.0),
@@ -617,7 +618,7 @@ impl St {
             master,
             master_t: Spring::unit(master.0, 0.16, 0.95),
             master_mk: Spring::unit(if master.1 { 1.0 } else { 0.0 }, 0.22, 0.9),
-            has_output: true,
+            has_output: cc::has_output(),
             rows,
             bitmaps: HashMap::new(),
             en: None,
@@ -628,7 +629,7 @@ impl St {
             closing: false,
             need_frame: true,
             backdrop_fresh: false,
-            last_frame: Instant::now(),
+            last_frame: None,
         };
         st.op.set(1.0);
         st.sc.set(1.0);
@@ -659,16 +660,25 @@ impl St {
     }
 
     fn wants_frames(&self) -> bool {
-        self.need_frame || self.backdrop_fresh || self.closing || (self.want_live && self.op.settled()) || self.springs().any(|s| !s.settled())
+        self.need_frame || self.backdrop_fresh || self.animating()
+    }
+
+    fn animating(&self) -> bool {
+        self.closing || self.springs().any(|s| !s.settled())
     }
 
     /// Имена и значки из кэша: подписи строк и картинки для текущих ресурсов.
     fn sync_bitmaps(&mut self) {
-        self.need_frame |= sync_row_bitmaps(&mut self.rows, &mut self.bitmaps, self.res.as_ref());
+        if !matches!(self.drag, Some(Hit::Slider(_))) {
+            self.need_frame |= sync_row_bitmaps(&mut self.rows, &mut self.bitmaps, self.res.as_ref());
+        }
     }
 
     /// Перечитать сессии. true: число строк поменялось, окно надо пересобрать.
     fn poll(&mut self) -> bool {
+        if matches!(self.drag, Some(Hit::Slider(_))) {
+            return false;
+        }
         let en = match self.en.clone() {
             Some(e) => e,
             None => match unsafe { CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
@@ -679,26 +689,14 @@ impl St {
                 Err(_) => return false,
             },
         };
-        let groups = match read_groups(&en) {
-            Ok(g) => {
-                self.has_output = true;
-                g
-            }
-            Err(_) => {
-                self.has_output = false;
-                Vec::new()
-            }
-        };
+        self.refresh_master();
         let old_n = rows_shown(self.rows.len());
-        let mut changed = refresh_rows(&mut self.rows, groups);
+        let changed = match read_groups(&en) {
+            Ok(groups) => refresh_rows(&mut self.rows, groups),
+            Err(_) if !self.has_output => refresh_rows(&mut self.rows, Vec::new()),
+            Err(_) => false,
+        };
         self.bitmaps.retain(|k, _| self.rows.iter().any(|r| &r.g.key == k));
-        let m = cc::local_volume();
-        if self.drag != Some(Hit::MasterSlider) && m != self.master {
-            self.master = m;
-            self.master_t.set(m.0);
-            self.master_mk.set(if m.1 { 1.0 } else { 0.0 });
-            changed = true;
-        }
         self.sync_bitmaps();
         if changed {
             self.need_frame = true;
@@ -708,6 +706,11 @@ impl St {
 
     fn refresh_master(&mut self) {
         let m = cc::local_volume();
+        let has_output = cc::has_output();
+        if self.master == m && self.has_output == has_output {
+            return;
+        }
+        self.has_output = has_output;
         self.master = m;
         if self.drag != Some(Hit::MasterSlider) {
             self.master_t.set(m.0);
@@ -804,14 +807,13 @@ impl St {
             Hit::MasterSlider => {
                 let (x0, x1, _) = row_slider(master_rect());
                 let t = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
-                cc::set_volume(t, true);
                 // «тук» играет после отпускания ползунка
                 if self.drag == Some(h) {
                     crate::sound::volume_tick_hold(true);
                 }
-                crate::sound::volume_tick_request();
+                cc::set_volume(t, true);
                 self.master = cc::local_volume();
-                self.master_t.set(t);
+                self.master_t.set(self.master.0);
                 self.master_mk.set(if self.master.1 { 1.0 } else { 0.0 });
             }
             Hit::Slider(i) => {
@@ -878,42 +880,17 @@ impl St {
 
     fn frame(&mut self, post: &mut Post) {
         let now = Instant::now();
-        let mut dt = now.duration_since(self.last_frame).as_secs_f32();
-        if dt > 0.1 {
-            dt = 1.0 / 60.0;
-        }
-        let dt = dt.clamp(0.001, 0.05);
-        self.last_frame = now;
+        let redraw = std::mem::take(&mut self.need_frame) || self.animating();
+        let dt = panel_frame_dt(self.last_frame, now);
         self.step_springs(dt);
+        self.last_frame = self.animating().then_some(now);
         if self.closing && (self.op.value <= 0.01 || self.op.settled()) {
             post.destroy = true;
             return;
         }
-        if self.want_live && self.op.settled() && !self.closing {
-            self.want_live = false;
-            if let Some(res) = self.res.as_mut() {
-                if res.glass.is_some() {
-                    match Backdrop::start(&res.g, self.hmon, self.mon, self.hwnd) {
-                        Ok(b) => {
-                            b.set_fps(IDLE_FPS);
-                            res.backdrop = Some(b);
-                        }
-                        Err(e) => crate::log(&format!("микшер: захват фона не работает, остаётся снимок: {e}")),
-                    }
-                }
-            }
-        }
-        if self.backdrop_fresh {
-            let wr = window_rect(self.hwnd);
-            if let Some(res) = self.res.as_mut() {
-                if let (Some(b), Some(gl)) = (res.backdrop.as_mut(), res.glass.as_ref()) {
-                    b.pull(&res.g, gl, wr.left, wr.top);
-                }
-            }
-        }
-        self.need_frame = false;
-        self.backdrop_fresh = false;
-        if !self.render(true) {
+        let background = std::mem::take(&mut self.backdrop_fresh)
+            && self.res.as_mut().is_some_and(|res| res.pull_backdrop(self.hwnd));
+        if (redraw || background) && !self.render(true) {
             post.destroy = true;
         }
     }
@@ -1380,7 +1357,7 @@ pub fn frame() {
     }
 }
 
-/// Настройки поменялись: микшер с другим режимом фона закрывается (как панели ccenter).
+/// Применить стиль микшера. При смене режима захвата микшер закрывается.
 pub fn reload_settings() {
     let now = cc::visible_mode();
     let mut post = Post::default();
@@ -1389,6 +1366,12 @@ pub fn reload_settings() {
         let st = g.as_mut()?;
         if st.visible_mode != now {
             st.close(&mut post);
+        } else if let Some(res) = &mut st.res {
+            let bg = if now { Bg::Wallpaper } else { Bg::Live };
+            if res.set_style(crate::settings::glass_style("mixer"), st.hwnd, st.hmon, st.mon, bg) {
+                st.need_frame = true;
+                st.backdrop_fresh = res.backdrop.is_some();
+            }
         }
         Some(st.hwnd)
     });
@@ -1411,6 +1394,9 @@ pub(crate) fn close_now() -> Option<(HWND, HWND)> {
 }
 
 fn forget(st: &St) {
+    if st.drag == Some(Hit::MasterSlider) {
+        crate::sound::volume_tick_hold(false);
+    }
     if MIXER_HWND.load(Ordering::Acquire) == st.hwnd.0 as isize {
         MIXER_HWND.store(0, Ordering::Release);
     }
@@ -1451,7 +1437,7 @@ fn rebuild(hwnd: HWND) {
         let _ = SetWindowPos(hwnd, None, wr.right - ww, wr.top, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
     }
     let bg = if st.visible_mode { Bg::Wallpaper } else { Bg::Live };
-    match Res::new(hwnd, ww, wh, st.hmon, st.mon, bg) {
+    match Res::new(hwnd, ww, wh, st.hmon, st.mon, bg, crate::settings::glass_style("mixer")) {
         Ok(res) => {
             st.res = Some(res);
             st.anchor.0 += (ww - st.win_w) as f32;
@@ -1459,7 +1445,6 @@ fn rebuild(hwnd: HWND) {
             st.win_h = wh;
             st.pw = pw;
             st.ph = ph;
-            st.want_live = false;
             st.backdrop_fresh = true;
             st.need_frame = true;
             st.sync_bitmaps();
@@ -1753,7 +1738,6 @@ mod tests {
             save_png(&px, cw, ch, &format!("{dir}\\preview_mixer.png"));
             // ноль кадров в покое: всё на месте, ввода нет
             st.need_frame = false;
-            st.want_live = false;
             assert!(!st.wants_frames(), "микшер в покое просит кадры");
             // колесо над строкой копит дельту (без настоящих сессий громкость меняется только у нас)
             let i = 0;

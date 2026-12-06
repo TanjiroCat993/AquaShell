@@ -1,14 +1,19 @@
-//! Светофоры поверх заголовка активного окна. Вся работа идёт в потоке интерфейса.
+//! Светофоры поверх системных кнопок активного окна. Вся работа идёт в потоке интерфейса.
 
 use std::cell::{Cell, RefCell};
 use std::mem::{replace, size_of};
+use std::time::{Duration, Instant};
 
 use windows::core::{w, Error, Result, PCWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CAPTION_BUTTON_BOUNDS, DWMWA_CAPTION_COLOR, DWMWA_CLOAKED,
+    DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     IsWindowEnabled, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
@@ -18,13 +23,15 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const CLASS: PCWSTR = w!("AquaShellTrafficLights");
 const WM_WAKE: u32 = WM_APP + 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
-const STATE_SYSTEM_INVISIBLE: u32 = 0x8000;
-const STATE_SYSTEM_OFFSCREEN: u32 = 0x10000;
+const SETTLE_TIMER: usize = 1;
+const SETTLE_TIME: Duration = Duration::from_millis(180);
+const FADE_TIME: Duration = Duration::from_millis(120);
+const HIDDEN_STATE: u32 = 0x8000 | 0x10000; // STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN
+const STATE_SYSTEM_UNAVAILABLE: u32 = 1;
 
 const DIAMETER: i32 = 12;
 const STEP: i32 = DIAMETER + 8;
 const COLORS: [u32; 3] = [0xFF5F57, 0xFEBC2E, 0x28C840];
-const WIDTH: i32 = STEP * (COLORS.len() as i32 - 1) + DIAMETER;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Button {
@@ -36,9 +43,50 @@ enum Button {
 const BUTTONS: [Button; 3] = [Button::Close, Button::Minimize, Button::Zoom];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+struct ButtonLayout {
+    width: i32,
+    height: i32,
+    diameter: i32,
+    step: i32,
+}
+
+impl ButtonLayout {
+    fn circle_origin(self, index: usize) -> POINT {
+        let group = 2 * self.step + self.diameter;
+        POINT {
+            x: (self.width - group) / 2 + index as i32 * self.step,
+            y: (self.height - self.diameter) / 2,
+        }
+    }
+
+    fn pixel_distance(self, x: i32, y: i32, index: usize) -> (f32, f32) {
+        let origin = self.circle_origin(index);
+        let radius = self.diameter as f32 / 2.0;
+        ((x - origin.x) as f32 + 0.5 - radius, (y - origin.y) as f32 + 0.5 - radius)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Geometry {
+    outer: RECT,
+    caption: RECT,
+    zoomed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct View {
     target: HWND,
-    origin: POINT,
+    geometry: Geometry,
+    area: RECT,
+    buttons: ButtonLayout,
+}
+
+#[derive(Clone, Copy)]
+struct Shown {
+    background: u32,
+    started: Instant,
+    alpha: u8,
+    hovered: bool,
 }
 
 struct Hook(HWINEVENTHOOK);
@@ -64,16 +112,17 @@ impl Drop for Hook {
 struct Overlay {
     hwnd: HWND,
     _foreground_hook: Hook,
-    target_hooks: Option<[Hook; 3]>,
+    target_hooks: Vec<Hook>,
     watched: HWND,
     watched_thread: u32,
     dragging: bool,
+    minimizing: bool,
     pending: bool,
     layout_dirty: bool,
-    shown: Option<View>,
+    candidate: Option<(View, Instant)>,
+    shown: Option<Shown>,
     hovered: bool,
     pressed: Option<Button>,
-    painted_hover: Option<bool>,
 }
 
 thread_local! {
@@ -110,75 +159,83 @@ unsafe extern "system" fn on_event(
     _time: u32,
 ) {
     if event == EVENT_SYSTEM_FOREGROUND {
-        with_overlay(|overlay| overlay.pressed = None);
-        queue_frame(true);
+        restart();
         return;
     }
     if object != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 {
         return;
     }
-    let changed = with_overlay(|overlay| {
-        if hwnd != overlay.watched || thread != overlay.watched_thread {
-            return false;
+    let watched = with_overlay(|overlay| {
+        if hwnd == overlay.watched && thread == overlay.watched_thread {
+            match event {
+                EVENT_SYSTEM_MOVESIZESTART => overlay.dragging = true,
+                EVENT_SYSTEM_MOVESIZEEND => overlay.dragging = false,
+                EVENT_SYSTEM_MINIMIZESTART => overlay.minimizing = true,
+                EVENT_SYSTEM_MINIMIZEEND => overlay.minimizing = false,
+                _ => {}
+            }
+            Some((overlay.dragging || overlay.minimizing, overlay.candidate))
+        } else {
+            None
         }
-        match event {
-            EVENT_SYSTEM_MOVESIZESTART => {
-                overlay.dragging = true;
-                overlay.pressed = None;
-                true
+    })
+    .flatten();
+    let Some((in_transition, candidate)) = watched else { return };
+    match event {
+        EVENT_SYSTEM_MOVESIZESTART | EVENT_SYSTEM_MOVESIZEEND | EVENT_SYSTEM_MINIMIZESTART
+        | EVENT_SYSTEM_MINIMIZEEND | EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE
+        | EVENT_OBJECT_CLOAKED => restart(),
+        EVENT_OBJECT_LOCATIONCHANGE | EVENT_OBJECT_STATECHANGE if !in_transition => {
+            // Убираем старый прямоугольник прямо в обработчике события о перемещении.
+            if candidate.is_some_and(|(view, _)| geometry(hwnd) != Some(view.geometry)) {
+                restart();
+            } else {
+                queue_frame(true);
             }
-            EVENT_SYSTEM_MOVESIZEEND => {
-                overlay.dragging = false;
-                true
-            }
-            EVENT_OBJECT_LOCATIONCHANGE => !overlay.dragging,
-            EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE | EVENT_SYSTEM_MINIMIZESTART => {
-                overlay.pressed = None;
-                true
-            }
-            EVENT_OBJECT_SHOW | EVENT_OBJECT_STATECHANGE | EVENT_SYSTEM_MINIMIZEEND => true,
-            _ => false,
         }
-    });
-    if changed == Some(true) {
-        queue_frame(true);
+        EVENT_OBJECT_SHOW | EVENT_OBJECT_REORDER | EVENT_OBJECT_NAMECHANGE | EVENT_OBJECT_UNCLOAKED => {
+            queue_frame(true);
+        }
+        _ => {}
     }
 }
 
+const TARGET_EVENT_RANGES: [(u32, u32); 4] = [
+    (EVENT_OBJECT_DESTROY, EVENT_OBJECT_NAMECHANGE),
+    (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+    (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
+    (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+];
+
 unsafe fn watch_target(target: HWND, thread: u32) -> bool {
-    let (changed, old_hooks) = with_overlay(|overlay| {
-        let changed = overlay.watched != target || overlay.watched_thread != thread;
-        if changed {
+    let old_hooks = with_overlay(|overlay| {
+        if overlay.watched != target || overlay.watched_thread != thread {
             overlay.watched = target;
             overlay.dragging = false;
+            overlay.minimizing = false;
             overlay.pressed = None;
         }
-        let old_hooks = if replace(&mut overlay.watched_thread, thread) != thread {
-            overlay.target_hooks.take()
-        } else {
-            None
-        };
-        (changed, old_hooks)
+        (replace(&mut overlay.watched_thread, thread) != thread).then(|| std::mem::take(&mut overlay.target_hooks))
     })
-    .unwrap_or_default();
-    drop(old_hooks);
-
-    if changed && thread != 0 && with_overlay(|overlay| overlay.target_hooks.is_none()) == Some(true) {
-        let hooks = (|| -> Result<_> {
-            Ok([
-                Hook::new(EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE, thread)?,
-                Hook::new(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, thread)?,
-                Hook::new(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, thread)?,
-            ])
-        })();
-        match hooks {
-            Ok(hooks) => {
-                with_overlay(|overlay| overlay.target_hooks = Some(hooks));
+    .flatten();
+    if let Some(old_hooks) = old_hooks {
+        drop(old_hooks);
+        if thread != 0 {
+            let hooks: Result<Vec<_>> = TARGET_EVENT_RANGES.into_iter()
+                .map(|(first, last)| Hook::new(first, last, thread))
+                .collect();
+            match hooks {
+                Ok(hooks) => { with_overlay(|overlay| overlay.target_hooks = hooks); }
+                Err(err) => crate::log(&format!("Светофоры: не удалось подписаться на события окна ({err})")),
             }
-            Err(err) => crate::log(&format!("Не удалось отследить активное окно для светофоров ({err})")),
         }
     }
-    with_overlay(|overlay| overlay.target_hooks.is_some() && !overlay.dragging) == Some(true)
+    thread != 0
+        && with_overlay(|overlay| {
+            !overlay.dragging
+                && !overlay.minimizing
+                && overlay.target_hooks.len() == TARGET_EVENT_RANGES.len()
+        }) == Some(true)
 }
 
 fn covers(rect: RECT, area: RECT, margin: i32) -> bool {
@@ -210,7 +267,10 @@ unsafe fn foreground_view() -> Option<View> {
     }
 
     let style = WINDOW_STYLE(GetWindowLongW(target, GWL_STYLE) as u32);
-    if !style.contains(WS_CAPTION) {
+    if !style.contains(WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
+        || style.contains(WS_CHILD)
+        || is_topmost(target)
+    {
         return None;
     }
 
@@ -229,27 +289,30 @@ unsafe fn foreground_view() -> Option<View> {
         DWMWA_CLOAKED,
         (&mut cloaked as *mut u32).cast(),
         size_of::<u32>() as u32,
-    )
-    .ok()?;
+    ).ok()?;
     if cloaked != 0 {
         return None;
     }
+    let geometry = geometry(target)?;
     let mut bounds = RECT::default();
     DwmGetWindowAttribute(
         target,
         DWMWA_EXTENDED_FRAME_BOUNDS,
         (&mut bounds as *mut RECT).cast(),
         size_of::<RECT>() as u32,
-    )
-    .ok()?;
+    ).ok()?;
+    if bounds.right <= bounds.left || bounds.bottom <= bounds.top {
+        return None;
+    }
     let mut monitor = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    if !GetMonitorInfoW(MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool() {
+    let window_monitor = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
+    if !GetMonitorInfoW(window_monitor, &mut monitor).as_bool() {
         return None;
     }
-    let zoomed = IsZoomed(target).as_bool();
+    let zoomed = geometry.zoomed;
     // На мониторе без панели задач рабочая область может совпадать с экраном.
     if covers(bounds, monitor.rcMonitor, 2)
         && (!zoomed || !covers(monitor.rcWork, monitor.rcMonitor, 2))
@@ -262,6 +325,7 @@ unsafe fn foreground_view() -> Option<View> {
     let class_is = |name: &str| class[..length].iter().copied().eq(name.encode_utf16());
     if [
         "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "MultitaskingViewFrame",
+        "XamlExplorerHostIslandWindow",
     ]
     .into_iter()
     .any(class_is)
@@ -282,52 +346,137 @@ unsafe fn foreground_view() -> Option<View> {
         return None;
     }
 
+    let view = position(target, bounds, geometry)?;
+    (target == GetForegroundWindow()).then_some(view)
+}
+
+unsafe fn geometry(target: HWND) -> Option<Geometry> {
+    let mut outer = RECT::default();
+    GetWindowRect(target, &mut outer).ok()?;
+    let mut raw = RECT::default();
+    DwmGetWindowAttribute(
+        target, DWMWA_CAPTION_BUTTON_BOUNDS, (&mut raw as *mut RECT).cast(), size_of::<RECT>() as u32,
+    ).ok()?;
+    // DWM возвращает координаты относительно рамки GetWindowRect.
+    let caption = RECT {
+        left: outer.left + raw.left,
+        top: outer.top + raw.top,
+        right: outer.left + raw.right,
+        bottom: outer.top + raw.bottom,
+    };
+    (caption.right > caption.left && caption.bottom > caption.top).then_some(Geometry {
+        outer, caption, zoomed: IsZoomed(target).as_bool(),
+    })
+}
+
+unsafe fn native_caption_visible(target: HWND, area: RECT) -> bool {
+    let mut window = WINDOWINFO {
+        cbSize: size_of::<WINDOWINFO>() as u32,
+        ..Default::default()
+    };
+    // Многие собственные заголовки сохраняют WS_CAPTION, но рисуются внутри клиентской области.
+    if GetWindowInfo(target, &mut window).is_err() || area.bottom > window.rcClient.top {
+        return false;
+    }
     let mut title = TITLEBARINFO {
         cbSize: size_of::<TITLEBARINFO>() as u32,
         ..Default::default()
     };
-    GetTitleBarInfo(target, &mut title).ok()?;
-    if title.rgstate[0] & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN) != 0 {
-        return None;
-    }
-    let top = title.rcTitleBar.top.max(bounds.top);
-    let bottom = title.rcTitleBar.bottom.min(bounds.bottom);
-    // Начало текста заголовка, правее штатной иконки системного меню.
-    let left = (bounds.left + 8).max(title.rcTitleBar.left + 4);
-    if bottom - top < DIAMETER || left + WIDTH > title.rcTitleBar.right.min(bounds.right) {
-        return None;
-    }
-    let origin = POINT {
-        x: left,
-        y: top + (bottom - top - DIAMETER) / 2,
-    };
-    let group = RECT {
-        left,
-        top: origin.y,
-        right: left + WIDTH,
-        bottom: origin.y + DIAMETER,
-    };
-    let group_monitor = MonitorFromRect(&group, MONITOR_DEFAULTTONULL);
-    if !GetMonitorInfoW(group_monitor, &mut monitor).as_bool() || !covers(monitor.rcMonitor, group, 0) {
-        return None;
-    }
-    (target == GetForegroundWindow()).then_some(View { target, origin })
+    GetTitleBarInfo(target, &mut title).is_ok()
+        && title.rgstate[0] & HIDDEN_STATE == 0
+        // Элементы 2, 3 и 5 соответствуют трём командам накладки.
+        && [2, 3, 5].into_iter().all(|i| {
+            title.rgstate[i] & (HIDDEN_STATE | STATE_SYSTEM_UNAVAILABLE) == 0
+        })
 }
 
-fn pixel_distance(x: i32, y: i32, index: usize) -> (f32, f32) {
-    let radius = DIAMETER as f32 / 2.0;
-    (
-        x as f32 + 0.5 - index as f32 * STEP as f32 - radius,
-        y as f32 + 0.5 - radius,
-    )
+unsafe fn position(target: HWND, bounds: RECT, geometry: Geometry) -> Option<View> {
+    let raw = geometry.caption;
+    let area = RECT {
+        left: raw.left.max(bounds.left),
+        top: raw.top.max(bounds.top),
+        right: raw.right.min(bounds.right),
+        bottom: raw.bottom.min(bounds.bottom),
+    };
+    if area.right <= area.left || area.bottom <= area.top || !native_caption_visible(target, area) {
+        return None;
+    }
+    let monitor = MonitorFromRect(&area, MONITOR_DEFAULTTONULL);
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if monitor.is_invalid() || !GetMonitorInfoW(monitor, &mut info).as_bool()
+        || !covers(info.rcMonitor, area, 0)
+    {
+        return None;
+    }
+    let (mut dpi, mut dpi_y) = (0, 0);
+    if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y).is_err() || dpi == 0 {
+        dpi = GetDpiForWindow(target).max(96);
+    }
+    let px = |value: i32| (value * dpi as i32 + 48) / 96;
+    let width = area.right - area.left;
+    let height = area.bottom - area.top;
+    if width < px(24) || width > px(256) || height < px(8) || height > px(64)
+        || area.top > bounds.top + px(16) || area.right < bounds.right - px(24)
+    {
+        return None;
+    }
+    let diameter = px(DIAMETER).min(height).min(width / 4);
+    let step = px(STEP).min((width - diameter) / 2);
+    Some(View { target, geometry, area, buttons: ButtonLayout { width, height, diameter, step } })
 }
 
-fn button_at(pos: LPARAM) -> Option<Button> {
+unsafe fn caption_color(view: View) -> Option<u32> {
+    let to_rgb = |bgr: u32| ((bgr & 0xFF) << 16) | (bgr & 0xFF00) | ((bgr >> 16) & 0xFF);
+    let mut bgr = CLR_INVALID;
+    if DwmGetWindowAttribute(
+        view.target, DWMWA_CAPTION_COLOR, (&mut bgr as *mut u32).cast(), size_of::<u32>() as u32,
+    ).is_ok() && bgr <= 0xFFFFFF {
+        return Some(to_rgb(bgr));
+    }
+    let dc = GetDC(None);
+    if dc.is_invalid() {
+        return None;
+    }
+    let mut samples = [0u32; 9];
+    let mut count = 0;
+    let area = view.area;
+    for row in 1..=3 {
+        for column in 1..=3 {
+            let point = POINT {
+                x: area.left - column * view.buttons.diameter / 2,
+                y: area.top + row * view.buttons.height / 4,
+            };
+            if WindowFromPoint(point) == view.target {
+                let pixel = GetPixel(dc, point.x, point.y).0;
+                if pixel != CLR_INVALID {
+                    samples[count] = to_rgb(pixel);
+                    count += 1;
+                }
+            }
+        }
+    }
+    ReleaseDC(None, dc);
+    let samples = &mut samples[..count];
+    samples.sort_unstable_by_key(|&rgb| {
+        77 * (rgb >> 16) + 150 * ((rgb >> 8) & 0xFF) + 29 * (rgb & 0xFF)
+    });
+    let color = *samples.get(count / 2)?;
+    // Большинство точек должно совпадать с медианой по всем каналам.
+    let close = |rgb: u32| [0, 8, 16].into_iter().all(|shift| {
+        ((rgb >> shift) & 0xFFu32).abs_diff((color >> shift) & 0xFFu32) <= 8
+    });
+    (samples.iter().filter(|&&rgb| close(rgb)).count() >= 6).then_some(color)
+}
+
+fn button_at(layout: ButtonLayout, pos: LPARAM) -> Option<Button> {
     let x = pos.0 as i16 as i32;
     let y = (pos.0 >> 16) as i16 as i32;
     BUTTONS.into_iter().enumerate().find_map(|(index, button)| {
-        let (dx, dy) = pixel_distance(x, y, index);
-        (dx.hypot(dy) < DIAMETER as f32 / 2.0 + 0.5).then_some(button)
+        let (dx, dy) = layout.pixel_distance(x, y, index);
+        (dx.hypot(dy) < layout.diameter as f32 / 2.0 + 0.5).then_some(button)
     })
 }
 
@@ -336,14 +485,18 @@ fn stroke(along: f32, across: f32, half_length: f32) -> f32 {
     (1.15 - (along.abs() - half_length).max(0.0).hypot(across)).clamp(0.0, 1.0)
 }
 
-fn paint(pixels: &mut [u32], hovered: bool) {
-    pixels.fill(0);
+fn paint(pixels: &mut [u32], layout: ButtonLayout, background: u32, hovered: bool) {
+    let opaque = 0xFF000000;
+    pixels.fill(opaque | background);
+    let scale = layout.diameter as f32 / DIAMETER as f32;
+    let radius = layout.diameter as f32 / 2.0;
     for (index, (button, color)) in BUTTONS.into_iter().zip(COLORS).enumerate() {
-        let start = index as i32 * STEP;
-        for y in 0..DIAMETER {
-            for x in start..start + DIAMETER {
-                let (dx, dy) = pixel_distance(x, y, index);
-                let alpha = (DIAMETER as f32 / 2.0 + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0);
+        let origin = layout.circle_origin(index);
+        for y in origin.y..origin.y + layout.diameter {
+            for x in origin.x..origin.x + layout.diameter {
+                let (dx, dy) = layout.pixel_distance(x, y, index);
+                let alpha = (radius + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0);
+                let (dx, dy) = (dx / scale, dy / scale);
                 let glyph = if !hovered {
                     0.0
                 } else {
@@ -358,10 +511,11 @@ fn paint(pixels: &mut [u32], hovered: bool) {
                     }
                 };
                 let channel = |shift: u32| {
-                    let base = ((color >> shift) & 0xFF) as f32;
-                    (base * alpha * (1.0 - 0.85 * glyph)).round() as u32
+                    let circle = ((color >> shift) & 0xFF) as f32;
+                    let base = ((background >> shift) & 0xFF) as f32;
+                    (circle * alpha * (1.0 - 0.85 * glyph) + base * (1.0 - alpha)).round() as u32
                 };
-                pixels[(y * WIDTH + x) as usize] = ((255.0 * alpha).round() as u32) << 24
+                pixels[(y * layout.width + x) as usize] = opaque
                     | channel(16) << 16
                     | channel(8) << 8
                     | channel(0);
@@ -370,12 +524,14 @@ fn paint(pixels: &mut [u32], hovered: bool) {
     }
 }
 
-unsafe fn upload(hwnd: HWND, origin: POINT, hovered: bool) -> Result<()> {
+unsafe fn upload(hwnd: HWND, view: View, shown: Shown) -> Result<()> {
+    let layout = view.buttons;
+    let size = SIZE { cx: layout.width, cy: layout.height };
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: WIDTH,
-            biHeight: -DIAMETER,
+            biWidth: size.cx,
+            biHeight: -size.cy,
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -394,15 +550,15 @@ unsafe fn upload(hwnd: HWND, origin: POINT, hovered: bool) -> Result<()> {
         let result = if previous.is_invalid() || bits.is_null() {
             Err(Error::from_thread())
         } else {
-            let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (WIDTH * DIAMETER) as usize);
-            paint(pixels, hovered);
-            let size = SIZE { cx: WIDTH, cy: DIAMETER };
+            let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (size.cx * size.cy) as usize);
+            paint(pixels, layout, shown.background, shown.hovered);
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 BlendFlags: 0,
-                SourceConstantAlpha: 255,
+                SourceConstantAlpha: shown.alpha,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
+            let origin = POINT { x: view.area.left, y: view.area.top };
             UpdateLayeredWindow(
                 hwnd, None, Some(&origin), Some(&size), Some(dc), Some(&POINT::default()),
                 COLORREF(0), Some(&blend), ULW_ALPHA,
@@ -419,69 +575,155 @@ unsafe fn upload(hwnd: HWND, origin: POINT, hovered: bool) -> Result<()> {
 }
 
 unsafe fn hide(hwnd: HWND) {
-    let visible = with_overlay(|overlay| {
+    let state = with_overlay(|overlay| {
         overlay.hovered = false;
         overlay.pressed = None;
-        overlay.shown.take().is_some()
+        (overlay.candidate.take().is_some(), overlay.shown.take().is_some())
     });
-    if visible == Some(true) {
-        let _ = ShowWindow(hwnd, SW_HIDE);
+    let Some((had_candidate, visible)) = state else { return };
+    if visible {
+        let flags = SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER;
+        if SetWindowPos(hwnd, None, 0, 0, 0, 0, flags).is_err() {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+    if had_candidate && !visible {
+        let _ = KillTimer(Some(hwnd), SETTLE_TIMER);
     }
 }
 
+unsafe fn restart() {
+    if let Some(hwnd) = with_overlay(|overlay| overlay.hwnd) {
+        hide(hwnd);
+        queue_frame(true);
+    }
+}
+
+unsafe fn wait_until_stable(hwnd: HWND, remaining: Duration) {
+    if SetTimer(Some(hwnd), SETTLE_TIMER, remaining.as_millis() as u32 + 1, None) == 0 {
+        hide(hwnd);
+        crate::log("Светофоры: не удалось запустить таймер ожидания окна");
+    }
+}
+
+unsafe fn is_topmost(hwnd: HWND) -> bool {
+    WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32).contains(WS_EX_TOPMOST)
+}
+
+unsafe fn place_above(hwnd: HWND, target: HWND, show: bool) -> bool {
+    if GetForegroundWindow() != target || is_topmost(target) {
+        return false;
+    }
+    let previous = GetWindow(target, GW_HWNDPREV).unwrap_or(HWND_TOP);
+    if previous == hwnd && !show {
+        return true;
+    }
+    // За окном TOPMOST вставлять нельзя: Windows поднимет и накладку в эту группу.
+    let after = if previous == hwnd || (previous != HWND_TOP && is_topmost(previous)) {
+        HWND_TOP
+    } else {
+        previous
+    };
+    let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    if previous == hwnd {
+        flags |= SWP_NOZORDER;
+    }
+    if show {
+        flags |= SWP_SHOWWINDOW;
+    }
+    if let Err(err) = SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, flags) {
+        crate::log(&format!("Светофоры: не удалось разместить окно ({err})"));
+        return false;
+    }
+    GetForegroundWindow() == target && GetWindow(target, GW_HWNDPREV).ok() == Some(hwnd)
+}
+
 pub fn wants_frames() -> bool {
-    with_overlay(|overlay| overlay.pending) == Some(true)
+    with_overlay(|overlay| {
+        overlay.pending || overlay.shown.is_some_and(|shown| shown.alpha < 255)
+    }) == Some(true)
 }
 
 pub fn frame() {
-    let update = with_overlay(|overlay| {
-        replace(&mut overlay.pending, false).then(|| {
-            (
-                overlay.hwnd,
-                replace(&mut overlay.layout_dirty, false),
-                overlay.shown,
-                overlay.painted_hover,
-            )
-        })
-    })
-    .flatten();
-    let Some((hwnd, layout_dirty, shown, painted_hover)) = update else {
+    let Some((hwnd, layout_dirty, candidate, shown, hovered)) = with_overlay(|overlay| {
+        overlay.pending = false;
+        (
+            overlay.hwnd,
+            replace(&mut overlay.layout_dirty, false),
+            overlay.candidate,
+            overlay.shown,
+            overlay.hovered,
+        )
+    }) else {
         return;
     };
     unsafe {
-        let view = if layout_dirty { foreground_view() } else { shown };
-        let Some(view) = view else {
-            hide(hwnd);
-            return;
-        };
-        let moved = shown != Some(view);
-        let hovered = with_overlay(|overlay| {
-            if moved {
-                overlay.pressed = None;
-                if shown.map(|previous| previous.origin) != Some(view.origin) {
-                    overlay.hovered = false;
+        if layout_dirty {
+            let view = foreground_view();
+            if view != candidate.map(|(view, _)| view) {
+                hide(hwnd);
+                if let Some(view) = view {
+                    // Позицию меняем в текущем кадре, пока накладка скрыта.
+                    let flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER;
+                    if let Err(err) = SetWindowPos(hwnd, None, view.area.left, view.area.top, 0, 0, flags) {
+                        crate::log(&format!("Светофоры: не удалось обновить позицию окна ({err})"));
+                        return;
+                    }
+                    with_overlay(|overlay| overlay.candidate = Some((view, Instant::now())));
+                    wait_until_stable(hwnd, SETTLE_TIME);
                 }
+                return;
             }
-            overlay.hovered
-        })
-        .unwrap_or(false);
-        if painted_hover != Some(hovered) && upload(hwnd, view.origin, hovered).is_err() {
-            with_overlay(|overlay| overlay.painted_hover = None);
-            hide(hwnd);
+        }
+        let Some((view, since)) = candidate else { return };
+        if GetForegroundWindow() != view.target || IsIconic(view.target).as_bool()
+            || !IsWindowVisible(view.target).as_bool() || geometry(view.target) != Some(view.geometry)
+        {
+            restart();
             return;
         }
-        with_overlay(|overlay| overlay.painted_hover = Some(hovered));
-        if moved
-            && SetWindowPos(
-                hwnd, Some(HWND_TOPMOST), view.origin.x, view.origin.y, 0, 0,
-                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
-            )
-            .is_err()
+
+        let mut next = if let Some(shown) = shown {
+            shown
+        } else {
+            let remaining = SETTLE_TIME.saturating_sub(since.elapsed());
+            if !remaining.is_zero() {
+                wait_until_stable(hwnd, remaining);
+                return;
+            }
+            let _ = KillTimer(Some(hwnd), SETTLE_TIMER);
+            let Some(background) = caption_color(view) else {
+                hide(hwnd);
+                return;
+            };
+            if geometry(view.target) != Some(view.geometry) {
+                restart();
+                return;
+            }
+            Shown { background, started: Instant::now(), alpha: 1, hovered }
+        };
+        next.alpha = (255.0 * (next.started.elapsed().as_secs_f32() / FADE_TIME.as_secs_f32()).min(1.0))
+            .round().max(1.0) as u8;
+        next.hovered = hovered;
+        if shown.is_none_or(|shown| shown.alpha != next.alpha || shown.hovered != next.hovered) {
+            if let Err(err) = upload(hwnd, view, next) {
+                crate::log(&format!("Светофоры: не удалось обновить изображение окна ({err})"));
+                hide(hwnd);
+                return;
+            }
+        }
+        let still_current = with_overlay(|overlay| {
+            if overlay.candidate != candidate {
+                return false;
+            }
+            overlay.shown = Some(next);
+            true
+        });
+        if still_current == Some(true) && (layout_dirty || shown.is_none())
+            && !place_above(hwnd, view.target, shown.is_none())
         {
             hide(hwnd);
-            return;
         }
-        with_overlay(|overlay| overlay.shown = Some(view));
     }
 }
 
@@ -492,16 +734,23 @@ unsafe fn run_button(target: HWND, button: Button) {
     {
         return;
     }
+    restart();
     match button {
         Button::Close => crate::winlist::close(target.0 as isize),
         Button::Minimize => crate::winlist::minimize(target.0 as isize),
         Button::Zoom => {
+            if IsHungAppWindow(target).as_bool() {
+                return;
+            }
             let cmd = if IsZoomed(target).as_bool() {
                 SW_RESTORE
             } else {
                 SW_MAXIMIZE
             };
-            let _ = ShowWindowAsync(target, cmd);
+            let _ = ShowWindow(target, cmd);
+            if IsWindow(Some(target)).as_bool() {
+                let _ = SetForegroundWindow(target);
+            }
         }
     }
 }
@@ -510,7 +759,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_WAKE => {}
-        WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED | WM_THEMECHANGED => queue_frame(true),
+        WM_TIMER if wp.0 == SETTLE_TIMER => {
+            let _ = KillTimer(Some(hwnd), SETTLE_TIMER);
+            queue_frame(true);
+        }
+        WM_DPICHANGED => queue_frame(true),
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE
+        | WM_DWMCOMPOSITIONCHANGED | WM_DWMCOLORIZATIONCOLORCHANGED => restart(),
         WM_MOUSEMOVE => {
             let entered = with_overlay(|overlay| overlay.shown.is_some() && !overlay.hovered);
             if entered == Some(true) {
@@ -540,18 +795,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_LBUTTONDOWN => {
             with_overlay(|overlay| {
-                overlay.pressed = if overlay.shown.is_some() && !overlay.dragging {
-                    button_at(lp)
-                } else {
-                    None
-                };
+                if let Some((view, _)) = overlay.candidate.filter(|_| overlay.shown.is_some()) {
+                    overlay.pressed = button_at(view.buttons, lp);
+                }
             });
         }
         WM_LBUTTONUP => {
             let action = with_overlay(|overlay| {
                 let button = overlay.pressed.take()?;
-                let target = overlay.shown?.target;
-                (!overlay.dragging && button_at(lp) == Some(button)).then_some((target, button))
+                overlay.shown?;
+                let (view, _) = overlay.candidate?;
+                (button_at(view.buttons, lp) == Some(button)).then_some((view.target, button))
             })
             .flatten();
             if let Some((target, button)) = action {
@@ -578,22 +832,23 @@ unsafe fn create_overlay(hinst: HINSTANCE) -> Result<Overlay> {
     let result = (|| {
         let foreground_hook = Hook::new(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0)?;
         let hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
-            CLASS, PCWSTR::null(), WS_POPUP, 0, 0, WIDTH, DIAMETER, None, None, Some(hinst), None,
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            CLASS, PCWSTR::null(), WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst), None,
         )?;
         Ok(Overlay {
             hwnd,
             _foreground_hook: foreground_hook,
-            target_hooks: None,
+            target_hooks: Vec::new(),
             watched: HWND::default(),
             watched_thread: 0,
             dragging: false,
+            minimizing: false,
             pending: false,
             layout_dirty: false,
+            candidate: None,
             shown: None,
             hovered: false,
             pressed: None,
-            painted_hover: None,
         })
     })();
     if result.is_err() {

@@ -58,7 +58,7 @@ pub fn for_path(path: &str, size: u32) -> Option<Icon> {
         l.starts_with("::{645ff040") || l.ends_with("\\windows\\explorer.exe")
     };
     if plain {
-        return for_path_original(path, size);
+        return load_path_icon(path, size, fit_content);
     }
     mdf_runpng(path, size).or_else(|| load_path_icon(path, size, fit_dock))
 }
@@ -170,9 +170,9 @@ pub fn from_file(path: &str, size: u32) -> Option<Icon> {
     read_icon_file(path, size).and_then(|ic| fit_dock(ic, size))
 }
 
-/// Готовая картинка с исходной формой, вписанная в квадрат size.
+/// Готовая картинка, вписанная в плитку по видимым границам с исходными пропорциями.
 pub fn from_file_plain(path: &str, size: u32) -> Option<Icon> {
-    read_icon_file(path, size).and_then(|ic| fit(ic, size))
+    read_icon_file(path, size).and_then(|ic| fit_content(ic, size))
 }
 
 fn read_icon_file(path: &str, size: u32) -> Option<Icon> {
@@ -638,15 +638,11 @@ fn icon_pixel(ic: &Icon, x: u32, y: u32) -> &[u8] {
     &ic.pixels[start..start + 4]
 }
 
-/// Признаки скруглённого квадрата: почти весь холст, симметричные срезы углов
-/// и широкие стороны. Проверяем силуэт по альфе, чтобы отличить его от круга.
+/// Признаки скруглённого квадрата: симметричные срезы углов и широкие стороны.
+/// Проверяем силуэт по альфе, чтобы отличить его от круга.
 fn already_rounded_square(ic: &Icon, (l, t, r, b): IconBounds) -> bool {
     let (w, h) = ((r - l) as f32, (b - t) as f32);
-    let side = ic.w as f32;
-    if w.min(h) < side * 0.84 || (w - h).abs() > side * 0.06
-        || (l as f32 + w / 2.0 - side / 2.0).abs() > side * 0.06
-        || (t as f32 + h / 2.0 - side / 2.0).abs() > side * 0.06
-    {
+    if w.min(h) < 8.0 || (w - h).abs() > w.max(h) * 0.06 {
         return false;
     }
     let solid = |x: f32, y: f32| {
@@ -750,6 +746,15 @@ fn crop_icon(ic: &Icon, (l, t, r, b): IconBounds) -> Icon {
     Icon { w: r - l, h: b - t, pixels }
 }
 
+fn crop_content(ic: &Icon) -> Option<Icon> {
+    let bounds = content_box(ic)?;
+    (bounds != (0, 0, ic.w, ic.h)).then(|| crop_icon(ic, bounds))
+}
+
+fn fit_content(ic: Icon, size: u32) -> Option<Icon> {
+    fit(crop_content(&ic).unwrap_or(ic), size)
+}
+
 /// Рисуем непрозрачный фон и накладываем по центру изображение в premultiplied BGRA.
 fn draw_centered(ic: &mut Icon, art: &Icon, background: impl Fn(u32) -> [u8; 3]) {
     for (y, row) in ic.pixels.chunks_exact_mut(ic.w as usize * 4).enumerate() {
@@ -807,7 +812,7 @@ fn mask_squircle(ic: &mut Icon) {
 }
 
 fn fit_dock(ic: Icon, size: u32) -> Option<Icon> {
-    // Для классификации нужны исходные поля. Обычный finish обрезает их через unbox.
+    // Для классификации нужны исходные поля.
     fit(ic, size).map(dock_shape)
 }
 
@@ -817,7 +822,7 @@ fn dock_shape(mut ic: Icon) -> Icon {
         return ic;
     }
     match classify_icon(&ic) {
-        IconShape::Rounded => return ic,
+        IconShape::Rounded => return crop_content(&ic).and_then(|cut| fit(cut, side)).unwrap_or(ic),
         IconShape::Square => {}
         IconShape::ExtendEdges { bounds, color } => {
             let art = crop_icon(&ic, bounds);
@@ -1453,7 +1458,7 @@ pub fn from_resource(file: &str, index: i32, size: u32) -> Option<Icon> {
         return None;
     }
     // родной кадр из ресурсов: самый крупный, уменьшаем сами (без растяжения средствами GDI)
-    if let Some(ic) = res_icon(file, index).and_then(|ic| finish(ic, size)) {
+    if let Some(ic) = res_icon(file, index).and_then(|ic| fit_content(ic, size)) {
         return Some(ic);
     }
     let w = wide(file);
@@ -1471,7 +1476,7 @@ pub fn from_resource(file: &str, index: i32, size: u32) -> Option<Icon> {
         }
         let ic = hicon_to_icon(large);
         let _ = DestroyIcon(large);
-        finish(ic?, size)
+        fit_content(ic?, size)
     }
 }
 
@@ -1774,13 +1779,16 @@ mod tests {
 
     #[test]
     fn dock_preserves_rounded_squares() {
+        init();
         let square = synthetic_icon(96, |x, y| {
             let dx = x.abs_diff(47).saturating_sub(26);
             let dy = y.abs_diff(47).saturating_sub(26);
             if dx * dx + dy * dy <= 18 * 18 { [40, 80, 160, 255] } else { [0; 4] }
         });
         assert_eq!(classify_icon(&square), IconShape::Rounded);
-        assert_eq!(dock_shape(square.clone()).pixels, square.pixels);
+        let normalized = dock_shape(square);
+        assert_eq!(content_box(&normalized), Some((0, 0, 96, 96)));
+        assert_eq!(icon_pixel(&normalized, 0, 0), &[0; 4]);
 
         let mut squircle = synthetic_icon(96, |_, _| [124, 64, 220, 255]);
         mask_squircle(&mut squircle);
@@ -1978,6 +1986,7 @@ mod tests {
         assert_eq!(ic.pixels[3], 0, "угол прозрачный");
         let plain = from_file_plain(&png.to_string_lossy(), 64).expect("исходный png");
         assert_eq!(ic.pixels, plain.pixels);
+        assert_eq!(content_box(&ic), Some((0, 0, 64, 64)));
         assert_eq!(icon_pixel(&ic, 8, 4)[3], 0);
         let automatic = from_file(&png.to_string_lossy(), 64).expect("автоматическое оформление");
         assert_eq!(icon_pixel(&automatic, 8, 4)[3], 255);

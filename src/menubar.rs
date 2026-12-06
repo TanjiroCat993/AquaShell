@@ -6,7 +6,7 @@
 //! В покое кадров нет: рисуем только при вводе, пружинах, новом фоне или смене содержимого.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,6 +16,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -42,6 +43,7 @@ const WM_APP_FG: u32 = 0x8000 + 40;
 const WM_APP_UIA: u32 = 0x8000 + 41;
 const WM_APPBAR_CB: u32 = 0x8000 + 42;
 const WM_APP_RELOAD: u32 = 0x8000 + 43;
+const WM_APP_WINDOW_MOVED: u32 = 0x8000 + 44;
 const WM_MOUSELEAVE_: u32 = 0x02A3;
 
 const T_CLOCK: usize = 1;
@@ -98,6 +100,12 @@ struct Slot {
     kind: Kind,
     l: f32,
     r: f32,
+}
+
+struct PillFade {
+    left: f32,
+    right: f32,
+    opacity: Spring,
 }
 
 /// Откуда меню программы.
@@ -272,6 +280,7 @@ struct Bar {
     hover: Option<Kind>,
     pressed: Option<Kind>,
     pill: Option<Kind>,
+    fading_pill: Option<PillFade>,
     hl_l: Spring,
     hl_r: Spring,
     hl_a: Spring,
@@ -292,7 +301,7 @@ struct Bars {
     bars: Vec<Bar>,
     sh: Shared,
     hook: HWINEVENTHOOK,
-    /// конец перемещения окна и сворачивание/разворачивание (окно могло уйти с монитора)
+    /// перемещение, изменение размеров и состояния окон
     move_hooks: Vec<HWINEVENTHOOK>,
     audio: Option<crate::audio::Audio>,
     uia: Option<Uia>,
@@ -306,6 +315,7 @@ struct Bars {
 enum Deferred {
     Show(HWND, SHOW_WINDOW_CMD),
     Pos(HWND, RECT),
+    MoveApp(HWND, i32, i32),
     RaiseIslands,
     Menu { owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32, opts: menu::Opts },
     CCenter(crate::ccenter::Kind, i32, i32),
@@ -325,6 +335,7 @@ thread_local! {
     static DEFER: RefCell<Vec<Deferred>> = const { RefCell::new(Vec::new()) };
     static CLASS_OK: Cell<bool> = const { Cell::new(false) };
     static NOTIFY: Cell<isize> = const { Cell::new(0) };
+    static MOVED_WINDOWS: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
     /// окна, чьи имена сейчас в строках (окно, его монитор): закрытие, скрытие или переезд на другой
     /// монитор будит on_foreground
     static TARGETS: RefCell<Vec<(isize, isize)>> = const { RefCell::new(Vec::new()) };
@@ -359,6 +370,9 @@ fn run_deferred_inner() {
                     }
                     Deferred::Pos(h, rc) => {
                         let _ = SetWindowPos(h, Some(HWND_TOPMOST), rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOACTIVATE);
+                    }
+                    Deferred::MoveApp(h, x, y) => {
+                        let _ = SetWindowPos(h, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
                     }
                     Deferred::RaiseIslands => raise_islands(),
                     Deferred::Menu { owner, x, y, items, scale, opts } => menu::show_ex(owner, x, y, items, scale, opts),
@@ -908,6 +922,44 @@ fn cloaked(h: HWND) -> bool {
     }
 }
 
+fn frame_bounds(h: HWND, fallback: RECT) -> RECT {
+    let mut frame = RECT::default();
+    let r = unsafe { DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut frame as *mut RECT).cast(), std::mem::size_of::<RECT>() as u32) };
+    if r.is_ok() && frame.right > frame.left && frame.bottom > frame.top {
+        frame
+    } else {
+        fallback
+    }
+}
+
+fn covers_monitor(frame: RECT, mon: RECT) -> bool {
+    frame.left <= mon.left && frame.top <= mon.top && frame.right >= mon.right && frame.bottom >= mon.bottom
+}
+
+/// Границы полноэкранного окна без невидимой рамки DWM.
+fn fullscreen_foreground() -> Option<RECT> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if !alive(fg.0 as isize) || IsIconic(fg).as_bool() || pid_of(fg) == GetCurrentProcessId() {
+            return None;
+        }
+        let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+        let ex = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
+        if style & WS_CAPTION.0 == WS_CAPTION.0 || (style & WS_THICKFRAME.0 != 0 && IsZoomed(fg).as_bool())
+            || ex & WS_EX_TRANSPARENT.0 != 0
+        {
+            return None;
+        }
+        let cls = class_of(fg);
+        if is_desktop_class(&cls) || is_shell_overlay(fg, &cls) || cloaked(fg) || !winlist::is_on_current_desktop(fg) {
+            return None;
+        }
+        let mut raw = RECT::default();
+        GetWindowRect(fg, &mut raw).ok()?;
+        Some(frame_bounds(fg, raw))
+    }
+}
+
 /// Окно программы, которое может стоять в строке: видимое, не свёрнутое, не служебное.
 fn is_app_window(h: HWND, own: u32) -> bool {
     unsafe {
@@ -962,7 +1014,34 @@ fn on_monitor(h: isize, hmon: isize) -> bool {
         && !cloaked(hwnd) && winlist::is_on_current_desktop(hwnd)
 }
 
+unsafe fn queue_window_move(h: HWND) {
+    let n = NOTIFY.with(Cell::get);
+    if n == 0 || h.0.is_null() || GetAncestor(h, GA_ROOT) != h {
+        return;
+    }
+    if pid_of(h) == GetCurrentProcessId() && shell_app(&class_of(h)).is_none() {
+        return;
+    }
+    MOVED_WINDOWS.with(|pending| {
+        let Ok(mut pending) = pending.try_borrow_mut() else { return };
+        let wake = pending.is_empty();
+        pending.insert(h.0 as isize);
+        if wake && PostMessageW(Some(HWND(n as *mut _)), WM_APP_WINDOW_MOVED, WPARAM(0), LPARAM(0)).is_err() {
+            pending.clear();
+        }
+    });
+}
+
+unsafe extern "system" fn on_window_location(_hook: HWINEVENTHOOK, _event: u32, h: HWND, obj: i32, child: i32, _thread: u32, _time: u32) {
+    if obj == OBJID_WINDOW.0 && child == CHILDID_SELF as i32 {
+        queue_window_move(h);
+    }
+}
+
 unsafe extern "system" fn on_fg_event(_hook: HWINEVENTHOOK, event: u32, h: HWND, obj: i32, child: i32, _thread: u32, _time: u32) {
+    if event == EVENT_SYSTEM_MOVESIZEEND {
+        queue_window_move(h);
+    }
     if matches!(event, EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED)
         && (h.0.is_null() || obj != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 || GetAncestor(h, GA_ROOT) != h)
     {
@@ -1249,7 +1328,7 @@ pub fn start(hinst: HINSTANCE) {
     }
     // строка каждого монитора показывает программу своего экрана: окно перетащили, свернули или развернули
     // без смены активного (редкие события, без отправки в чужие процессы)
-    let move_hooks: Vec<HWINEVENTHOOK> = unsafe {
+    let mut move_hooks: Vec<HWINEVENTHOOK> = unsafe {
         [
             (EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH),
             (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
@@ -1261,12 +1340,21 @@ pub fn start(hinst: HINSTANCE) {
             .filter(|h| !h.0.is_null())
             .collect()
     };
+    let location = unsafe {
+        SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, None, Some(on_window_location), 0, 0, WINEVENT_OUTOFCONTEXT)
+    };
+    if location.0.is_null() {
+        crate::log("строка меню: хук изменения геометрии окна не поставился");
+    } else {
+        move_hooks.push(location);
+    }
     let audio = crate::audio::Audio::new(notify);
     sh.vol = audio.volume();
     let uia = Uia::start(notify);
     let tc = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     TASKBAR_MSG.with(|c| c.set(tc));
     let mut all = Bars { bars, sh, hook, move_hooks, audio: Some(audio), uia, open: None, popup_click: None, taskbar_created: tc };
+    all.update_fullscreen();
     all.on_foreground();
     all.update_lang();
     for b in all.bars.iter_mut() {
@@ -1303,6 +1391,15 @@ pub fn wants_frames() -> bool {
     }).unwrap_or(false)
 }
 
+/// Обновить видимость строки и вернуть те же границы для чёлки.
+pub(crate) fn sync_fullscreen() -> Option<RECT> {
+    let fullscreen = fullscreen_foreground();
+    if with_bars(|bars| bars.set_fullscreen(fullscreen)).is_some() {
+        run_deferred();
+    }
+    fullscreen
+}
+
 pub fn frame() {
     with_bars(|all| {
         all.sync_island_gaps();
@@ -1321,6 +1418,7 @@ pub fn shutdown() {
     let taken = BARS.with(|b| b.try_borrow_mut().ok().and_then(|mut g| g.take()));
     if let Some(all) = taken {
         NOTIFY.with(|c| c.set(0));
+        MOVED_WINDOWS.with(|pending| pending.borrow_mut().clear());
         watch_targets(&[]);
         unsafe {
             if !all.hook.0.is_null() {
@@ -1427,7 +1525,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         run_deferred();
         return LRESULT(0);
     }
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| with_bars(|b| b.on_message(hwnd, msg, wp, lp)).flatten()));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if matches!(msg, WM_APP_FG | WM_APP_DESKTOP_SWITCH) {
+            // Спрятать строку до чтения меню нового приложения.
+            sync_fullscreen();
+        }
+        with_bars(|b| b.on_message(hwnd, msg, wp, lp)).flatten()
+    }));
     run_deferred();
     match r {
         Ok(Some(res)) => res,
@@ -1547,7 +1651,6 @@ impl Bars {
             } else {
                 tops.get_or_insert_with(|| top_windows(&hmons))[i].unwrap_or_default()
             };
-            self.check_fullscreen(i, want);
             if self.bars[i].app.fg == want.0 as isize {
                 continue;
             }
@@ -1688,23 +1791,16 @@ impl Bars {
         }
     }
 
-    fn check_fullscreen(&mut self, i: usize, fg: HWND) {
-        let b = &mut self.bars[i];
-        let mut full = false;
-        unsafe {
-            if !fg.0.is_null() {
-                let cls = class_of(fg);
-                let style = GetWindowLongW(fg, GWL_STYLE) as u32;
-                let captioned = style & WS_CAPTION.0 == WS_CAPTION.0;
-                let own_app = shell_app(&cls).is_some() && pid_of(fg) == GetCurrentProcessId();
-                let here = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST).0 as isize == b.hmon;
-                let mut rc = RECT::default();
-                if here && !is_desktop_class(&cls) && !captioned && !own_app && GetWindowRect(fg, &mut rc).is_ok() {
-                    full = rc.left <= b.mon.left && rc.top <= b.mon.top && rc.right >= b.mon.right && rc.bottom >= b.mon.bottom;
-                }
+    fn update_fullscreen(&mut self) {
+        self.set_fullscreen(fullscreen_foreground());
+    }
+
+    fn set_fullscreen(&mut self, fullscreen: Option<RECT>) {
+        for b in &mut self.bars {
+            let full = fullscreen.is_some_and(|frame| covers_monitor(frame, b.mon));
+            if full == b.hidden {
+                continue;
             }
-        }
-        if full != b.hidden {
             b.hidden = full;
             if let Some(bd) = &b.backdrop {
                 bd.set_fps(1);
@@ -1714,6 +1810,57 @@ impl Bars {
             if !full {
                 defer(Deferred::RaiseIslands);
             }
+        }
+    }
+
+    fn keep_windows_below_bar(&mut self) {
+        let moved = MOVED_WINDOWS.with(|pending| std::mem::take(&mut *pending.borrow_mut()));
+        let fg = unsafe { GetForegroundWindow() };
+        if moved.contains(&(fg.0 as isize)) || moved.contains(&(unsafe { GetAncestor(fg, GA_ROOT) }.0 as isize)) {
+            self.update_fullscreen();
+        }
+        for key in moved {
+            self.keep_window_below_bar(HWND(key as *mut _));
+        }
+    }
+
+    fn keep_window_below_bar(&self, h: HWND) {
+        unsafe {
+            if GetAncestor(h, GA_ROOT) != h || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || IsZoomed(h).as_bool() {
+                return;
+            }
+            let hmon = MonitorFromWindow(h, MONITOR_DEFAULTTONULL).0 as isize;
+            let Some(bar) = self.bars.iter().find(|b| b.hmon == hmon) else { return };
+            let mut raw = RECT::default();
+            let mut strip = RECT::default();
+            if GetWindowRect(h, &mut raw).is_err() || GetWindowRect(bar.hwnd, &mut strip).is_err() || raw.top >= strip.bottom {
+                return;
+            }
+            let style = GetWindowLongW(h, GWL_STYLE) as u32;
+            let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+            if ex & (WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) != 0 {
+                return;
+            }
+            let captioned = style & WS_CAPTION.0 == WS_CAPTION.0;
+            if !captioned && style & WS_THICKFRAME.0 == 0
+                && (ex & WS_EX_TOOLWINDOW.0 != 0 || !GetWindow(h, GW_OWNER).unwrap_or_default().0.is_null())
+            {
+                return;
+            }
+            let cls = class_of(h);
+            if (pid_of(h) == GetCurrentProcessId() && shell_app(&cls).is_none())
+                || is_desktop_class(&cls) || is_shell_overlay(h, &cls)
+            {
+                return;
+            }
+            let frame = frame_bounds(h, raw);
+            if frame.top >= strip.bottom || (!captioned && covers_monitor(frame, bar.mon))
+                || cloaked(h) || !winlist::is_on_current_desktop(h)
+            {
+                return;
+            }
+            // SetWindowPos принимает координату с невидимой рамкой, а ограничение относится к видимой.
+            defer(Deferred::MoveApp(h, raw.left, raw.top + strip.bottom - frame.top));
         }
     }
 
@@ -1820,6 +1967,7 @@ impl Bars {
         let mut m = MB::default();
         if self.bars[bar].app.source == Source::ShellSettings {
             m.item("Свернуть", Action::Do(Cmd::Minimize));
+            m.item("Закрыть", Action::Do(Cmd::CloseWin));
             return m;
         }
         let h = self.fg_hwnd(bar);
@@ -2358,6 +2506,10 @@ impl Bars {
                 self.on_foreground();
                 Some(LRESULT(0))
             }
+            WM_APP_WINDOW_MOVED => {
+                self.keep_windows_below_bar();
+                Some(LRESULT(0))
+            }
             WM_APP_DESKTOP_SWITCH => {
                 if self.open.as_ref().is_some_and(|o| !o.ccenter) {
                     defer(Deferred::ClosePopup { ccenter: false });
@@ -2401,13 +2553,7 @@ impl Bars {
                             defer(Deferred::RaiseIslands);
                         }
                     }
-                    ABN_FULLSCREENAPP => {
-                        let fg = unsafe { GetForegroundWindow() };
-                        let root = if fg.0.is_null() { fg } else { unsafe { GetAncestor(fg, GA_ROOT) } };
-                        for i in 0..self.bars.len() {
-                            self.check_fullscreen(i, root);
-                        }
-                    }
+                    ABN_FULLSCREENAPP => self.update_fullscreen(),
                     _ => {}
                 }
                 Some(LRESULT(0))
@@ -2425,6 +2571,7 @@ impl Bars {
                 match wp.0 {
                     T_CLOCK => self.update_clock(),
                     T_SLOW => {
+                        self.update_fullscreen();
                         if self.bars.iter().any(|b| !b.hidden) {
                             self.update_lang();
                         }
@@ -2631,6 +2778,7 @@ impl Bar {
                 hover: None,
                 pressed: None,
                 pill: None,
+                fading_pill: None,
                 hl_l: Spring::apple(0.0, 0.30, 0.84),
                 hl_r: Spring::apple(0.0, 0.30, 0.84),
                 hl_a: Spring::unit(0.0, 0.18, 1.0),
@@ -2727,7 +2875,8 @@ impl Bar {
         if self.hidden {
             return false;
         }
-        self.need_frame || self.backdrop_fresh || !self.hl_l.settled() || !self.hl_r.settled() || !self.hl_a.settled() || !self.hl_p.settled()
+        self.need_frame || self.backdrop_fresh || self.fading_pill.is_some()
+            || !self.hl_l.settled() || !self.hl_r.settled() || !self.hl_a.settled() || !self.hl_p.settled()
     }
 
     // ---------------- раскладка
@@ -2800,7 +2949,7 @@ impl Bar {
             slots.push(Slot { kind: Kind::Menu(i), l: x, r: x + tw });
             x += tw;
         }
-        slots.extend(right);
+        slots.extend(right.into_iter().rev());
         self.slots = slots;
         if let Some(h) = self.hover {
             if !self.slots.iter().any(|s| s.kind == h) {
@@ -2812,8 +2961,7 @@ impl Bar {
                 self.hl_l.set(sl.l);
                 self.hl_r.set(sl.r);
             } else {
-                self.pill = None;
-                self.hl_a.set(0.0);
+                self.set_pill(None);
             }
         }
     }
@@ -2831,19 +2979,35 @@ impl Bar {
         if t == self.pill {
             return;
         }
-        match t.and_then(|k| self.slots.iter().find(|s| s.kind == k).copied()) {
-            Some(sl) => {
-                if self.pill.is_none() && self.hl_a.value < 0.05 {
-                    self.hl_l.snap(sl.l);
-                    self.hl_r.snap(sl.r);
-                } else {
+        let next = t.and_then(|k| self.slots.iter().position(|s| s.kind == k));
+        match next {
+            Some(i) => {
+                let sl = self.slots[i];
+                let slide = self.pill.and_then(|k| self.slots.iter().position(|s| s.kind == k)).is_some_and(|j| {
+                    let prev = self.slots[j];
+                    i.abs_diff(j) == 1 && sl.l.max(prev.l) - sl.r.min(prev.r) <= 3.0 * self.s
+                        && self.hl_l.value < prev.r && self.hl_r.value > prev.l
+                });
+                if slide {
                     self.hl_l.set(sl.l);
                     self.hl_r.set(sl.r);
+                } else {
+                    let alpha = self.hl_a.value.clamp(0.0, 1.0);
+                    if alpha > 0.003 {
+                        let mut opacity = Spring::unit(alpha, 0.15, 1.0);
+                        opacity.set(0.0);
+                        self.fading_pill = Some(PillFade { left: self.hl_l.value, right: self.hl_r.value, opacity });
+                    }
+                    self.hl_l.snap(sl.l);
+                    self.hl_r.snap(sl.r);
+                    self.hl_a.snap(0.0);
                 }
                 self.hl_a.set(1.0);
                 self.pill = Some(sl.kind);
             }
             None => {
+                self.hl_l.snap(self.hl_l.value);
+                self.hl_r.snap(self.hl_r.value);
                 self.hl_a.set(0.0);
                 self.pill = None;
             }
@@ -2860,6 +3024,12 @@ impl Bar {
         self.need_frame = false;
         for sp in [&mut self.hl_l, &mut self.hl_r, &mut self.hl_a, &mut self.hl_p] {
             sp.step(dt);
+        }
+        if let Some(fade) = &mut self.fading_pill {
+            fade.opacity.step(dt);
+            if fade.opacity.settled() {
+                self.fading_pill = None;
+            }
         }
         if let (Some(b), Some(gl)) = (self.backdrop.as_mut(), self.glass.as_ref()) {
             if self.backdrop_fresh {
@@ -2881,6 +3051,21 @@ impl Bar {
             self.brush.SetColor(&c);
             self.g.d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rc, radiusX: r, radiusY: r }, &self.brush);
         }
+    }
+
+    fn draw_pill(&self, left: f32, right: f32, opacity: f32, pressed: f32, opened: bool) {
+        let a = opacity.clamp(0.0, 1.0);
+        if a <= 0.003 {
+            return;
+        }
+        let s = self.s;
+        let h = self.g.h as f32;
+        let p = pressed.clamp(0.0, 1.0);
+        let inset = (3.5 + 0.6 * p) * s;
+        let l = left + 0.8 * s * p;
+        let r = right - 0.8 * s * p;
+        let alpha = (0.15 + 0.08 * p + if opened { 0.07 } else { 0.0 }) * a;
+        self.fill_rr(rect(l, inset, r.max(l + 1.0), h - inset), (h - 2.0 * inset) / 2.0, color(1.0, 1.0, 1.0, alpha));
     }
 
     fn draw_text(&self, s: &str, f: &IDWriteTextFormat, rc: D2D_RECT_F, c: D2D1_COLOR_F) {
@@ -2923,17 +3108,10 @@ impl Bar {
             let th = s.round().max(1.0);
             d.FillRectangle(&rect(0.0, h - th, w, h), &self.brush);
 
-            // подсветка пункта: мягкая пилюля на пружинах
-            let a = self.hl_a.value.clamp(0.0, 1.0);
-            if a > 0.003 {
-                let p = self.hl_p.value.clamp(0.0, 1.0);
-                let opened = open.is_some() && open == self.pill;
-                let inset = 3.5 * s + 0.6 * s * p;
-                let (l, r) = (self.hl_l.value + 0.8 * s * p, self.hl_r.value - 0.8 * s * p);
-                let alpha = (0.15 + 0.08 * p + if opened { 0.07 } else { 0.0 }) * a;
-                let rad = (h - 2.0 * inset) / 2.0;
-                self.fill_rr(rect(l, inset, r.max(l + 1.0), h - inset), rad, color(1.0, 1.0, 1.0, alpha));
+            if let Some(fade) = &self.fading_pill {
+                self.draw_pill(fade.left, fade.right, fade.opacity.value, 0.0, false);
             }
+            self.draw_pill(self.hl_l.value, self.hl_r.value, self.hl_a.value, self.hl_p.value, open.is_some() && open == self.pill);
 
             let white = color(1.0, 1.0, 1.0, 0.96);
             for sl in &self.slots {

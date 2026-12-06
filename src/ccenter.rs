@@ -30,6 +30,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Variant::*;
+use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::System::Wmi::*;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -43,6 +44,7 @@ use crate::gfx::{color, rect, Gfx};
 use crate::media::{Cmd, MediaState, WM_APP_MEDIA};
 use crate::menu::PopupOpacity;
 use crate::mixer::InlineMixer;
+use crate::settings::{glass_style, GlassStyle};
 
 /// Какую панель открыть.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -50,6 +52,16 @@ pub enum Kind {
     Volume,
     Control,
     Calendar,
+}
+
+impl Kind {
+    fn glass_style(self) -> GlassStyle {
+        glass_style(match self {
+            Kind::Volume => "sound",
+            Kind::Control => "ccenter",
+            Kind::Calendar => "calendar",
+        })
+    }
 }
 
 const CLASS: PCWSTR = w!("AquaShellControlCenter");
@@ -66,7 +78,7 @@ pub(crate) const MARGIN: f32 = 6.0;
 pub(crate) const RADIUS: f32 = 14.0;
 pub(crate) const HOVER_RESPONSE: f32 = 0.15;
 /// кадров захвата фона в секунду, пока панель открыта
-pub(crate) const IDLE_FPS: u32 = 4;
+const BACKDROP_FPS: u32 = 30;
 /// отступ панели от низа строки меню и от края монитора
 const GAP: f32 = 6.0;
 /// повторный open того же вида сразу после закрытия потерей фокуса: это тот же клик по значку
@@ -107,6 +119,7 @@ const K_GRID_X: f32 = 16.0;
 const K_GRID_Y: f32 = 105.0;
 const K_CELL_W: f32 = (KW - 32.0) / 7.0;
 const K_CELL_H: f32 = 32.0;
+const K_DAYS: usize = 42;
 const KH: f32 = K_GRID_Y + 6.0 * K_CELL_H + 10.0;
 
 const MONTHS_NOM: [&str; 12] = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"];
@@ -150,6 +163,7 @@ enum Hit {
     MonthPrev,
     MonthNext,
     Today,
+    Day(usize),
     /// Строка «Громкость программ»: раскрывает микшер.
     Mixer,
     AppVolume(usize),
@@ -158,7 +172,7 @@ enum Hit {
     Device(usize),
 }
 
-const N_HIT: usize = 14 + MAX_DISP + MAX_DEV + MIX_ROWS;
+const N_HIT: usize = 14 + MAX_DISP + MAX_DEV + MIX_ROWS + K_DAYS;
 
 impl Hit {
     fn idx(self) -> usize {
@@ -180,6 +194,7 @@ impl Hit {
             Hit::Bright(i) => 14 + i.min(MAX_DISP - 1),
             Hit::Device(i) => 14 + MAX_DISP + i.min(MAX_DEV - 1),
             Hit::AppVolume(i) => 14 + MAX_DISP + MAX_DEV + i,
+            Hit::Day(i) => 14 + MAX_DISP + MAX_DEV + MIX_ROWS + i,
         }
     }
 
@@ -411,6 +426,9 @@ impl AudioCtl {
                 Ok((ep, cb, id)) => {
                     let v = ep.GetMasterVolumeLevelScalar().unwrap_or(0.0);
                     let m = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                    if self.default_id != id {
+                        TARGET.with(|t| t.set(None));
+                    }
                     LEVEL.store(encode_level(v, m), Ordering::Release);
                     HAS_OUTPUT.store(true, Ordering::Release);
                     self.ep = Some(ep);
@@ -418,6 +436,7 @@ impl AudioCtl {
                     self.default_id = id;
                 }
                 Err(_) => {
+                    TARGET.with(|t| t.set(None));
                     HAS_OUTPUT.store(false, Ordering::Release);
                     LEVEL.store(0, Ordering::Release);
                     self.default_id.clear();
@@ -498,10 +517,14 @@ fn with_audio<R>(f: impl FnOnce(&mut AudioCtl) -> R) -> Option<R> {
 /// Громкость устройства вывода по умолчанию 0..1 и mute (для значка в полосе).
 pub fn volume() -> (f32, bool) {
     with_audio(|_| ());
-    if !HAS_OUTPUT.load(Ordering::Acquire) {
+    if !has_output() {
         return (0.0, false);
     }
     decode_level(LEVEL.load(Ordering::Acquire))
+}
+
+pub(crate) fn has_output() -> bool {
+    HAS_OUTPUT.load(Ordering::Acquire)
 }
 
 /// Пока человек крутит или тянет, новая громкость считается от нашего последнего значения,
@@ -525,20 +548,22 @@ pub(crate) fn local_volume() -> (f32, bool) {
 
 pub(crate) fn set_volume(v: f32, unmute: bool) {
     let v = v.clamp(0.0, 1.0);
-    TARGET.with(|t| t.set(Some((v, Instant::now()))));
-    with_audio(|a| unsafe {
-        if let Some(ep) = &a.ep {
-            let _ = ep.SetMasterVolumeLevelScalar(v, &AQUA_CTX);
-            let (_, m) = decode_level(LEVEL.load(Ordering::Acquire));
-            let mute = if unmute && m && v > 0.0 {
-                let _ = ep.SetMute(false, &AQUA_CTX);
-                false
-            } else {
-                m
-            };
-            LEVEL.store(encode_level(v, mute), Ordering::Release);
+    let audible_change = with_audio(|a| unsafe {
+        let Some(ep) = &a.ep else { return false };
+        let old = LEVEL.load(Ordering::Acquire);
+        let (_, muted) = decode_level(old);
+        if ep.SetMasterVolumeLevelScalar(v, &AQUA_CTX).is_err() {
+            return false;
         }
-    });
+        let mute = muted && !(unmute && v > 0.0 && ep.SetMute(false, &AQUA_CTX).is_ok());
+        let level = encode_level(v, mute);
+        LEVEL.store(level, Ordering::Release);
+        TARGET.with(|t| t.set(Some((v, Instant::now()))));
+        !mute && v > 0.0 && old != level
+    }).unwrap_or(false);
+    if audible_change {
+        crate::sound::volume_tick_request();
+    }
 }
 
 pub(crate) fn set_mute(m: bool) {
@@ -557,7 +582,6 @@ pub fn volume_nudge(delta: i32) {
     let nv = ((v * 100.0).round() + delta as f32).clamp(0.0, 100.0) / 100.0;
     set_volume(nv, delta > 0);
     crate::mixer::post_audio();
-    crate::sound::volume_tick_request();
 }
 
 /// Колесо над значком звука или ползунком: delta из WM_MOUSEWHEEL как есть (120 за щелчок = 2%).
@@ -648,8 +672,9 @@ pub(crate) fn volume_glyph(v: f32, muted: bool) -> u16 {
 #[allow(dead_code)]
 const R_UNKNOWN: u32 = 0;
 const R_NONE: u32 = 1;
-const R_OFF: u32 = 2;
-const R_ON: u32 = 3;
+const R_PRESENT: u32 = 2;
+const R_OFF: u32 = 3;
+const R_ON: u32 = 4;
 
 /// состояние Wi-Fi в младшем байте, Bluetooth во втором
 static RADIOS: AtomicU32 = AtomicU32::new(0);
@@ -661,26 +686,25 @@ fn radios() -> (u32, u32) {
 }
 
 /// Прочитать состояние радио (Windows.Devices.Radios). Блокирует: только в фоновом потоке или в тесте.
-fn probe_radios() -> (u32, u32) {
+fn probe_radios() -> Result<(u32, u32)> {
     use windows::Devices::Radios::{Radio, RadioKind, RadioState};
     let (mut wifi, mut bt) = (R_NONE, R_NONE);
-    let r = (|| -> Result<()> {
-        let list = Radio::GetRadiosAsync()?.join()?;
-        for i in 0..list.Size()? {
-            let r = list.GetAt(i)?;
-            let on = if r.State()? == RadioState::On { R_ON } else { R_OFF };
-            match r.Kind()? {
-                RadioKind::WiFi => wifi = wifi.max(on),
-                RadioKind::Bluetooth => bt = bt.max(on),
-                _ => {}
-            }
-        }
-        Ok(())
-    })();
-    if let Err(e) = r {
-        crate::log(&format!("ccenter: радио не прочитались: {e}"));
+    let list = Radio::GetRadiosAsync()?.join()?;
+    for i in 0..list.Size()? {
+        let radio = list.GetAt(i)?;
+        let state = match radio.Kind()? {
+            RadioKind::WiFi => &mut wifi,
+            RadioKind::Bluetooth => &mut bt,
+            _ => continue,
+        };
+        let next = match radio.State() {
+            Ok(RadioState::On) => R_ON,
+            Ok(RadioState::Off | RadioState::Disabled) => R_OFF,
+            _ => R_PRESENT,
+        };
+        *state = (*state).max(next);
     }
-    (wifi, bt)
+    Ok((wifi, bt))
 }
 
 fn start_radio_probe() {
@@ -688,14 +712,17 @@ fn start_radio_probe() {
         return;
     }
     let spawned = std::thread::Builder::new().name("cc-radios".into()).spawn(|| {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let result = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.and_then(|()| {
+            let result = probe_radios();
+            unsafe { RoUninitialize() };
+            result
+        });
+        match result {
+            Ok((w, b)) => RADIOS.store(w | (b << 8), Ordering::Release),
+            Err(e) => crate::log(&format!("ccenter: радио не прочитались: {e}")),
         }
-        let (w, b) = probe_radios();
-        RADIOS.store(w | (b << 8), Ordering::Release);
         RADIO_BUSY.store(false, Ordering::Release);
         post_panel(WM_CC_REFRESH);
-        unsafe { CoUninitialize() };
     });
     if spawned.is_err() {
         RADIO_BUSY.store(false, Ordering::Release);
@@ -1272,12 +1299,12 @@ fn weekday_mon0(y: i32, m: i32, d: i32) -> i32 {
 }
 
 /// Сетка месяца 6 x 7 с понедельника: (число, свой ли месяц).
-fn month_grid(y: i32, m: i32) -> [(i32, bool); 42] {
+fn month_grid(y: i32, m: i32) -> [(i32, bool); K_DAYS] {
     let first = weekday_mon0(y, m, 1);
     let dim = days_in_month(y, m);
     let (py, pm) = if m == 1 { (y - 1, 12) } else { (y, m - 1) };
     let pdim = days_in_month(py, pm);
-    let mut out = [(0, false); 42];
+    let mut out = [(0, false); K_DAYS];
     for (i, cell) in out.iter_mut().enumerate() {
         let d = i as i32 - first + 1;
         *cell = if d < 1 {
@@ -1289,6 +1316,13 @@ fn month_grid(y: i32, m: i32) -> [(i32, bool); 42] {
         };
     }
     out
+}
+
+fn day_cell(i: usize) -> D2D_RECT_F {
+    let col = i % 7;
+    let x = K_GRID_X + col as f32 * K_CELL_W;
+    let y = K_GRID_Y + (i / 7) as f32 * K_CELL_H;
+    rect(x, y, K_GRID_X + (col + 1) as f32 * K_CELL_W, y + K_CELL_H)
 }
 
 fn add_month(y: i32, m: i32, delta: i32) -> (i32, i32) {
@@ -1327,9 +1361,9 @@ struct CtrlLayout {
     h: f32,
 }
 
-/// Есть ли адаптер (состояние радио известно и это не «нет адаптера»).
+/// Есть ли адаптер, в том числе когда включённость радио прочитать не удалось.
 fn radio_present(state: u32) -> bool {
-    state == R_OFF || state == R_ON
+    matches!(state, R_OFF | R_ON | R_PRESENT)
 }
 
 fn ctrl_layout(wifi: bool, bt: bool, ndisp: usize) -> CtrlLayout {
@@ -1475,9 +1509,11 @@ fn zones(kind: Kind, ndev: usize, lay: &CtrlLayout) -> Vec<(Hit, D2D_RECT_F)> {
             }
         }
         Kind::Calendar => {
+            z.reserve(K_DAYS + 3);
             z.push((Hit::Today, K_TODAY));
             z.push((Hit::MonthPrev, K_PREV));
             z.push((Hit::MonthNext, K_NEXT));
+            z.extend((0..K_DAYS).map(|i| (Hit::Day(i), day_cell(i))));
         }
     }
     z
@@ -1541,11 +1577,11 @@ pub(crate) struct Fonts {
 
 pub(crate) struct Res {
     pub(crate) g: Gfx,
+    style: GlassStyle,
     pub(crate) glass: Option<DockGlass>,
     pub(crate) backdrop: Option<Backdrop>,
     pub(crate) brush: ID2D1SolidColorBrush,
     pub(crate) rim: ID2D1LinearGradientBrush,
-    surface: ID2D1LinearGradientBrush,
     fade: Option<PopupOpacity>,
     pub(crate) f: Fonts,
     /// обложка трека: (поколение, кисть с картинкой 112x112)
@@ -1554,7 +1590,7 @@ pub(crate) struct Res {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Bg {
-    /// снимок экрана до показа окна, живой захват позже
+    /// снимок экрана до показа окна, пока нет живого кадра
     Screen,
     /// обои (режим «видно на скриншотах», тесты)
     Wallpaper,
@@ -1594,40 +1630,9 @@ pub(crate) fn window_rect(hwnd: HWND) -> RECT {
 
 impl Res {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(hwnd: HWND, w: i32, h: i32, hmon: HMONITOR, mon: RECT, bg: Bg) -> Result<Res> {
+    pub(crate) fn new(hwnd: HWND, w: i32, h: i32, hmon: HMONITOR, mon: RECT, bg: Bg, style: GlassStyle) -> Result<Res> {
         let g = Gfx::new(hwnd, w as u32, h as u32)?;
         let fade = PopupOpacity::new(&g);
-        let glass = match DockGlass::new(&g) {
-            Ok(gl) => Some(gl),
-            Err(e) => {
-                crate::log(&format!("ccenter: стекло недоступно, рисую простую панель: {e}"));
-                None
-            }
-        };
-        let mut backdrop = None;
-        if let Some(gl) = &glass {
-            let wr = window_rect(hwnd);
-            match bg {
-                Bg::Screen => {
-                    if !gl.backdrop_from_screen(&g, wr.left, wr.top) {
-                        gl.backdrop_from_wallpaper(&g, mon, wr);
-                    }
-                }
-                Bg::Wallpaper => {
-                    gl.backdrop_from_wallpaper(&g, mon, wr);
-                }
-                Bg::Live => {
-                    gl.backdrop_from_wallpaper(&g, mon, wr);
-                    match Backdrop::start(&g, hmon, mon, hwnd) {
-                        Ok(b) => {
-                            b.set_fps(IDLE_FPS);
-                            backdrop = Some(b);
-                        }
-                        Err(e) => crate::log(&format!("ccenter: захват фона не работает: {e}")),
-                    }
-                }
-            }
-        }
         let d = &g.d2d;
         let brush = unsafe { d.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 1.0), None)? };
         let gradient = |stops: &[D2D1_GRADIENT_STOP]| unsafe {
@@ -1639,12 +1644,6 @@ impl Res {
             D2D1_GRADIENT_STOP { position: 0.0, color: white(0.24) },
             D2D1_GRADIENT_STOP { position: 0.5, color: white(0.07) },
             D2D1_GRADIENT_STOP { position: 1.0, color: white(0.04) },
-        ])?;
-        let surface = gradient(&[
-            D2D1_GRADIENT_STOP { position: 0.0, color: color(0.86, 0.92, 1.0, 0.11) },
-            D2D1_GRADIENT_STOP { position: 0.28, color: color(0.86, 0.92, 1.0, 0.0) },
-            D2D1_GRADIENT_STOP { position: 0.65, color: color(0.02, 0.03, 0.06, 0.0) },
-            D2D1_GRADIENT_STOP { position: 1.0, color: color(0.02, 0.03, 0.06, 0.20) },
         ])?;
         let dw = &g.dwrite;
         let text = w!("Segoe UI Variable Text");
@@ -1667,7 +1666,53 @@ impl Res {
             icon_l: text_format(dw, icons, DWRITE_FONT_WEIGHT_NORMAL, 16.0, center)?,
             icon_s: text_format(dw, icons, DWRITE_FONT_WEIGHT_NORMAL, 12.0, center)?,
         };
-        Ok(Res { g, glass, backdrop, brush, rim, surface, fade, f, cover: None })
+        let mut res = Res {
+            g, style: GlassStyle::Plain, glass: None, backdrop: None,
+            brush, rim, fade, f, cover: None,
+        };
+        // При открытии захват готовится до показа окна и отсчёта анимации.
+        res.set_style(style, hwnd, hmon, mon, bg);
+        Ok(res)
+    }
+
+    pub(crate) fn set_style(&mut self, style: GlassStyle, hwnd: HWND, hmon: HMONITOR, mon: RECT, bg: Bg) -> bool {
+        if style == self.style {
+            return false;
+        }
+        self.style = style;
+        if style == GlassStyle::Plain {
+            if let Some(backdrop) = self.backdrop.take() {
+                backdrop.stop();
+            }
+            self.glass = None;
+        } else if self.glass.is_none() {
+            match DockGlass::new(&self.g) {
+                Ok(gl) => {
+                    let wr = window_rect(hwnd);
+                    if bg != Bg::Screen || !gl.backdrop_from_screen(&self.g, wr.left, wr.top) {
+                        gl.backdrop_from_wallpaper(&self.g, mon, wr);
+                    }
+                    self.glass = Some(gl);
+                    if bg != Bg::Wallpaper {
+                        match Backdrop::start(&self.g, hmon, mon, hwnd) {
+                            Ok(b) => {
+                                b.set_fps(BACKDROP_FPS);
+                                self.backdrop = Some(b);
+                            }
+                            Err(e) => crate::log(&format!("панель: захват фона недоступен: {e}")),
+                        }
+                    }
+                }
+                Err(e) => crate::log(&format!("панель: стекло недоступно: {e}")),
+            }
+        }
+        true
+    }
+
+    pub(crate) fn pull_backdrop(&mut self, hwnd: HWND) -> bool {
+        let (Some(b), Some(gl)) = (&mut self.backdrop, &self.glass) else { return false };
+        let wr = window_rect(hwnd);
+        b.pull(&self.g, gl, wr.left, wr.top)
     }
 
     pub(crate) fn color(&self, c: D2D1_COLOR_F) -> &ID2D1SolidColorBrush {
@@ -1791,6 +1836,11 @@ pub(crate) fn retune(sp: &Spring, response: f32, damping: f32, target: f32) -> S
     n
 }
 
+pub(crate) fn panel_frame_dt(last: Option<Instant>, now: Instant) -> f32 {
+    // После покоя начинаем с текущей позиции. Длинная задержка UI не превращается в скачок.
+    now.saturating_duration_since(last.unwrap_or(now)).as_secs_f32().min(0.033)
+}
+
 pub(crate) fn pct(v: f32) -> String {
     format!("{}%", (v.clamp(0.0, 1.0) * 100.0).round() as i32)
 }
@@ -1818,7 +1868,7 @@ impl PanelView {
     }
 }
 
-/// Кадр стеклянной панели: стекло DockGlass, тонировка и кромка, потом содержимое body(res, lw)
+/// Кадр панели: DockGlass или тёмная подложка, затем содержимое body(res, lw)
 /// в логических координатах (lw: один физический пиксель). false: отрисовка сломалась.
 pub(crate) fn render_panel(res: &Res, v: &PanelView, present: bool, body: impl FnOnce(&Res, f32)) -> bool {
     let s = v.s;
@@ -1838,7 +1888,7 @@ pub(crate) fn render_panel(res: &Res, v: &PanelView, present: bool, body: impl F
             panel_center: [ox + v.pw / 2.0 * sk, oy + v.ph / 2.0 * sk],
             panel_half: [v.pw / 2.0 * sk, v.ph / 2.0 * sk],
             radius: RADIUS * sk,
-            liquid: hover,
+            liquid: 0.82 + 0.18 * hover,
             time: 0.0,
             dpi: s,
             // Блик остаётся на кромке и меняет яркость вместе с материалом.
@@ -1846,7 +1896,7 @@ pub(crate) fn render_panel(res: &Res, v: &PanelView, present: bool, body: impl F
             opacity: op,
             ..Default::default()
         };
-        gl.draw_panel(&res.g, &p);
+        gl.draw_popup(&res.g, &p, res.style, 1.0);
     }
     let d = &res.g.d2d;
     let r = unsafe {
@@ -1870,15 +1920,9 @@ pub(crate) fn render_panel(res: &Res, v: &PanelView, present: bool, body: impl F
             let lw = 1.0 / sk.max(0.1);
             let panel = rect(0.0, 0.0, v.pw, v.ph);
             if res.glass.is_none() {
-                res.fill_rr(panel, RADIUS, color(0.08, 0.08, 0.10, 0.95));
+                res.fill_rr(panel, RADIUS, color(0.11, 0.11, 0.12, 0.96));
+                res.rim_rr(panel, RADIUS, 0.5, lw);
             }
-            let inset = inflate(panel, -lw, -lw);
-            let radius = (RADIUS - lw).max(0.0);
-            let surface = D2D1_ROUNDED_RECT { rect: inset, radiusX: radius, radiusY: radius };
-            res.surface.SetEndPoint(Vector2 { x: 0.0, y: v.ph });
-            res.surface.SetOpacity(0.62 + 0.38 * hover);
-            d.FillRoundedRectangle(&surface, &res.surface);
-            res.rim_rr(panel, RADIUS, 0.58 + 0.36 * hover, lw);
             body(res, lw);
             if layered {
                 d.PopLayer();
@@ -1983,8 +2027,6 @@ struct St {
     ph: f32,
     res: Option<Res>,
     visible_mode: bool,
-    /// живой захват фона ещё не запущен (запустим, когда закончится появление)
-    want_live: bool,
     // пружины
     op: Spring,
     sc: Spring,
@@ -1997,7 +2039,7 @@ struct St {
     focus_k: Spring,
     night_k: Spring,
     // ввод
-    mouse: Option<(f32, f32)>,
+    mouse: Option<(i32, i32)>,
     hover: Option<Hit>,
     pressed: Option<Hit>,
     drag: Option<Hit>,
@@ -2005,7 +2047,7 @@ struct St {
     closing: bool,
     need_frame: bool,
     backdrop_fresh: bool,
-    last_frame: Instant,
+    last_frame: Option<Instant>,
     // данные
     devices: Vec<Device>,
     vol: (f32, bool),
@@ -2033,14 +2075,13 @@ struct St {
 
 impl St {
     #[allow(clippy::too_many_arguments)]
-    fn new(hwnd: HWND, kind: Kind, s: f32, hmon: HMONITOR, mon: RECT, win: (i32, i32), anchor_x: f32, visible: bool, bg: Bg, devices: Vec<Device>) -> Result<St> {
-        let br = bright();
-        let lay = ctrl_layout_for(radios(), br.1.len());
+    fn new(hwnd: HWND, kind: Kind, s: f32, hmon: HMONITOR, mon: RECT, win: (i32, i32), anchor_x: f32, visible: bool, bg: Bg, devices: Vec<Device>, radios: (u32, u32), br: (u32, Vec<Disp>)) -> Result<St> {
+        let lay = ctrl_layout_for(radios, br.1.len());
         let (pw, ph) = panel_size(kind, devices.len(), &lay);
         let mix_capacity = mixer_capacity(kind, mon, s, window_rect(hwnd).top, win.1);
         // Размер буфера постоянный. В анимации меняются только высота окна и видимая область списка.
         let reserve = (mix_capacity as f32 * MIX_ROW_H * s).ceil() as i32;
-        let res = Res::new(hwnd, win.0, win.1 + reserve, hmon, mon, bg)?;
+        let res = Res::new(hwnd, win.0, win.1 + reserve, hmon, mon, bg, kind.glass_style())?;
         let vol = local_volume();
         let night = if kind == Kind::Control { night_state() } else { None };
         let focus = FOCUS.load(Ordering::Acquire);
@@ -2063,7 +2104,6 @@ impl St {
             ph,
             res: Some(res),
             visible_mode: visible,
-            want_live: bg == Bg::Screen,
             op: Spring::unit(0.0, 0.25, 1.0),
             sc: Spring::unit(0.96, 0.28, 1.0),
             glass_hover: Spring::unit(0.0, HOVER_RESPONSE, 1.0),
@@ -2082,12 +2122,12 @@ impl St {
             closing: false,
             need_frame: true,
             backdrop_fresh: false,
-            last_frame: Instant::now(),
+            last_frame: None,
             devices,
             vol,
             has_output: HAS_OUTPUT.load(Ordering::Acquire),
             media: None,
-            radios: radios(),
+            radios,
             bright: br,
             mon_count: MON_COUNT.load(Ordering::Acquire),
             focus,
@@ -2159,12 +2199,12 @@ impl St {
             return;
         }
         let en = with_audio(|ctl| ctl.en.clone());
-        self.mix.poll(en.as_ref(), self.res.as_ref());
+        let changed = self.mix.poll(en.as_ref(), self.res.as_ref(), has_output());
         self.update_mix_height();
-        if self.drag.is_none() {
-            self.set_hover(self.mouse.and_then(|(x, y)| self.hit(x, y)));
+        if changed {
+            self.refresh_hover();
+            self.need_frame = true;
         }
-        self.need_frame = true;
     }
 
     fn sync_cover(&mut self) {
@@ -2188,7 +2228,6 @@ impl St {
             return;
         }
         self.closing = true;
-        self.last_frame = Instant::now();
         self.op = retune(&self.op, 0.18, 1.0, 0.0);
         self.sc = retune(&self.sc, 0.18, 1.0, 0.97);
         self.glass_hover.set(0.0);
@@ -2205,7 +2244,6 @@ impl St {
     fn reopen(&mut self) {
         if self.closing {
             self.closing = false;
-            self.last_frame = Instant::now();
             self.op = retune(&self.op, 0.25, 1.0, 1.0);
             self.sc = retune(&self.sc, 0.28, 1.0, 1.0);
             self.need_frame = true;
@@ -2229,8 +2267,11 @@ impl St {
     }
 
     fn wants_frames(&self) -> bool {
-        self.need_frame || self.backdrop_fresh || self.closing || (self.want_live && self.op.settled())
-            || self.springs().any(|s| !s.settled()) || (self.mix_open && self.mix.wants_frames())
+        self.need_frame || self.backdrop_fresh || self.animating()
+    }
+
+    fn animating(&self) -> bool {
+        self.closing || self.springs().any(|s| !s.settled()) || (self.mix_open && self.mix.wants_frames())
     }
 
     /// Логические координаты панели из клиентских (физических) пикселей окна.
@@ -2275,6 +2316,16 @@ impl St {
         self.need_frame = true;
     }
 
+    fn refresh_hover(&mut self) {
+        if self.drag.is_none() && !self.closing {
+            let pt = self.mouse.map(|(x, y)| self.to_logical(x, y));
+            let hovered = pt.is_some_and(|(x, y)| self.inside_panel(x, y));
+            self.glass_hover.set(if hovered { 1.0 } else { 0.0 });
+            let h = pt.and_then(|(x, y)| self.hit(x, y));
+            self.set_hover(h);
+        }
+    }
+
     fn drag_to(&mut self, h: Hit, x: f32) {
         let (x0, x1, _) = match h {
             Hit::AppVolume(i) => self.mix_track(i),
@@ -2283,14 +2334,13 @@ impl St {
         let t = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
         match h {
             Hit::VolSlider => {
-                set_volume(t, true);
                 // «тук» играет после отпускания ползунка
                 if self.drag == Some(h) {
                     crate::sound::volume_tick_hold(true);
                 }
-                crate::sound::volume_tick_request();
+                set_volume(t, true);
                 self.vol = local_volume();
-                self.vol_t.set(t);
+                self.vol_t.set(self.vol.0);
                 crate::mixer::post_audio();
                 self.mute_k.set(if self.vol.1 { 1.0 } else { 0.0 });
             }
@@ -2326,7 +2376,6 @@ impl St {
             }
             Hit::Mixer => {
                 self.mix_open = !self.mix_open;
-                self.last_frame = Instant::now();
                 unsafe {
                     if self.mix_open {
                         SetTimer(Some(self.hwnd), T_MIXER_POLL, 1000, None);
@@ -2398,7 +2447,7 @@ impl St {
                 self.cal = (y, m);
                 self.wheel = WheelAcc::new();
             }
-            Hit::VolSlider | Hit::Bright(_) | Hit::AppVolume(_) => {}
+            Hit::VolSlider | Hit::Bright(_) | Hit::AppVolume(_) | Hit::Day(_) => {}
         }
         self.need_frame = true;
     }
@@ -2437,8 +2486,20 @@ impl St {
     /// Перечитать фоновые проверки (радио, яркость, фокусирование). true: раскладка центра управления
     /// поменялась (появилась или пропала плитка, другое число дисплеев) и окно надо пересобрать.
     fn refresh_bg_probes(&mut self) -> bool {
-        self.radios = radios();
+        if self.kind != Kind::Control {
+            return false;
+        }
+        let radios = radios();
+        let mon_count = MON_COUNT.load(Ordering::Acquire);
         let (bs, list) = bright();
+        let f = FOCUS.load(Ordering::Acquire);
+        let focus_changed = f != F_UNKNOWN && f != self.focus && !FOCUS_BUSY.load(Ordering::Acquire);
+        if self.radios == radios && self.bright.0 == bs && self.bright.1 == list
+            && self.mon_count == mon_count && !focus_changed
+        {
+            return false;
+        }
+        self.radios = radios;
         let was = self.bright.0;
         for (i, d) in list.iter().enumerate().take(MAX_DISP) {
             if self.drag == Some(Hit::Bright(i)) {
@@ -2452,20 +2513,17 @@ impl St {
             }
         }
         self.bright = (bs, list);
-        self.mon_count = MON_COUNT.load(Ordering::Acquire);
-        let f = FOCUS.load(Ordering::Acquire);
-        if f != F_UNKNOWN && !FOCUS_BUSY.load(Ordering::Acquire) {
+        self.mon_count = mon_count;
+        if focus_changed {
             self.focus = f;
             self.focus_k.set(if f == F_ON { 1.0 } else { 0.0 });
         }
         self.need_frame = true;
-        if self.kind != Kind::Control {
-            return false;
-        }
         let lay = ctrl_layout_for(self.radios, self.bright.1.len());
         if lay != self.lay {
             let resize = lay.h != self.lay.h;
             self.lay = lay;
+            self.refresh_hover();
             return resize;
         }
         false
@@ -2482,12 +2540,10 @@ impl St {
 
     fn frame(&mut self, post: &mut Post) {
         let now = Instant::now();
-        let mut dt = now.duration_since(self.last_frame).as_secs_f32();
-        if dt > 0.1 {
-            dt = 1.0 / 60.0;
-        }
-        let dt = dt.clamp(0.001, 0.05);
-        self.last_frame = now;
+        let redraw = std::mem::take(&mut self.need_frame) || self.animating();
+        let dt = panel_frame_dt(self.last_frame, now);
+        let old_scale = self.sc.value;
+        let old_extra = self.mix_extra();
         for sp in self.springs_mut() {
             sp.step(dt);
         }
@@ -2496,40 +2552,18 @@ impl St {
         if self.win_h != height {
             self.win_h = height;
             post.resize_height = Some(height);
-            if self.drag.is_none() && !self.closing {
-                self.set_hover(self.mouse.and_then(|(x, y)| self.hit(x, y)));
-            }
         }
+        if old_scale != self.sc.value || old_extra != self.mix_extra() {
+            self.refresh_hover();
+        }
+        self.last_frame = self.animating().then_some(now);
         if self.closing && (self.op.value <= 0.01 || self.op.settled()) {
             post.destroy = true;
             return;
         }
-        if self.want_live && self.op.settled() && !self.closing {
-            // появление закончилось: подключаем живой фон (запуск захвата занимает десятки мс)
-            self.want_live = false;
-            if let Some(res) = self.res.as_mut() {
-                if res.glass.is_some() {
-                    match Backdrop::start(&res.g, self.hmon, self.mon, self.hwnd) {
-                        Ok(b) => {
-                            b.set_fps(IDLE_FPS);
-                            res.backdrop = Some(b);
-                        }
-                        Err(e) => crate::log(&format!("ccenter: захват фона не работает, остаётся снимок: {e}")),
-                    }
-                }
-            }
-        }
-        if self.backdrop_fresh {
-            let wr = window_rect(self.hwnd);
-            if let Some(res) = self.res.as_mut() {
-                if let (Some(b), Some(gl)) = (res.backdrop.as_mut(), res.glass.as_ref()) {
-                    b.pull(&res.g, gl, wr.left, wr.top);
-                }
-            }
-        }
-        self.need_frame = false;
-        self.backdrop_fresh = false;
-        if !self.render(true) {
+        let background = std::mem::take(&mut self.backdrop_fresh)
+            && self.res.as_mut().is_some_and(|res| res.pull_backdrop(self.hwnd));
+        if (std::mem::take(&mut self.need_frame) || redraw || background) && !self.render(true) {
             post.destroy = true;
         }
     }
@@ -2580,6 +2614,18 @@ impl St {
         let rc = inflate(rc, -1.4 * p.min(1.0), -1.0 * p.min(1.0));
         res.glass_tile(rc, 12.0, hv, lw);
         rc
+    }
+
+    fn toggle_highlight(&self, res: &Res, rc: D2D_RECT_F, hit: Hit, lw: f32) {
+        let hover = self.hv(hit);
+        let press = self.pr(hit).min(1.0);
+        if hover <= 0.003 && press <= 0.003 {
+            return;
+        }
+        let pill = inflate(rc, -4.0 - 2.0 * (1.0 - hover), -4.0 - press);
+        let radius = (pill.bottom - pill.top) / 2.0;
+        res.fill_rr(pill, radius, white(0.16 * hover + 0.06 * press));
+        res.rim_rr(pill, radius, 0.72 * hover, lw);
     }
 
     fn separator(&self, res: &Res, y: f32, lw: f32) {
@@ -2668,9 +2714,10 @@ impl St {
     #[allow(clippy::too_many_arguments)]
     fn toggle_tile(&self, res: &Res, rc: D2D_RECT_F, h: Hit, g: u16, name: &str, status: &str, on: f32, lw: f32) {
         let f = &res.f;
-        let rc = self.tile(res, rc, Some(h), lw);
+        self.tile(res, rc, None, lw);
+        self.toggle_highlight(res, rc, h, lw);
         let cy = (rc.top + rc.bottom) / 2.0;
-        self.draw_round(res, (rc.left + 22.0, cy), 13.0, on, None, g, &f.icon, lw, true);
+        self.draw_round(res, (rc.left + 22.0, cy), 13.0, on, Some(h), g, &f.icon, lw, true);
         if status.is_empty() {
             res.text(name, &f.label, rect(rc.left + 41.0, rc.top, rc.right - 5.0, rc.bottom), white(0.95));
         } else {
@@ -2688,12 +2735,15 @@ impl St {
             let net = [(Hit::Wifi, lay.wifi, G_WIFI, "Wi-Fi", self.radios.0), (Hit::Bluetooth, lay.bt, G_BT, "Bluetooth", self.radios.1)];
             for (h, rc, g, name, state) in net {
                 let Some(rc) = rc else { continue };
-                let hv = self.hv(h);
-                res.highlight_rr(inflate(rc, -4.0, -4.0), 9.0, hv, self.pr(h).min(1.0), lw);
+                self.toggle_highlight(res, rc, h, lw);
                 let cy = (rc.top + rc.bottom) / 2.0;
                 let on = if state == R_ON { 1.0 } else { 0.0 };
                 self.draw_round(res, (rc.left + 26.0, cy), 15.0, on, Some(h), g, &f.icon, lw, true);
-                let status = if state == R_ON { "Вкл." } else { "Выкл." };
+                let status = match state {
+                    R_ON => "Вкл.",
+                    R_OFF => "Выкл.",
+                    _ => "Неизвестно",
+                };
                 res.text(name, &f.text_b, rect(rc.left + 48.0, cy - 17.0, rc.right - 6.0, cy + 1.0), white(0.95));
                 res.text(status, &f.small, rect(rc.left + 48.0, cy + 1.0, rc.right - 6.0, cy + 16.0), white(0.55));
             }
@@ -2823,18 +2873,21 @@ impl St {
         let grid = month_grid(cy, cm);
         for (i, &(day, own)) in grid.iter().enumerate() {
             let col = i % 7;
-            let row = i / 7;
-            let x = K_GRID_X + col as f32 * K_CELL_W;
-            let y = K_GRID_Y + row as f32 * K_CELL_H;
-            let cell = rect(x, y, x + K_CELL_W, y + K_CELL_H);
+            let cell = day_cell(i);
+            let c = ((cell.left + cell.right) / 2.0, (cell.top + cell.bottom) / 2.0);
             let is_today = own && cur && day == td;
             let label = day.to_string();
             if is_today {
-                let c = ((cell.left + cell.right) / 2.0, (cell.top + cell.bottom) / 2.0);
                 let dot = circle_rect(c, 14.0);
                 res.circle(c.0, c.1, 14.0, color(0.10, 0.36, 0.81, 1.0));
                 res.sheen_rr(dot, 14.0, 0.40);
                 res.rim_rr(dot, 14.0, 0.78, lw);
+            }
+            let hv = self.hv(Hit::Day(i));
+            if hv > 0.003 {
+                res.circle(c.0, c.1, 14.0, white(0.18 * hv));
+            }
+            if is_today {
                 res.text(&label, &f.cal_b, cell, white(1.0));
             } else {
                 let base = if !own {
@@ -2857,7 +2910,7 @@ impl St {
             WM_MOUSEMOVE => {
                 let (x, y) = client();
                 let (lx, ly) = self.to_logical(x, y);
-                self.mouse = Some((lx, ly));
+                self.mouse = Some((x, y));
                 if !self.tracking {
                     let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
                     self.tracking = unsafe { TrackMouseEvent(&mut tme) }.is_ok();
@@ -2896,6 +2949,9 @@ impl St {
                     return Some(LRESULT(0));
                 }
                 let h = self.hit(lx, ly);
+                if matches!(h, Some(Hit::Day(_))) {
+                    return Some(LRESULT(0));
+                }
                 self.pressed = h;
                 if let Some(h) = h {
                     self.press[h.idx()].set(1.0);
@@ -3241,7 +3297,9 @@ fn open_inner(kind: Kind, anchor_right_x: i32, top_y: i32) -> Result<()> {
         // список читаем заново, старые пометки «устройства поменялись» больше не нужны
         DEVICES_DIRTY.store(false, Ordering::Release);
         let devices = if kind == Kind::Volume { output_devices() } else { Vec::new() };
-        let lay = ctrl_layout_for(radios(), bright().1.len());
+        let radios = radios();
+        let br = bright();
+        let lay = ctrl_layout_for(radios, br.1.len());
         let (pw, ph) = panel_size(kind, devices.len(), &lay);
         let (wx, wy, ww, wh, ax) = place(anchor_right_x, top_y, mon, s, pw, ph);
         let hwnd = CreateWindowExW(
@@ -3262,7 +3320,7 @@ fn open_inner(kind: Kind, anchor_right_x: i32, top_y: i32) -> Result<()> {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as *const _, std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32);
         let visible = visible_mode();
         let bg = if visible { Bg::Wallpaper } else { Bg::Screen };
-        let st = match St::new(hwnd, kind, s, hmon, mon, (ww, wh), ax, visible, bg, devices) {
+        let st = match St::new(hwnd, kind, s, hmon, mon, (ww, wh), ax, visible, bg, devices, radios, br) {
             Ok(mut st) => {
                 st.prev_fg = prev_fg;
                 st.open_at = (anchor_right_x, top_y);
@@ -3295,11 +3353,6 @@ fn open_inner(kind: Kind, anchor_right_x: i32, top_y: i32) -> Result<()> {
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(hwnd));
         crate::island::raise_over_popup();
-        STATE.with(|c| {
-            if let Some(st) = c.borrow_mut().as_mut() {
-                st.last_frame = Instant::now();
-            }
-        });
     }
     Ok(())
 }
@@ -3388,23 +3441,27 @@ pub fn frame() {
     }
 }
 
-/// Перечитать настройки (dock_visible). Открытая панель с другим фоном закрывается.
+/// Применить стиль открытой панели. При смене режима захвата панель закрывается.
 pub fn reload_settings() {
-    let old = VISIBLE.with(|v| v.replace(None));
+    VISIBLE.with(|v| v.set(None));
     let now = visible_mode();
-    if old.is_some() && old != Some(now) {
-        let mut post = Post::default();
-        let h = STATE.with(|c| {
-            let mut g = c.try_borrow_mut().ok()?;
-            let st = g.as_mut()?;
-            if st.visible_mode != now {
-                st.close(&mut post);
+    let mut post = Post::default();
+    let h = STATE.with(|c| {
+        let mut g = c.try_borrow_mut().ok()?;
+        let st = g.as_mut()?;
+        if st.visible_mode != now {
+            st.close(&mut post);
+        } else if let Some(res) = &mut st.res {
+            let bg = if now { Bg::Wallpaper } else { Bg::Live };
+            if res.set_style(st.kind.glass_style(), st.hwnd, st.hmon, st.mon, bg) {
+                st.need_frame = true;
+                st.backdrop_fresh = res.backdrop.is_some();
             }
-            Some(st.hwnd)
-        });
-        if let Some(h) = h {
-            apply(h, post);
         }
+        Some(st.hwnd)
+    });
+    if let Some(h) = h {
+        apply(h, post);
     }
 }
 
@@ -3422,6 +3479,9 @@ fn take_state() -> Option<St> {
 }
 
 fn forget(st: &St) {
+    if st.drag == Some(Hit::VolSlider) {
+        crate::sound::volume_tick_hold(false);
+    }
     if PANEL_HWND.load(Ordering::Acquire) == st.hwnd.0 as isize {
         PANEL_HWND.store(0, Ordering::Release);
     }
@@ -3467,7 +3527,7 @@ fn rebuild(hwnd: HWND) {
         let _ = SetWindowPos(hwnd, None, wr.right - ww, wr.top, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
     }
     let bg = if st.visible_mode { Bg::Wallpaper } else { Bg::Live };
-    match Res::new(hwnd, ww, backing_h, st.hmon, st.mon, bg) {
+    match Res::new(hwnd, ww, backing_h, st.hmon, st.mon, bg, st.kind.glass_style()) {
         Ok(res) => {
             st.res = Some(res);
             st.anchor.0 += (ww - st.win_w) as f32;
@@ -3475,7 +3535,6 @@ fn rebuild(hwnd: HWND) {
             st.win_h = wh;
             st.pw = pw;
             st.ph = ph;
-            st.want_live = false;
             st.backdrop_fresh = true;
             st.need_frame = true;
             st.sync_cover();
@@ -3667,6 +3726,7 @@ mod tests {
         assert_eq!(hit_test(Kind::Control, 0, &wifi, 40.0, 90.0), Some(Hit::Wifi));
         // неизвестное состояние радио считается «нет адаптера» (плитка не мигает пустой)
         assert_eq!(ctrl_layout_for((R_UNKNOWN, R_NONE), 1), bare);
+        assert_eq!(ctrl_layout_for((R_PRESENT, R_NONE), 1), wifi);
         assert_eq!(ctrl_layout_for((R_OFF, R_ON), 1), full);
         // два дисплея: два ползунка, панель выше на строку
         let two = ctrl_layout(false, false, 2);
@@ -3687,11 +3747,17 @@ mod tests {
         assert_eq!(hit_test(Kind::Calendar, 0, &full, center(K_NEXT).0, center(K_NEXT).1), Some(Hit::MonthNext));
         assert_eq!(hit_test(Kind::Calendar, 0, &full, center(K_PREV).0, center(K_PREV).1), Some(Hit::MonthPrev));
         assert_eq!(hit_test(Kind::Calendar, 0, &full, center(K_TODAY).0, center(K_TODAY).1), Some(Hit::Today));
+        for i in 0..K_DAYS {
+            let (x, y) = center(day_cell(i));
+            assert_eq!(hit_test(Kind::Calendar, 0, &full, x, y), Some(Hit::Day(i)));
+        }
         assert!(KH > K_GRID_Y + 6.0 * K_CELL_H);
         // индексы попаданий не пересекаются
         let mut seen = std::collections::HashSet::new();
         let all = [Hit::Mute, Hit::VolSlider, Hit::SoundSettings, Hit::Wifi, Hit::Bluetooth, Hit::Focus, Hit::Night, Hit::Prev, Hit::Toggle, Hit::Next, Hit::MonthPrev, Hit::MonthNext, Hit::Today, Hit::Mixer];
-        for h in all.into_iter().chain((0..MAX_DISP).map(Hit::Bright)).chain((0..MAX_DEV).map(Hit::Device)) {
+        for h in all.into_iter().chain((0..MAX_DISP).map(Hit::Bright)).chain((0..MAX_DEV).map(Hit::Device))
+            .chain((0..MIX_ROWS).map(Hit::AppVolume)).chain((0..K_DAYS).map(Hit::Day))
+        {
             assert!(h.idx() < N_HIT && seen.insert(h.idx()), "индекс {h:?}");
         }
 
@@ -3914,7 +3980,7 @@ mod tests {
             let s = 1.25;
             let dir = env!("CARGO_MANIFEST_DIR");
             // состояние радио/яркости/фокусирования как есть на этом ПК (только чтение)
-            let (wifi, bt) = probe_radios();
+            let (wifi, bt) = probe_radios().unwrap_or((R_UNKNOWN, R_UNKNOWN));
             let (mut targets, disps, total) = probe_displays();
             let ndisp = disps.len();
             free_targets(&mut targets);
@@ -3956,7 +4022,7 @@ mod tests {
                 let (wx, wy, ww, wh, ax) = place(mon.right - 200, mon.top + 30, mon, s, pw, ph);
                 let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP, CLASS, w!("AquaShell CC Test"), WS_POPUP, wx, wy, ww, wh, None, None, Some(hinst), None).expect("окно");
                 assert!(!IsWindowVisible(hwnd).as_bool());
-                let mut st = St::new(hwnd, kind, s, hmon, mon, (ww, wh), ax, true, Bg::Wallpaper, devs).expect("состояние");
+                let mut st = St::new(hwnd, kind, s, hmon, mon, (ww, wh), ax, true, Bg::Wallpaper, devs, radios(), bright()).expect("состояние");
                 assert_eq!((st.pw, st.ph), (pw, ph));
                 st.op.snap(1.0);
                 st.sc.snap(1.0);

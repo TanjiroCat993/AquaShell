@@ -98,6 +98,9 @@ const HOVER_MIN_MS: u32 = 250;
 const HOVER_STILL_PX: i32 = 8;
 const EXPAND_DWELL: Duration = Duration::from_millis(700);
 const LEAVE_DWELL: Duration = Duration::from_millis(150);
+const SUMMARY_MIN_W: f32 = 132.0;
+const SUMMARY_MIN_H: f32 = 22.0;
+const CALL_SUMMARY_MIN_W: f32 = 176.0;
 const RETRACT_H: f32 = 5.0;
 /// кнопок в раскрытой карточке не больше
 const NB: usize = 6;
@@ -366,6 +369,7 @@ struct Place {
 enum Act {
     ExStyle(HWND, bool),
     Topmost(HWND),
+    SyncFullscreen,
     Rebuild(bool),
     OpenSettings(HINSTANCE),
     OpenCall(CallInfo, RECT),
@@ -382,6 +386,7 @@ enum Ev {
 
 struct Fonts {
     title: IDWriteTextFormat,
+    summary: IDWriteTextFormat,
     sub: IDWriteTextFormat,
     small: IDWriteTextFormat,
     clock: IDWriteTextFormat,
@@ -585,6 +590,7 @@ impl Notch {
                 D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_EXTEND_MODE_CLAMP, D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT)
                 .and_then(|stops| g.d2d.CreateLinearGradientBrush(&props, None, &stops)).ok()
         };
+        // Локальный шейдер чёрной формы и её кромки, независимый от настроек стекла.
         let glass = match Glass::new(&g) {
             Ok(gl) => Some(gl),
             Err(e) => {
@@ -598,8 +604,16 @@ impl Notch {
         // текст уменьшается мягче формы, чтобы оставаться читаемым с дивана
         let uis = cfg.size;
         let fs = s / uis * (0.5 + 0.5 * uis);
+        let summary = text_format(dw, ui, DWRITE_FONT_WEIGHT_NORMAL, 11.0 * fs)?;
+        unsafe {
+            summary.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            let ellipsis = dw.CreateEllipsisTrimmingSign(&summary)?;
+            let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
+            summary.SetTrimming(&trim, &ellipsis)?;
+        }
         let fonts = Fonts {
             title: text_format(dw, disp, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.0 * fs)?,
+            summary,
             sub: text_format(dw, ui, DWRITE_FONT_WEIGHT_NORMAL, 12.0 * fs)?,
             small: text_format(dw, ui, DWRITE_FONT_WEIGHT_NORMAL, 11.0 * fs)?,
             clock: text_format(dw, disp, DWRITE_FONT_WEIGHT_LIGHT, 28.0 * fs)?,
@@ -871,14 +885,19 @@ impl Notch {
     fn retarget(&mut self) {
         let call = if self.cfg.calls { calls::snapshot() } else { None };
         let now = Instant::now();
-        match (&self.call, &call) {
+        let call_changed = match (&self.call, &call) {
             (Some(old), Some(new)) if old.exe == new.exe && old.since == new.since => {
-                if old.effective_mic_muted() != new.effective_mic_muted() {
-                    self.mic_transition = Some((now, mute_visual(old.effective_mic_muted(), self.mic_transition, now).0));
+                match (old.effective_mic_muted(), new.effective_mic_muted()) {
+                    (Some(old), Some(new)) if old != new => {
+                        self.mic_transition = Some((now, mute_visual(old, self.mic_transition, now).0));
+                    }
+                    (None, _) | (_, None) => self.mic_transition = None,
+                    _ => {}
                 }
                 if old.out_muted != new.out_muted {
                     self.out_transition = Some((now, mute_visual(old.out_muted, self.out_transition, now).0));
                 }
+                false
             }
             _ => {
                 self.mic_transition = None;
@@ -886,8 +905,9 @@ impl Notch {
                 if call.is_some() {
                     ROT.with(|r| r.set(0));
                 }
+                self.call.is_some() || call.is_some()
             }
-        }
+        };
         self.call = call;
         if self.intro_step > 0 || self.exiting > 0 {
             return;
@@ -899,12 +919,19 @@ impl Notch {
             ROT.with(|r| r.set(0));
         }
         let rot = ROT.with(|r| r.get());
-        self.primary = (n > 0).then(|| lives[rot % n]);
+        let primary = (n > 0).then(|| lives[rot % n]);
+        let activity_changed = primary != self.primary || (primary == Some(Live::Call) && call_changed);
+        self.primary = primary;
         self.secondary = (n > 1).then(|| lives[(rot + 1) % n]);
-        if self.primary.is_none() && matches!(self.stage, Stage::Open { clicked: false }) {
-            self.stage = Stage::Summary;
-            self.dwell_since = None;
-            self.release_press();
+        // Автоматически раскрытая карточка уступает новой активности на ступени сводки.
+        if activity_changed {
+            if matches!(self.stage, Stage::Open { clicked: false }) {
+                self.stage = Stage::Summary;
+                self.release_press();
+            }
+            if self.stage == Stage::Summary {
+                self.dwell_since = None;
+            }
         }
         self.sync_ghost();
         let summary = self.stage == Stage::Summary;
@@ -964,16 +991,32 @@ impl Notch {
         };
         let face = Face { view, open, summary: summary && matches!(view, View::Music | View::Call) };
         if face != self.face {
+            if face.summary {
+                // Первый кадр сводки вмещает всё содержимое, дальше форма растёт плавно.
+                let min_w = if face.view == View::Call { CALL_SUMMARY_MIN_W } else { SUMMARY_MIN_W };
+                for (spring, min) in [(&mut self.sw, min_w), (&mut self.sh, SUMMARY_MIN_H)] {
+                    if spring.value < min * s {
+                        let target = spring.target;
+                        spring.snap(min * s);
+                        spring.set(target);
+                    }
+                }
+                self.shown = face;
+                self.content.snap(1.0);
+            } else if view == View::Call && !open && self.shown.view == View::Call && self.shown.summary {
+                self.shown = face;
+                self.content.snap(1.0);
+            } else {
+                tune(&mut self.content, 0.0, 0.20, 1.0);
+            }
             self.face = face;
-            // старое содержимое уходит быстро, новое войдёт, когда старое погаснет
-            tune(&mut self.content, 0.0, 0.20, 1.0);
         } else if self.shown == self.face {
             tune(&mut self.content, 1.0, 0.32, 1.0);
         }
         unsafe {
             // Волна рисуется только в закрытой чёлке с крыльями.
             // кадры по таймеру шли бы впустую (одна и та же картинка 24 раза в секунду)
-            if face.view == View::Music && !open && self.music_playing() {
+            if face.view == View::Music && !open && !face.summary && self.music_playing() {
                 SetTimer(Some(self.hwnd), T_BARS, 42, None);
             } else {
                 let _ = KillTimer(Some(self.hwnd), T_BARS);
@@ -1137,7 +1180,9 @@ impl Notch {
                 }
                 (Duration::from_millis(u64::from(self.cfg.hover_ms.max(HOVER_MIN_MS))), Stage::Summary)
             }
-            Stage::Summary if self.primary.is_some() => (EXPAND_DWELL, Stage::Open { clicked: false }),
+            Stage::Summary if self.face.summary && self.shown == self.face && self.content.value >= 0.5 => {
+                (EXPAND_DWELL, Stage::Open { clicked: false })
+            }
             _ => {
                 self.dwell_since = None;
                 return;
@@ -1150,7 +1195,7 @@ impl Notch {
         };
         if now.duration_since(since) >= wait {
             self.stage = next;
-            self.dwell_since = Some(now);
+            self.dwell_since = None;
             self.enter_hover((p.x - self.wx) as f32, (p.y - self.wy) as f32);
             self.retarget();
         }
@@ -1473,6 +1518,7 @@ impl Notch {
                     (View::Idle, true) => self.draw_idle_open(cx, w0, h0, a),
                     (View::Music, true) => self.draw_music_open(cx, w0, h0, a),
                     (View::Call, true) => self.draw_call_open(cx, w0, h0, a),
+                    (View::Music, false) if self.shown.summary => self.draw_music_summary(cx, w0, h0, a),
                     (View::Music, false) if closed_ok => self.draw_music_wings(cx, w0, h0, a),
                     (View::Call, false) if closed_ok => self.draw_call_wings(cx, w0, h0, a),
                     (View::Volume, _) => self.draw_volume(cx, w0, h0, a),
@@ -1516,7 +1562,7 @@ impl Notch {
             Live::Call => {
                 let g = 8.0 * s * k;
                 let rc = rect(bx - g, by - g, bx + g, by + g);
-                self.draw_call_icon(rc, ca);
+                self.draw_call_icon(rc, ca, "\u{E717}");
             }
             Live::Music => {
                 let rr = (rad - 4.0 * s * k).max(1.0);
@@ -1628,11 +1674,20 @@ impl Notch {
         let wave = rect(r - 8.0 * s - side, cy - side / 2.0, r - 8.0 * s, cy + side / 2.0);
         let alpha = (0.6 + 0.4 * self.music_level) * Self::stagger(a, 1);
         self.text("\u{F61F}", &self.fonts.icon, wave, color(1.0, 1.0, 1.0, alpha), DWRITE_TEXT_ALIGNMENT_CENTER);
-        if self.shown.summary && w >= 145.0 * s {
-            let label = if self.music_playing() { "Сейчас играет" } else { "На паузе" };
-            self.text(label, &self.fonts.small, rect(l + 32.0 * s, 0.0, r - 32.0 * s, h),
-                color(1.0, 1.0, 1.0, 0.85 * Self::stagger(a, 1)), DWRITE_TEXT_ALIGNMENT_CENTER);
-        }
+    }
+
+    fn draw_music_summary(&mut self, cx: f32, w: f32, h: f32, a: f32) {
+        let s = self.s;
+        let (l, r) = (cx - w / 2.0, cx + w / 2.0);
+        let cy = h / 2.0;
+        let icon = rect(l + 8.0 * s, cy - 9.0 * s, l + 26.0 * s, cy + 9.0 * s);
+        let label = {
+            let m = self.media.state.lock().unwrap();
+            m.display_title().to_owned()
+        };
+        self.draw_cover(icon, 4.0 * s, a);
+        self.text(&label, &self.fonts.summary, rect(l + 34.0 * s, 0.0, r - 10.0 * s, h),
+            color(1.0, 1.0, 1.0, 0.9 * a), DWRITE_TEXT_ALIGNMENT_LEADING);
     }
 
     /// Компактная музыка как в Dynamic Island: обложка 50 слева, название и исполнитель рядом,
@@ -1648,8 +1703,7 @@ impl Notch {
         let cov = 50.0 * s;
         self.draw_cover(rect(l + pad, top, l + pad + cov, top + cov), 10.0 * s, Self::stagger(a, 0));
         let tx = l + pad + cov + 11.0 * s;
-        let title = if m.title.is_empty() { "Ничего не играет".to_string() } else { m.title.clone() };
-        self.text(&title, &self.fonts.title, rect(tx, top + 5.0 * s, r - pad, top + 25.0 * s), color(1.0, 1.0, 1.0, Self::stagger(a, 1)), DWRITE_TEXT_ALIGNMENT_LEADING);
+        self.text(m.display_title(), &self.fonts.title, rect(tx, top + 5.0 * s, r - pad, top + 25.0 * s), color(1.0, 1.0, 1.0, Self::stagger(a, 1)), DWRITE_TEXT_ALIGNMENT_LEADING);
         self.text(&m.artist, &self.fonts.sub, rect(tx, top + 25.0 * s, r - pad, top + 43.0 * s), color(1.0, 1.0, 1.0, 0.6 * Self::stagger(a, 2)), DWRITE_TEXT_ALIGNMENT_LEADING);
         // прогресс со временем по краям (длительность неизвестна у вкладки браузера: строки нет)
         let has_progress = m.duration > 1.0;
@@ -1737,19 +1791,22 @@ impl Notch {
         }
     }
 
-    fn draw_call_icon(&self, rc: D2D_RECT_F, a: f32) {
-        let muted = self.call.as_ref().is_some_and(CallInfo::effective_mic_muted);
+    fn draw_call_icon(&self, rc: D2D_RECT_F, a: f32, active_glyph: &str) {
+        let Some(muted) = self.call.as_ref().and_then(CallInfo::effective_mic_muted) else {
+            self.text("\u{E720}", &self.fonts.icon, rc, color(0.68, 0.68, 0.68, a), DWRITE_TEXT_ALIGNMENT_CENTER);
+            return;
+        };
         let (slash, pulse) = mute_visual(muted, self.mic_transition, Instant::now());
         let mic = smooth(0.0, 0.45, slash);
         if mic < 0.99 {
-            self.text("\u{E717}", &self.fonts.icon, rc, color(GREEN.0, GREEN.1, GREEN.2, a * (1.0 - mic)), DWRITE_TEXT_ALIGNMENT_CENTER);
+            self.text(active_glyph, &self.fonts.icon, rc, color(GREEN.0, GREEN.1, GREEN.2, a * (1.0 - mic)), DWRITE_TEXT_ALIGNMENT_CENTER);
         }
         if mic > 0.01 {
             self.draw_mute_icon("\u{E720}", rc, color(RED.0, RED.1, RED.2, a * mic), slash, pulse);
         }
     }
 
-    /// Свёрнутый звонок: слева зелёная трубка (или красный выключенный микрофон), справа длительность.
+    /// Крылья звонка. В сводке трубка слева, таймер и микрофон справа.
     fn draw_call_wings(&mut self, cx: f32, w: f32, h: f32, a: f32) {
         let Some(c) = self.call.clone() else { return };
         let s = self.s;
@@ -1759,20 +1816,24 @@ impl Notch {
         let side = 18.0 * s;
         let a0 = Self::stagger(a, 0);
         let rc = rect(l + 8.0 * s, cy - side / 2.0, l + 8.0 * s + side, cy + side / 2.0);
-        self.draw_call_icon(rc, a0);
+        let timer_right = if self.shown.summary {
+            self.text("\u{E717}", &self.fonts.icon, rc, color(GREEN.0, GREEN.1, GREEN.2, a0), DWRITE_TEXT_ALIGNMENT_CENTER);
+            let mic_rc = rect(r - 10.0 * s - side, rc.top, r - 10.0 * s, rc.bottom);
+            self.draw_call_icon(mic_rc, a0, "\u{E720}");
+            mic_rc.left - 6.0 * s
+        } else {
+            self.draw_call_icon(rc, a0, "\u{E717}");
+            r - 10.0 * s
+        };
         let (out, pulse) = mute_visual(c.out_muted, self.out_transition, Instant::now());
         if out > 0.01 {
             let rc = rect(rc.left + 22.0 * s, rc.top, rc.right + 22.0 * s, rc.bottom);
             self.draw_mute_icon("\u{E7F6}", rc, color(RED.0, RED.1, RED.2, a0 * smooth(0.0, 0.45, out)), out, pulse);
         }
-        self.text(&c.duration_text(), &self.fonts.sub, rect(r - 80.0 * s, 0.0, r - 10.0 * s, h), color(GREEN.0, GREEN.1, GREEN.2, Self::stagger(a, 1)), DWRITE_TEXT_ALIGNMENT_TRAILING);
-        if self.shown.summary && w >= 165.0 * s {
-            self.text(&c.app, &self.fonts.small, rect(l + 54.0 * s, 0.0, r - 70.0 * s, h),
-                color(1.0, 1.0, 1.0, 0.85 * Self::stagger(a, 1)), DWRITE_TEXT_ALIGNMENT_CENTER);
-        }
+        self.text(&c.duration_text(), &self.fonts.sub, rect(timer_right - 70.0 * s, 0.0, timer_right, h), color(GREEN.0, GREEN.1, GREEN.2, Self::stagger(a, 1)), DWRITE_TEXT_ALIGNMENT_TRAILING);
     }
 
-    /// Раскрытый звонок: имя программы, длительность и действия звонка.
+    /// Раскрытый звонок: длительность, состояние микрофона и действия звонка.
     fn draw_call_open(&mut self, cx: f32, w: f32, h: f32, a: f32) {
         let Some(c) = self.call.clone() else { return };
         let s = self.s;
@@ -1791,10 +1852,10 @@ impl Notch {
         }
         self.text("\u{E717}", &self.fonts.icon_mid, rect(l + pad, top, l + pad + av, top + av), color(1.0, 1.0, 1.0, a0), DWRITE_TEXT_ALIGNMENT_CENTER);
         let tx = l + pad + av + 11.0 * s;
-        self.text(&c.app, &self.fonts.title, rect(tx, top + 1.0 * s, r - pad - 60.0 * s, top + 20.0 * s), color(1.0, 1.0, 1.0, Self::stagger(a, 1)), DWRITE_TEXT_ALIGNMENT_LEADING);
+        self.text("Звонок", &self.fonts.title, rect(tx, top + 1.0 * s, r - pad - 60.0 * s, top + 20.0 * s), color(1.0, 1.0, 1.0, Self::stagger(a, 1)), DWRITE_TEXT_ALIGNMENT_LEADING);
         let now = Instant::now();
         let muted = c.effective_mic_muted();
-        let (mic, mic_pulse) = mute_visual(muted, self.mic_transition, now);
+        let (mic, mic_pulse) = muted.map_or((0.0, 0.0), |muted| mute_visual(muted, self.mic_transition, now));
         let (out, out_pulse) = mute_visual(c.out_muted, self.out_transition, now);
         let can_toggle_out = self.can_toggle_call_out(&c);
         let mic_needs_hotkey = c.is_discord() && !c.discord.can_toggle_mic && self.cfg.mic.is_none();
@@ -1803,20 +1864,24 @@ impl Notch {
             out_tip
         } else if c.discord.deafened {
             "Звук и микрофон выключены"
-        } else if muted {
+        } else if muted == Some(true) {
             "Микрофон выключен"
+        } else if muted.is_none() {
+            "Состояние микрофона неизвестно"
         } else if mic_needs_hotkey {
             "Задайте сочетание микрофона"
         } else {
-            "Звонок"
+            ""
         };
-        self.text(sub, &self.fonts.sub, rect(tx, top + 20.0 * s, r - pad, top + 38.0 * s), color(1.0, 1.0, 1.0, 0.6 * Self::stagger(a, 2)), DWRITE_TEXT_ALIGNMENT_LEADING);
+        if !sub.is_empty() {
+            self.text(sub, &self.fonts.sub, rect(tx, top + 20.0 * s, r - pad, top + 38.0 * s), color(1.0, 1.0, 1.0, 0.6 * Self::stagger(a, 2)), DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
         self.text(&c.duration_text(), &self.fonts.title, rect(r - pad - 70.0 * s, top, r - pad, top + av), color(GREEN.0, GREEN.1, GREEN.2, Self::stagger(a, 1)), DWRITE_TEXT_ALIGNMENT_TRAILING);
         let mic_label = if c.discord.deafened {
             "Микрофон выкл."
-        } else if mic_needs_hotkey {
+        } else if mic_needs_hotkey || muted.is_none() {
             "Микрофон"
-        } else if muted {
+        } else if muted == Some(true) {
             "Вкл. микрофон"
         } else {
             "Выкл. микрофон"
@@ -2152,17 +2217,19 @@ impl Notch {
             if !c.discord.deafened {
                 let mic_label = if c.is_discord() && !c.discord.can_toggle_mic && self.cfg.mic.is_none() {
                     "Задать сочетание микрофона…"
-                } else if c.effective_mic_muted() {
-                    "Включить микрофон"
                 } else {
-                    "Выключить микрофон"
+                    match c.effective_mic_muted() {
+                        Some(true) => "Включить микрофон",
+                        Some(false) => "Выключить микрофон",
+                        None => "Переключить микрофон",
+                    }
                 };
                 items.push(item(MI_MIC, mic_label, '\u{E720}'));
             }
             if self.can_toggle_call_out(c) {
                 items.push(item(MI_OUT, if c.out_muted { "Включить звук звонка" } else { "Выключить звук звонка" }, '\u{E7F6}'));
             }
-            items.push(item(MI_OPEN_CALL, &format!("Открыть {}", c.app), '\u{E8A7}'));
+            items.push(item(MI_OPEN_CALL, "Открыть окно звонка", '\u{E8A7}'));
             items.push(sep());
         }
         let mut auto = item(MI_AUTOSTART, "Запускать вместе с Windows", '\u{E7E8}');
@@ -2258,6 +2325,7 @@ impl Island {
             }
             WM_APP_WINEV => {
                 EV_PENDING.store(false, Ordering::Release);
+                defer(Act::SyncFullscreen);
                 // пачку событий (смена окна, показ, скрытие) проверяем одним разом
                 if !self.cover_armed {
                     self.cover_armed = true;
@@ -2291,8 +2359,9 @@ impl Island {
                     T_COVER => unsafe {
                         let _ = KillTimer(Some(self.hub), T_COVER);
                         self.cover_armed = false;
-                        self.update_fullscreen();
+                        defer(Act::SyncFullscreen);
                         self.update_cover();
+                        self.raise_notches();
                     },
                     _ => {}
                 }
@@ -2349,22 +2418,19 @@ impl Island {
         Some(0)
     }
 
-    fn update_fullscreen(&mut self) {
-        let fullscreen = fullscreen_foreground();
+    fn update_fullscreen(&mut self, fullscreen: Option<RECT>) {
         for n in &mut self.notches {
-            let full = fullscreen.is_some_and(|rc| {
-                rc.left <= n.mon.left && rc.top <= n.mon.top && rc.right >= n.mon.right && rc.bottom >= n.mon.bottom
+            let full = fullscreen.is_some_and(|r| {
+                r.left <= n.mon.left && r.top <= n.mon.top && r.right >= n.mon.right && r.bottom >= n.mon.bottom
             });
             n.set_fullscreen(full);
         }
     }
 
     fn housekeeping(&mut self) {
-        self.update_fullscreen();
+        defer(Act::SyncFullscreen);
+        self.raise_notches();
         for n in &mut self.notches {
-            // Окно может оказаться под неподвижным курсором. Это не начало наведения.
-            n.note_still();
-            defer(Act::Topmost(n.hwnd));
             // раскрытая чёлка с часами: обновить минуты
             if n.face.open && n.view == View::Idle {
                 n.need_frame = true;
@@ -2381,6 +2447,14 @@ impl Island {
             self.vol_quiet_until = Some(Instant::now() + Duration::from_millis(1500));
             self.audio.borrow_mut().reconnect();
             self.last_vol = Some(self.audio.borrow().volume());
+        }
+    }
+
+    fn raise_notches(&mut self) {
+        for n in &mut self.notches {
+            // Окно может оказаться под неподвижным курсором. Это не начало наведения.
+            n.note_still();
+            defer(Act::Topmost(n.hwnd));
         }
     }
 
@@ -2676,25 +2750,6 @@ unsafe fn foreign_rect(h: HWND, pid: u32) -> Option<(RECT, bool)> {
     Some((r, c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd"))
 }
 
-fn fullscreen_foreground() -> Option<RECT> {
-    unsafe {
-        let h = GetForegroundWindow();
-        let (rc, taskbar) = foreign_rect(h, GetCurrentProcessId())?;
-        let style = GetWindowLongW(h, GWL_STYLE) as u32;
-        if taskbar || style & WS_CAPTION.0 == WS_CAPTION.0 || (IsZoomed(h).as_bool() && style & WS_THICKFRAME.0 != 0) {
-            return None;
-        }
-        let mut class = [0u16; 64];
-        let len = GetClassNameW(h, &mut class).max(0) as usize;
-        if ["MultitaskingViewFrame", "XamlExplorerHostIslandWindow"].iter().any(|name| class[..len].iter().copied().eq(name.encode_utf16()))
-            || !crate::winlist::is_on_current_desktop(h)
-        {
-            return None;
-        }
-        Some(rc)
-    }
-}
-
 /// Чужая строка меню (например MyDockFinder): тонкая полоса во всю ширину у верхнего края монитора.
 /// В её середине кнопок нет, поэтому чёлка над ней остаётся обычной. Панель задач сверху не пропускаем.
 fn is_top_bar(r: &RECT, notch: &RECT, mon: &RECT, tray: bool) -> bool {
@@ -2730,27 +2785,37 @@ fn covered(rects: &[(RECT, RECT)]) -> Vec<bool> {
     st.out
 }
 
-unsafe extern "system" fn on_winevent(_hook: HWINEVENTHOOK, _event: u32, h: HWND, id_object: i32, id_child: i32, _thread: u32, _time: u32) {
+unsafe extern "system" fn on_winevent(_hook: HWINEVENTHOOK, event: u32, h: HWND, id_object: i32, id_child: i32, _thread: u32, _time: u32) {
     if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 || h.0.is_null() {
         return;
     }
     if GetAncestor(h, GA_ROOT) != h {
         return;
     }
+    if matches!(event, EVENT_OBJECT_LOCATIONCHANGE | EVENT_OBJECT_NAMECHANGE)
+        && h != GetAncestor(GetForegroundWindow(), GA_ROOT)
+        && GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0
+    {
+        return;
+    }
     let hub = HUB.load(Ordering::Acquire);
-    if hub != 0 && !EV_PENDING.swap(true, Ordering::AcqRel) {
-        let _ = PostMessageW(Some(HWND(hub as *mut c_void)), WM_APP_WINEV, WPARAM(0), LPARAM(0));
+    if hub != 0 && !EV_PENDING.swap(true, Ordering::AcqRel)
+        && PostMessageW(Some(HWND(hub as *mut c_void)), WM_APP_WINEV, WPARAM(0), LPARAM(0)).is_err()
+    {
+        EV_PENDING.store(false, Ordering::Release);
     }
 }
 
-/// События окон, после которых может поменяться, что лежит под чёлкой. Без EVENT_OBJECT_LOCATIONCHANGE:
-/// оно приходит на каждое движение мыши и каретки; развёртывание активного окна ловим при входе курсора.
+/// События окон, после которых может поменяться верхний край экрана.
+/// Геометрию и заголовок отслеживаем у активного окна и окон поверх остальных.
 fn install_hooks() -> Vec<HWINEVENTHOOK> {
     let ranges = [
         (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
         (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
         (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
         (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
+        (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+        (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
         (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
     ];
     let mut hooks = Vec::new();
@@ -2902,6 +2967,11 @@ fn run_deferred() {
                             let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
                         }
                     }
+                    Act::SyncFullscreen => {
+                        // Строка меню может синхронно послать сообщения нашим окнам.
+                        let fullscreen = crate::menubar::sync_fullscreen();
+                        with_isl(|isl| isl.update_fullscreen(fullscreen));
+                    }
                     Act::Rebuild(force) => rebuild(force),
                     Act::OpenSettings(hinst) => crate::settings::open(hinst, crate::settings::SECTION_NOTCH),
                     Act::OpenCall(info, origin) => calls::open_app(&info, origin),
@@ -2943,9 +3013,10 @@ fn rebuild(force: bool) {
     }
     let hw: Vec<HWND> = fresh.iter().map(|n| n.hwnd).collect();
     let count = fresh.len();
+    let fullscreen = crate::menubar::sync_fullscreen();
     with_isl(|isl| {
         isl.notches = fresh;
-        isl.update_fullscreen();
+        isl.update_fullscreen(fullscreen);
         isl.update_cover();
         isl.update_timers();
     });
@@ -3004,7 +3075,7 @@ pub fn start(hinst: HINSTANCE) -> Result<()> {
         last_reconnect: Instant::now(),
     };
     isl.set_hooks(true);
-    isl.update_fullscreen();
+    isl.update_fullscreen(crate::menubar::sync_fullscreen());
     isl.update_cover();
     isl.update_timers();
     unsafe {
@@ -3450,7 +3521,7 @@ mod tests {
                     exe: "discord.exe".into(),
                     path: String::new(),
                     since: Instant::now() - Duration::from_secs(754),
-                    mic_muted: muted,
+                    mic_muted: Some(muted),
                     out_muted: muted,
                     has_out: true,
                     discord: calls::DiscordStatus { deafened: muted, can_toggle_mic: true, can_toggle_out: true, can_leave: true },
@@ -3477,6 +3548,7 @@ mod tests {
                 Shot { name: "music_wings", music: true, ..d },
                 Shot { name: "music_open", music: true, open: true, ..d },
                 Shot { name: "call_wings", call: true, ..d },
+                Shot { name: "call_summary", call: true, peek: true, ..d },
                 Shot { name: "split_music_call", music: true, call: true, ..d },
                 Shot { name: "split_swapped", music: true, call: true, rot: 1, ..d },
                 Shot { name: "call_open", call: true, open: true, ..d },
@@ -3488,6 +3560,7 @@ mod tests {
                 Shot { name: "pill_music_open", style: "pill", music: true, open: true, ..d },
                 Shot { name: "thin_idle", style: "thin", ..d },
                 Shot { name: "thin_music", style: "thin", music: true, ..d },
+                Shot { name: "thin_call_summary_muted", style: "thin", call: true, muted: true, peek: true, ..d },
                 Shot { name: "activity_idle", style: "activity", ..d },
                 Shot { name: "activity_peek", style: "activity", peek: true, ..d },
                 Shot { name: "activity_music", style: "activity", music: true, ..d },
@@ -3510,6 +3583,12 @@ mod tests {
                 n.in_band = false;
                 n.retarget();
                 assert_eq!(n.ghost, sh.ghost, "призрачный режим в кадре {}", sh.name);
+                let call_summary = sh.call && sh.peek;
+                if call_summary {
+                    assert_eq!(n.shown, Face { view: View::Call, open: false, summary: true });
+                    assert_eq!(n.content.value, 1.0);
+                    assert!(n.sw.value >= CALL_SUMMARY_MIN_W * s && n.sh.value >= SUMMARY_MIN_H * s);
+                }
                 if sh.ghost {
                     // курсор подошёл к призрачной чёлке
                     n.in_band = true;
@@ -3518,7 +3597,9 @@ mod tests {
                 if sh.press {
                     n.squeeze.target = 0.96;
                 }
-                settle(&mut n);
+                if !call_summary {
+                    settle(&mut n);
+                }
                 n.draw_frame();
                 let px = read_back(&n.g);
                 let at = |x: u32, y: u32| {
@@ -3526,6 +3607,17 @@ mod tests {
                     [px[o], px[o + 1], px[o + 2], px[o + 3]]
                 };
                 let shp = n.shape();
+                if call_summary {
+                    let x = shp.cx + shp.w / 2.0 - 19.0 * s;
+                    let y = shp.gap + shp.h / 2.0;
+                    let mic_drawn = ((x - 8.0 * s) as u32..=(x + 8.0 * s) as u32).any(|x| {
+                        ((y - 8.0 * s) as u32..=(y + 8.0 * s) as u32).any(|y| {
+                            let [_, green, red, _] = at(x, y);
+                            if sh.muted { red > green.saturating_add(50) } else { green > red.saturating_add(50) }
+                        })
+                    });
+                    assert!(mic_drawn, "{}: в первом кадре сводки справа нет индикатора микрофона", sh.name);
+                }
                 println!("{}: вид {:?}, главная {:?}, кружок {:?}, форма {:?}", sh.name, n.view, n.primary, n.secondary, shp);
                 assert!(at(1, ch - 2)[3] < 8, "{}: угол окна должен быть прозрачным", sh.name);
                 // никакой синевы нигде в кадре (тело и тень чёрные, значки белые, зелёные, красные)
@@ -3569,6 +3661,9 @@ mod tests {
                     p.copy_from_slice(&bgra);
                 }
                 over(cell, &px);
+                if call_summary {
+                    settle(&mut n);
+                }
             }
             save_png(&sheet, cw, ch * shots.len() as u32, &format!("{dir}\\island_all.png"));
             fake_music(&n, false);

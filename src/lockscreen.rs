@@ -34,6 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::gfx::{color, rect, Gfx};
+use crate::island::Style;
 
 pub const ENABLED: &str = "lockscreen";
 pub const LOCK_SOUNDS: &str = "lock_sounds";
@@ -47,6 +48,7 @@ const SHOW_TIME: Duration = Duration::from_millis(350);
 const HIDE_TIME: Duration = Duration::from_millis(450);
 const PREVIEW_TIME: Duration = Duration::from_secs(3);
 const MINUTE_TRANSITION: Duration = Duration::from_millis(280);
+const CLOCK_STRETCH: f32 = 1.30;
 fn sounds_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join("Music").join("MacSounds")
 }
@@ -72,7 +74,7 @@ fn enqueue(event: Event) {
     EVENTS.with(|events| events.borrow_mut().push(event));
 }
 
-/// Экран блокировки сейчас на экране: чёлка и док не должны подниматься поверх него.
+/// Экран блокировки рисует собственную чёлку. Окна рабочего стола остаются под ним.
 static SHOWING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn is_showing() -> bool {
@@ -754,7 +756,7 @@ struct MonitorWindow {
     sharp: Option<ID2D1Bitmap1>,
     blurred: Option<ID2D1Bitmap1>,
     desktop: D2D1_COLOR_F,
-    clock_glass: Glass,
+    notch: Option<D2D1_ROUNDED_RECT>,
     scale: f32,
     date_format: IDWriteTextFormat,
     time_format: IDWriteTextFormat,
@@ -763,7 +765,6 @@ struct MonitorWindow {
     previous_clock_face: Option<ClockFace>,
     clock_y: f32,
     time_size: f32,
-    clock_stretch: f32,
     sign_in: Option<SignIn>,
 }
 
@@ -792,7 +793,8 @@ impl MonitorWindow {
         gfx.visual.SetEffect(&opacity)?;
         let brush = d.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 1.0), None)?;
         let (width, height) = (w as f32, h as f32);
-        let scale = (GetDpiForWindow(hwnd) as f32 / 96.0).max(height / 1080.0).max(0.5)
+        let dpi_scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+        let scale = dpi_scale.max(height / 1080.0).max(0.5)
             .min(width / 410.0).min(height / 520.0);
         let desktop = GetSysColor(COLOR_DESKTOP);
         let channel = |shift: u32| ((desktop >> shift) & 255) as f32 / 255.0;
@@ -807,33 +809,24 @@ impl MonitorWindow {
         let blurred = sample.as_ref().and_then(|bitmap| {
             blur_bitmap(d, bitmap, bitmap.GetPixelSize(), 12.0).inspect_err(log_blur_error).ok()
         });
-        let clock_sample = sample.as_ref().and_then(|bitmap| {
-            blur_bitmap(d, bitmap, bitmap.GetPixelSize(), 1.25).ok()
-        });
-        let clock_glass = Glass::new(
-            &gfx, clock_sample.as_ref().or(sample.as_ref()).or(sharp.as_ref()),
-            &[(0.0, 0.56), (0.23, 0.37), (0.70, 0.22), (1.0, 0.31)],
-            &[(0.0, 0.97), (0.23, 0.62), (0.59, 0.27), (0.84, 0.15), (1.0, 0.40)],
-        )?;
-
+        let notch = lock_notch(width, dpi_scale, primary);
         let clock_y = height * if primary { 0.255 } else { 0.5 };
         let time_size = (height * 0.255).min(width * 0.28);
-        let clock_stretch = (height * 0.42 / time_size).clamp(1.65, 1.95);
         let (family, time_font) = clock_font(&gfx.dwrite);
-        let date_format = text_format(&gfx.dwrite, w!("Segoe UI"), DWRITE_FONT_WEIGHT_MEDIUM, 26.0 * scale)?;
+        let date_format = text_format(&gfx.dwrite, w!("Segoe UI"), DWRITE_FONT_WEIGHT_SEMI_BOLD, 22.0 * scale)?;
         let time_format = text_format(&gfx.dwrite, family, DWRITE_FONT_WEIGHT_SEMI_BOLD, time_size)?;
         let sign_in = primary.then(|| SignIn::new(&gfx, account, scale, sharp.as_ref())).transpose()?;
         Ok(Self {
-            hwnd, gfx, opacity, brush, sharp, blurred, desktop, clock_glass, scale,
+            hwnd, gfx, opacity, brush, sharp, blurred, desktop, notch, scale,
             date_format, time_format, time_font, clock_face: None, previous_clock_face: None,
-            clock_y, time_size, clock_stretch, sign_in,
+            clock_y, time_size, sign_in,
         })
     }
 
     fn set_time(&mut self, time: &[u16]) {
         self.previous_clock_face = self.clock_face.take();
         self.clock_face = self.time_font.as_ref().and_then(|font| {
-            ClockFace::new(&self.gfx, font, time, self.time_size, self.clock_y, self.clock_stretch, self.scale).ok()
+            ClockFace::new(&self.gfx, font, time, self.time_size, self.clock_y, self.scale).ok()
         });
     }
 
@@ -854,6 +847,10 @@ impl MonitorWindow {
             }
             self.brush.SetColor(&color(0.0, 0.0, 0.0, 0.20 * amount));
             d.FillRectangle(&bounds, &self.brush);
+            if let Some(notch) = &self.notch {
+                self.brush.SetColor(&color(0.0, 0.0, 0.0, 1.0));
+                d.FillRoundedRectangle(notch, &self.brush);
+            }
 
             let transform = translation(0.0, shift * s);
             d.SetTransform(&transform);
@@ -865,7 +862,7 @@ impl MonitorWindow {
                 d.DrawText(value, fmt, &area, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
             };
             let time_top = self.clock_face.as_ref().map_or(
-                self.clock_y - self.time_size * self.clock_stretch * 0.36, |face| face.bounds.top,
+                self.clock_y - self.time_size * CLOCK_STRETCH * 0.36, |face| face.top,
             );
             let date_bottom = time_top - 10.0 * s;
             text(&clock.date, &self.date_format, rect(0.0, date_bottom - 36.0 * s, w, date_bottom), 0.96);
@@ -874,20 +871,16 @@ impl MonitorWindow {
                     if let Some((shadow, area)) = &face.shadow {
                         d.DrawBitmap(shadow, Some(area), amount * alpha, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
                     }
-                    self.clock_glass.prepare(face.bounds, amount * alpha, 1.0);
-                    if let Some((lens, _)) = &self.clock_glass.lens {
-                        d.FillGeometry(&face.outline, lens, None);
-                    }
-                    d.FillGeometry(&face.outline, &self.clock_glass.tint, None);
-                    d.DrawGeometry(&face.outline, &self.clock_glass.rim, 1.45 * s, None);
+                    self.brush.SetColor(&color(1.0, 1.0, 1.0, 0.90 * amount * alpha));
+                    d.FillGeometry(&face.outline, &self.brush, None);
                 } else {
                     let half = self.time_size * 0.76;
                     d.SetTransform(&Matrix3x2 {
-                        m22: self.clock_stretch,
-                        m32: transform.m32 + self.clock_y * (1.0 - self.clock_stretch),
+                        m22: CLOCK_STRETCH,
+                        m32: transform.m32 + self.clock_y * (1.0 - CLOCK_STRETCH),
                         ..transform
                     });
-                    text(time, &self.time_format, rect(0.0, self.clock_y - half, w, self.clock_y + half), 0.94 * alpha);
+                    text(time, &self.time_format, rect(0.0, self.clock_y - half, w, self.clock_y + half), 0.90 * alpha);
                     d.SetTransform(&transform);
                 }
             };
@@ -906,6 +899,30 @@ impl MonitorWindow {
             self.gfx.swap.Present(0, DXGI_PRESENT(0)).ok()
         }
     }
+}
+
+fn lock_notch(screen_width: f32, dpi_scale: f32, primary: bool) -> Option<D2D1_ROUNDED_RECT> {
+    if !primary && crate::setting("notch_all_screens").is_some_and(|v| v.trim() == "0") {
+        return None;
+    }
+    let style = crate::setting("notch_style").as_deref().map_or(Style::Classic, Style::parse);
+    let width_factor = crate::setting("notch_width").and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite()).unwrap_or(1.0).clamp(0.8, 1.3);
+    let scale = dpi_scale * crate::ui_size();
+    let (width, height, radius, gap) = match style {
+        Style::Pill => (150.0, 26.0, 13.0, 5.0),
+        Style::Thin => (190.0, 6.0, 3.0, 0.0),
+        // На блокировке чёлка видна и в режиме «Только при активности».
+        Style::Classic | Style::Activity => (176.0, 28.0, 10.0, 0.0),
+    };
+    let half = (width * width_factor * scale).min(screen_width) / 2.0;
+    let center = screen_width / 2.0;
+    let top = if gap > 0.0 { gap } else { -radius - 1.0 };
+    Some(D2D1_ROUNDED_RECT {
+        rect: rect(center - half, top * scale, center + half, (gap + height) * scale),
+        radiusX: radius * scale,
+        radiusY: radius * scale,
+    })
 }
 
 impl Drop for MonitorWindow {
@@ -1064,12 +1081,12 @@ unsafe fn glass_gradient(d: &ID2D1DeviceContext, values: &[(f32, f32)]) -> Resul
 
 struct ClockFace {
     outline: ID2D1TransformedGeometry,
-    bounds: D2D_RECT_F,
+    top: f32,
     shadow: Option<(ID2D1Bitmap1, D2D_RECT_F)>,
 }
 
 impl ClockFace {
-    fn new(gfx: &Gfx, font: &IDWriteFontFace, time: &[u16], size: f32, y: f32, stretch: f32, scale: f32) -> Result<Self> {
+    fn new(gfx: &Gfx, font: &IDWriteFontFace, time: &[u16], size: f32, y: f32, scale: f32) -> Result<Self> {
         let codepoints = (*b"0123456789:").map(u32::from);
         let mut indices = [0; 11];
         let mut metrics = [DWRITE_GLYPH_METRICS::default(); 11];
@@ -1113,15 +1130,14 @@ impl ClockFace {
             )?;
             sink.Close()?;
             let half_width = total * px * 0.5;
-            let half_height = font_metrics.capHeight as f32 * px * stretch * 0.5;
+            let half_height = font_metrics.capHeight as f32 * px * CLOCK_STRETCH * 0.5;
             let cx = gfx.w as f32 * 0.5;
             let transform = Matrix3x2 {
-                m22: stretch, m31: cx - half_width, m32: y + half_height, ..Matrix3x2::identity()
+                m22: CLOCK_STRETCH, m31: cx - half_width, m32: y + half_height, ..Matrix3x2::identity()
             };
             let outline = gfx.d2d_factory.CreateTransformedGeometry(&path, &transform)?;
             let shadow = clock_shadow(&gfx.d2d, &outline, outline.GetBounds(None)?, scale).ok();
-            let bounds = rect(cx - half_width, y - half_height, cx + half_width, y + half_height);
-            Ok(Self { outline, bounds, shadow })
+            Ok(Self { outline, top: y - half_height, shadow })
         }
     }
 }
@@ -1146,7 +1162,7 @@ fn clock_font(dw: &IDWriteFactory) -> (PCWSTR, Option<IDWriteFontFace>) {
                 return (family, Some(face));
             }
         }
-        // В типографской коллекции Display Semibold может быть экземпляром общего семейства.
+        // Оптический размер Display может быть отдельным экземпляром общего семейства.
         let family = w!("Segoe UI Variable");
         let axes = [
             DWRITE_FONT_AXIS_VALUE { axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT, value: 600.0 },
@@ -1203,7 +1219,7 @@ unsafe fn draw_fill(d: &ID2D1DeviceContext, bitmap: &ID2D1Bitmap1, target: D2D_R
 
 unsafe fn wallpaper_sample(gfx: &Gfx, sharp: &ID2D1Bitmap1, desktop: D2D1_COLOR_F) -> Result<ID2D1Bitmap1> {
     let d = &gfx.d2d;
-    // Одна уменьшенная копия обоев для стекла часов и размытия при появлении экрана.
+    // Уменьшенная копия обоев для размытия при появлении экрана.
     let size = D2D_SIZE_U { width: gfx.w.div_ceil(4), height: gfx.h.div_ceil(4) };
     let small = d.CreateBitmap(size, None, 0, &bitmap_properties(D2D1_BITMAP_OPTIONS_TARGET))?;
     let old_target = d.GetTarget()?;
@@ -1218,7 +1234,7 @@ unsafe fn wallpaper_sample(gfx: &Gfx, sharp: &ID2D1Bitmap1, desktop: D2D1_COLOR_
 }
 
 unsafe fn clock_shadow(d: &ID2D1DeviceContext, outline: &ID2D1TransformedGeometry, bounds: D2D_RECT_F, scale: f32) -> Result<(ID2D1Bitmap1, D2D_RECT_F)> {
-    let sigma = 6.5 * scale;
+    let sigma = 5.0 * scale;
     let pad = (4.0 * sigma).ceil();
     let left = bounds.left.floor() - pad;
     let top = bounds.top.floor() - pad;
@@ -1227,7 +1243,7 @@ unsafe fn clock_shadow(d: &ID2D1DeviceContext, outline: &ID2D1TransformedGeometr
         height: (bounds.bottom.ceil() + pad - top) as u32,
     };
     let mask = d.CreateBitmap(size, None, 0, &bitmap_properties(D2D1_BITMAP_OPTIONS_TARGET))?;
-    let black = d.CreateSolidColorBrush(&color(0.0, 0.0, 0.0, 0.68), None)?;
+    let black = d.CreateSolidColorBrush(&color(0.0, 0.0, 0.0, 0.28), None)?;
     let old_target = d.GetTarget()?;
     d.SetTarget(&mask);
     d.BeginDraw();
@@ -1239,7 +1255,7 @@ unsafe fn clock_shadow(d: &ID2D1DeviceContext, outline: &ID2D1TransformedGeometr
     d.SetTarget(&old_target);
     drawn?;
 
-    let y = top + 4.5 * scale;
+    let y = top + 3.0 * scale;
     let shadow = blur_bitmap(d, &mask, size, sigma)?;
     Ok((shadow, rect(left, y, left + size.width as f32, y + size.height as f32)))
 }

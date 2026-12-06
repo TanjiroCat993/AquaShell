@@ -46,8 +46,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::anim::Spring;
-use crate::dockglass::{DockGlass, DockParams, PopupBackdrop};
+use crate::dockglass::{DockGlass, DockParams, PopupBackdrop, WM_APP_BACKDROP};
 use crate::gfx::{color, rect, Gfx};
+use crate::settings::{glass_style, GlassStyle};
 
 const CLASS: PCWSTR = w!("AquaShellPreview");
 /// верхнее окно: уголки миниатюр и кнопки поверх них
@@ -466,6 +467,7 @@ struct Pv {
     g: Gfx,
     glass: Option<DockGlass>,
     background: Option<PopupBackdrop>,
+    glass_style: GlassStyle,
     pending_thumbs: Option<mpsc::Receiver<Thumbnails>>,
     brush: ID2D1SolidColorBrush,
     title_fmt: IDWriteTextFormat,
@@ -811,6 +813,7 @@ impl Pv {
             g,
             glass,
             background: None,
+            glass_style: if test { GlassStyle::Liquid } else { GlassStyle::Plain },
             pending_thumbs: None,
             brush,
             title_fmt,
@@ -1090,12 +1093,27 @@ impl Pv {
         }
     }
 
-    /// Фон стекла сейчас: обои (режим «видно на скриншотах») или снимок экрана под окном.
+    /// Принять кадр из захвата монитора или снимок, сделанный перед показом.
     fn refresh_backdrop(&mut self) {
         if let (Some(gl), Some(background)) = (&self.glass, &mut self.background) {
             if background.update(gl, &self.g) {
                 self.kick();
             }
+        }
+    }
+
+    fn apply_glass_style(&mut self, style: GlassStyle) {
+        self.glass_style = style;
+        if style == GlassStyle::Plain {
+            self.background = None;
+        } else if let Some(glass) = self.glass.as_ref().filter(|_| self.background.is_none()) {
+            let hmon = HMONITOR(self.hmon as *mut _);
+            self.background = if self.window_on {
+                PopupBackdrop::while_visible(&self.g, glass, hmon, self.mon, self.hwnd, self.win, self.excluded)
+            } else {
+                PopupBackdrop::new(&self.g, hmon, self.mon, self.hwnd, [self.win.left, self.win.top], self.excluded, Some(self.win))
+            };
+            self.refresh_backdrop();
         }
     }
 
@@ -1107,11 +1125,6 @@ impl Pv {
         let same_anchor = self.anchor == (ax, ay);
         self.anchor = (ax, ay);
         let overlap = was_visible && self.cards.iter().any(|c| !c.removing && wins.iter().any(|w| w.0 == c.hwnd));
-        if !was_visible || (!overlap && !same_anchor) {
-            self.background = self.glass.as_ref().map(|_| PopupBackdrop::new(
-                HMONITOR(self.hmon as *mut _), self.mon, self.win.left, self.win.top, !self.excluded,
-            ));
-        }
         self.pending_thumbs = None;
         let mut old: Vec<Card> = std::mem::take(&mut self.cards);
         if !overlap {
@@ -1154,6 +1167,9 @@ impl Pv {
         if self.cards.iter().all(|c| c.removing) {
             self.hide();
             return;
+        }
+        if !self.test {
+            self.apply_glass_style(glass_style("preview"));
         }
         if !was_visible {
             self.relayout(true);
@@ -1287,6 +1303,7 @@ impl Pv {
         let lq = self.liquid.value.clamp(0.0, 1.0);
         let glass = &self.glass;
         let mix = if self.test && glass.is_some() { 1.0 } else { self.background.as_ref().map_or(0.0, PopupBackdrop::mix) };
+        let card_mix = if self.glass_style == GlassStyle::Liquid { mix } else { 0.0 };
         let rects: Vec<(CardLay, f32)> = self.cards.iter().map(|c| (self.card_now(c), self.card_alpha(c))).collect();
         let (cr, tr_, icon_px) = (CARD_R * s, THUMB_R * s, ICON_PX * s);
         self.g.clear();
@@ -1299,30 +1316,31 @@ impl Pv {
                     panel_center: [(p.l + p.r) / 2.0, (p.t + p.b) / 2.0],
                     panel_half: [p.w() / 2.0, p.h() / 2.0],
                     radius,
-                    // матовое в покое, жидкое при наведении (как у дока)
-                    liquid: 0.18 + 0.82 * lq,
+                    liquid: 0.82 + 0.18 * lq,
                     time,
                     dpi: s,
                     mouse,
                     opacity: op,
                     ..Default::default()
                 };
-                gl.draw_popup(&self.g, &params, mix);
-                // карточка под курсором: своя стеклянная плитка (линза поверх панели)
-                for (c, (r, a)) in self.cards.iter().zip(&rects) {
-                    let hv = c.hov.value.clamp(0.0, 1.0);
-                    if hv < 0.003 || *a < 0.003 || r.card.w() < 4.0 {
-                        continue;
+                gl.draw_popup(&self.g, &params, self.glass_style, mix);
+                if card_mix > 0.003 {
+                    // Линза под курсором в режиме Liquid Glass.
+                    for (c, (r, a)) in self.cards.iter().zip(&rects) {
+                        let hv = c.hov.value.clamp(0.0, 1.0);
+                        if hv < 0.003 || *a < 0.003 || r.card.w() < 4.0 {
+                            continue;
+                        }
+                        let card = DockParams {
+                            panel_center: [(r.card.l + r.card.r) / 2.0, (r.card.t + r.card.b) / 2.0],
+                            panel_half: [r.card.w() / 2.0, r.card.h() / 2.0],
+                            radius: cr.min(r.card.h() / 2.0),
+                            liquid: 0.90 + 0.10 * lq,
+                            opacity: hv * a * 0.92,
+                            ..params
+                        };
+                        gl.draw_popup(&self.g, &card, self.glass_style, card_mix);
                     }
-                    let card = DockParams {
-                        panel_center: [(r.card.l + r.card.r) / 2.0, (r.card.t + r.card.b) / 2.0],
-                        panel_half: [r.card.w() / 2.0, r.card.h() / 2.0],
-                        radius: cr.min(r.card.h() / 2.0),
-                        liquid: 0.55 + 0.45 * lq,
-                        opacity: hv * a * 0.92,
-                        ..params
-                    };
-                    gl.draw_popup(&self.g, &card, mix);
                 }
             }
         }
@@ -1333,7 +1351,8 @@ impl Pv {
             if op > 0.003 {
                 if glass.is_none() {
                     // запасная панель без шейдера
-                    self.fill_rr(p, radius, color(0.11, 0.11, 0.13, 0.90 * op));
+                    self.fill_rr(p, radius, color(0.11, 0.11, 0.12, 0.96 * op));
+                    self.stroke_rr(p, radius, color(1.0, 1.0, 1.0, 0.10 * op), 1.0);
                 }
                 // 1) подложки: подсветка наведения (без стекла), тёмная подложка живых миниатюр, заглушки свёрнутых
                 for (c, (r, a)) in self.cards.iter().zip(&rects) {
@@ -1343,7 +1362,7 @@ impl Pv {
                     }
                     let hv = c.hov.value.clamp(0.0, 1.0);
                     if hv > 0.003 {
-                        self.fill_rr(r.card, cr, color(1.0, 1.0, 1.0, 0.10 * hv * a * (1.0 - mix)));
+                        self.fill_rr(r.card, cr, color(1.0, 1.0, 1.0, 0.10 * hv * a * (1.0 - card_mix)));
                     }
                     let rc = round_rect(r.thumb);
                     let tb = R::new(rc.left as f32, rc.top as f32, rc.right as f32, rc.bottom as f32);
@@ -1719,6 +1738,12 @@ impl Pv {
     fn on_message(&mut self, msg: u32, wp: WPARAM, lp: LPARAM, post: &mut Post) -> Option<LRESULT> {
         let mouse = || ((lp.0 & 0xFFFF) as u16 as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as f32);
         match msg {
+            WM_APP_BACKDROP => {
+                if self.shown {
+                    self.refresh_backdrop();
+                }
+                Some(LRESULT(0))
+            }
             WM_NCHITTEST => {
                 // вне панели мышь проходит насквозь к доку (он в том же потоке)
                 let (sx, sy) = mouse();
@@ -1983,6 +2008,7 @@ fn take_spare(hmon: isize) -> Option<Pv> {
 fn stash(mut st: Pv) {
     st.stop_watch();
     st.pending_thumbs = None;
+    st.background = None;
     st.cards.clear();
     st.window_on = false;
     st.shown = false;
@@ -2206,18 +2232,25 @@ pub fn frame() {
     }
 }
 
-/// Перечитать ключи dock_preview, dock_preview_size, dock_preview_delay_ms (dock_visible: при следующем показе).
+/// Перечитать настройки карточек и стекла. Режим dock_visible применяется при следующем показе.
 pub fn reload_settings() {
     let new = parse_config(&store_get);
     let old = CONFIG.with(|c| c.replace(Some(new)));
+    let style = glass_style("preview");
     STATE.with(|m| {
         let Ok(mut g) = m.try_borrow_mut() else { return };
         let Some(p) = g.as_mut() else { return };
         p.cfg = new;
         if !new.enabled {
             p.hide();
-        } else if p.shown && old.map(|o| o.size != new.size).unwrap_or(true) {
-            p.relayout(false);
+        } else if p.shown {
+            if old.map(|o| o.size != new.size).unwrap_or(true) {
+                p.relayout(false);
+            }
+            if p.glass_style != style {
+                p.apply_glass_style(style);
+                p.kick();
+            }
         }
     });
 }

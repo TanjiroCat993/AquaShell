@@ -237,21 +237,11 @@ static TICK: Mutex<TickState> = Mutex::new(TickState { deadline: None, running: 
 static TICK_HOLD: AtomicBool = AtomicBool::new(false);
 static TICK_WAV: OnceLock<Vec<u8>> = OnceLock::new();
 
-/// Свой «тук» в памяти: синус 940 Гц с обертоном, атака 3 мс, затухание около 70 мс. Моно, 16 бит, 44,1 кГц.
+/// Мягкий «тук» со спадом частоты за 45 мс.
 fn tick_wav() -> Vec<u8> {
     const RATE: u32 = 44_100;
-    let n = (RATE as f32 * 0.085) as usize;
-    let mut pcm: Vec<i16> = Vec::with_capacity(n);
-    for i in 0..n {
-        let t = i as f32 / RATE as f32;
-        let attack = (t / 0.003).min(1.0);
-        let decay = (-t / 0.020).exp();
-        let tail = ((0.085 - t) / 0.012).clamp(0.0, 1.0);
-        let tau = std::f32::consts::TAU;
-        let wave = (tau * 940.0 * t).sin() + 0.22 * (tau * 1880.0 * t).sin();
-        pcm.push((wave / 1.22 * attack * decay * tail * 0.55 * 32767.0) as i16);
-    }
-    let data = (pcm.len() * 2) as u32;
+    const N: u32 = RATE * 45 / 1000;
+    let data = N * 2;
     let mut w = Vec::with_capacity(44 + data as usize);
     w.extend_from_slice(b"RIFF");
     w.extend_from_slice(&(36 + data).to_le_bytes());
@@ -265,8 +255,17 @@ fn tick_wav() -> Vec<u8> {
     w.extend_from_slice(&16u16.to_le_bytes());
     w.extend_from_slice(b"data");
     w.extend_from_slice(&data.to_le_bytes());
-    for s in pcm {
-        w.extend_from_slice(&s.to_le_bytes());
+    let end = (N - 1) as f32 / RATE as f32;
+    let fade = |x: f32| (1.0 - (std::f32::consts::PI * x.clamp(0.0, 1.0)).cos()) * 0.5;
+    for i in 0..N {
+        let t = i as f32 / RATE as f32;
+        let envelope = fade(t / 0.002) * (-t / 0.012).exp() * fade((end - t) / 0.008);
+        // Интеграл линейного спада частоты с 1100 до 650 Гц даёт непрерывную фазу.
+        let phase = std::f32::consts::TAU * t * (1100.0 + 0.5 * (650.0 - 1100.0) * t / end);
+        let wave = phase.sin() + 0.12 * (2.0 * phase).sin();
+        // С этой огибающей пиковый уровень около -18 dBFS.
+        let sample = (wave * envelope * 0.145 * i16::MAX as f32) as i16;
+        w.extend_from_slice(&sample.to_le_bytes());
     }
     w
 }
@@ -281,6 +280,7 @@ fn play_tick() {
     }
     let wav = TICK_WAV.get_or_init(tick_wav);
     unsafe {
+        // Громкость потока уже масштабируется новой общей громкостью устройства.
         // SND_MEMORY + SND_ASYNC: буфер статический, живёт до конца программы
         let _ = PlaySoundW(PCWSTR(wav.as_ptr() as *const u16), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
     }

@@ -22,8 +22,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::Matrix3x2;
 
 use crate::anim::Spring;
-use crate::dockglass::PopupBackdrop;
+use crate::dockglass::{PopupBackdrop, WM_APP_BACKDROP};
 use crate::gfx::{color, rect, Gfx};
+use crate::settings::{glass_style, GlassStyle};
 
 pub const WM_APP_MENU: u32 = 0x8000 + 10;
 
@@ -228,6 +229,8 @@ struct Menu {
     /// Шейдер матовой подложки и жидкого стекла.
     glass: Option<crate::dockglass::DockGlass>,
     background: Option<PopupBackdrop>,
+    glass_style: GlassStyle,
+    excluded: bool,
     /// форма панели и ободка той же кривой, что у шейдера стекла: углы без светлых «ушек»
     shape: Option<ID2D1PathGeometry1>,
     rim_shape: Option<ID2D1PathGeometry1>,
@@ -448,6 +451,16 @@ pub(crate) fn finish_closing() {
     }
 }
 
+pub(crate) fn reload_settings() {
+    let style = glass_style("menus");
+    MENU.with(|state| {
+        let Ok(mut state) = state.try_borrow_mut() else { return };
+        if let Some(menu) = state.as_mut().filter(|menu| !menu.closing && menu.glass_style != style) {
+            menu.apply_glass_style(style);
+        }
+    });
+}
+
 fn show_inner(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32, dock: Option<(bool, Option<DockJump>, Instant)>) -> Result<()> {
     let s = if scale.is_finite() && scale > 0.1 { scale } else { 1.0 };
     unsafe {
@@ -539,8 +552,17 @@ fn show_inner(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32, doc
         crate::preview::hide_for_menu();
         let visible = dock.as_ref().map_or_else(crate::dock::popups_visible, |(visible, _, _)| *visible);
         let affinity = if visible { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE };
-        let wallpaper = SetWindowDisplayAffinity(hwnd, affinity).is_err() || visible;
-        let background = glass.as_ref().map(|_| PopupBackdrop::new(hmon, mon, bounds.left, bounds.top, wallpaper));
+        let excluded = SetWindowDisplayAffinity(hwnd, affinity).is_ok() && !visible;
+        let glass_style = glass_style("menus");
+        let background = if glass.is_some() && glass_style != GlassStyle::Plain {
+            // Для расширяемого меню снимок покрывает и область будущих пунктов.
+            let snapshot = (mi.rcMonitor.bottom > mi.rcMonitor.top).then_some(RECT {
+                left: bounds.left, right: bounds.left + g.w as i32, ..mon
+            });
+            PopupBackdrop::new(&g, hmon, mon, hwnd, [bounds.left, bounds.top], excluded, snapshot)
+        } else {
+            None
+        };
         let first_item_opacity = if dock.is_some() { 1.0 } else { 0.72 };
         let mut menu = {
             let mf = m as f32;
@@ -582,6 +604,8 @@ fn show_inner(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32, doc
                 panel,
                 glass,
                 background,
+                glass_style,
+                excluded,
                 shape,
                 rim_shape,
                 // появление растёт от края, ближнего к точке вызова
@@ -653,6 +677,23 @@ fn show_inner(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32, doc
 }
 
 impl Menu {
+    fn apply_glass_style(&mut self, style: GlassStyle) {
+        self.glass_style = style;
+        if style == GlassStyle::Plain {
+            self.background = None;
+        } else if let Some(glass) = self.glass.as_ref().filter(|_| self.background.is_none()) {
+            unsafe {
+                let mut win = RECT::default();
+                let hmon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+                if GetWindowRect(self.hwnd, &mut win).is_ok() && GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                    self.background = PopupBackdrop::while_visible(&self.g, glass, hmon, mi.rcMonitor, self.hwnd, win, self.excluded);
+                }
+            }
+        }
+        self.ensure_timer();
+    }
+
     fn retire(mut self) {
         self.stop_timer();
         if self.dock.is_some() && unsafe { self.g.d3d.GetDeviceRemovedReason() }.is_ok() {
@@ -736,8 +777,8 @@ impl Menu {
         let edge = (6.0 * self.s).round() as i32;
         let pt = (dock.y - ph).min(dock.mon.bottom - edge - ph).max(dock.mon.top);
         let pw = (self.panel.right - self.panel.left) as i32;
-        if let Some(background) = &mut self.background {
-            background.move_to(dock.left, pt - m);
+        if let (Some(background), Some(gl)) = (&mut self.background, &self.glass) {
+            background.move_to(gl, &self.g, dock.left, pt - m);
         }
         self.panel.bottom = (m + ph) as f32;
         self.anchor.1 = self.panel.bottom;
@@ -910,7 +951,7 @@ impl Menu {
             return;
         }
         let items_done = self.items_k.iter().all(|k| k.settled() && (closing || k.target >= 1.0));
-        let loading = self.background.as_ref().is_some_and(PopupBackdrop::needs_update);
+        let loading = self.background.as_ref().is_some_and(|bg| bg.fading_at(now));
         if !loading && items_done && self.opacity.settled() && self.scale.settled() && self.hl_y.settled() && self.hl_a.settled() {
             self.stop_timer();
         }
@@ -961,15 +1002,14 @@ impl Menu {
                     panel_center: [ax + (cx - ax) * k, ay + (cy - ay) * k],
                     panel_half: [(p.right - p.left) / 2.0 * k, (p.bottom - p.top) / 2.0 * k],
                     radius: RADIUS * s * k,
-                    liquid: 0.72,
+                    liquid: 1.0,
                     dpi: s,
                     mouse: [-1.0, -1.0],
                     opacity: op,
-                    _pad: 1.0,
                     ..Default::default()
                 };
                 let mix = self.background.as_ref().map_or(0.0, PopupBackdrop::mix);
-                gl.draw_popup(&self.g, &params, mix);
+                gl.draw_popup(&self.g, &params, self.glass_style, mix);
             }
         }
         let res = unsafe {
@@ -1022,7 +1062,7 @@ impl Menu {
                 let e = i as f32 * 2.1 * s;
                 self.fill_rr(rect(p.left - e, p.top - e + dy, p.right + e, p.bottom + e + dy), r + e, color(0.0, 0.0, 0.0, 0.035));
             }
-            self.fill_shape(p, r, color(0.11, 0.11, 0.13, 1.0));
+            self.fill_shape(p, r, color(0.11, 0.11, 0.12, 0.96));
         }
 
         // скользящая подсветка
@@ -1196,6 +1236,12 @@ impl Menu {
             WM_TIMER => {
                 if wp.0 == T_ANIM {
                     self.tick(post);
+                }
+                Some(LRESULT(0))
+            }
+            WM_APP_BACKDROP => {
+                if !self.closing && self.background.is_some() {
+                    self.ensure_timer();
                 }
                 Some(LRESULT(0))
             }
@@ -1443,6 +1489,8 @@ pub(crate) mod jumplist_preview {
                 panel: rect(mf, mf, mf + pw as f32, mf + ph as f32),
                 glass,
                 background: None,
+                glass_style: GlassStyle::Liquid,
+                excluded: false,
                 shape: squircle(&g.d2d_factory, rect(mf, mf, mf + pw as f32, mf + ph as f32), RADIUS * s),
                 rim_shape: squircle(&g.d2d_factory, rect(mf + 0.5, mf + 0.5, mf + pw as f32 - 0.5, mf + ph as f32 - 0.5), RADIUS * s - 0.5),
                 anchor: (mf + pw as f32 / 2.0, mf + ph as f32),
@@ -1481,13 +1529,13 @@ pub(crate) mod jumplist_preview {
                     panel_center: [(p.left + p.right) / 2.0, (p.top + p.bottom) / 2.0],
                     panel_half: [(p.right - p.left) / 2.0, (p.bottom - p.top) / 2.0],
                     radius: RADIUS * s,
-                    liquid: 0.72,
+                    liquid: 1.0,
                     dpi: s,
                     mouse: [-1.0, -1.0],
                     opacity: 1.0,
                     ..Default::default()
                 };
-                gl.draw_panel(&menu.g, &params);
+                gl.draw_popup(&menu.g, &params, menu.glass_style, 1.0);
             }
             let d = menu.g.d2d.clone();
             d.BeginDraw();
