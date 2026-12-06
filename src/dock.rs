@@ -18,6 +18,7 @@ use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{CoCreateInstance, IDataObject, IPersistFile, CLSCTX_INPROC_SERVER, DVASPECT_CONTENT, FORMATETC, STGM_READ, TYMED_HGLOBAL};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{
     IDropTarget, IDropTarget_Impl, OleInitialize, OleUninitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK,
     DROPEFFECT_MOVE, DROPEFFECT_NONE,
@@ -35,7 +36,7 @@ use crate::dockglass::{Backdrop, DockGlass, DockParams, WM_APP_BACKDROP};
 use crate::gfx::{color, rect, Gfx};
 use crate::icons;
 use crate::menu::{self, MenuItem, WM_APP_MENU};
-use crate::winlist::{self, AppWindow, Watcher, WM_APP_WINDOWS};
+use crate::winlist::{self, AppWindow, Watcher, WM_APP_DESKTOP_SWITCH, WM_APP_WINDOWS};
 
 const MDF: &str = "C:\\MyDockFinder";
 const TRASH: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
@@ -53,14 +54,22 @@ const T_PREVIEW: usize = 5;
 const T_PVHIDE: usize = 6;
 /// перетаскивание значка: опрос Esc (док не получает фокус клавиатуры, WM_KEYDOWN к нему не приходит)
 const T_DRAGKEY: usize = 7;
+const T_DESKTOP_ACTIVATE: usize = 8;
 /// поток корзины закончил перемещение файлов: обновить значок корзины
 const WM_APP_TRASHED: u32 = 0x8000 + 31;
+/// RegisterShellHookWindow: HSHELL_REDRAW и старший бит (вместе это HSHELL_FLASH)
+const HSHELL_REDRAW_: usize = 6;
+const HSHELL_HIGHBIT_: usize = 0x8000;
 /// сдвиг мыши (px), после которого нажатие становится перетаскиванием
 const DRAG_START_PX: f32 = 4.0;
 /// MK_LBUTTON в wParam сообщений мыши
 const MK_LBUTTON_: usize = 0x0001;
 /// окно дока делаем по максимуму увеличения: размер и увеличение меняются на лету без пересоздания
 const WIN_MAG_MAX: f32 = 128.0;
+pub(crate) const MIN_ICON_SIZE: f32 = 20.0;
+pub(crate) const MAX_RESERVE: f32 = 160.0;
+// Радиус размытия тени в dock.hlsl.
+const SHADOW_BLUR: f32 = 18.0;
 /// закреплённый разделитель в dock.txt
 const SEP_PATH: &str = "---";
 
@@ -122,8 +131,11 @@ fn run_deferred() {
 thread_local! {
     /// события, пришедшие, пока состояние было занято (повторный вход): доделаем в следующем кадре
     static LOST_WINDOWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LOST_DESKTOP_SWITCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LOST_BACKDROP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TASKBAR_CREATED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// RegisterWindowMessage("SHELLHOOK"): HSHELL_FLASH и прочее от RegisterShellHookWindow
+    static SHELL_MSG: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static REFRESHES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -161,6 +173,20 @@ enum Kind {
     Trash,
 }
 
+#[derive(Clone, Eq, Hash, PartialEq)]
+enum IconSource {
+    Path,
+    LiveExe(String),
+    Package(String),
+    Window(isize),
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct IconKey {
+    app: String,
+    source: IconSource,
+}
+
 struct Item {
     key: String,
     kind: Kind,
@@ -173,10 +199,11 @@ struct Item {
     /// окна на других мониторах: (окно, номер экрана с 1)
     other: Vec<(isize, usize)>,
     active: bool,
+    run_dot: Spring,
     appear: Spring,
     removing: bool,
     bmp: Option<ID2D1Bitmap1>,
-    bmp_key: String,
+    bmp_key: Option<IconKey>,
     bounce_t0: Option<Instant>,
     /// 1 = место значка в ряду занято, 0 = значок поднят перетаскиванием (место схлопнуто)
     hole: Spring,
@@ -184,6 +211,18 @@ struct Item {
     pre: Spring,
     /// подсветка: над значком держат файлы из Проводника
     hl: Spring,
+    /// непрочитанное по заголовку окна ("(3) Discord", "Telegram (5)"), 0 = нет бейджа
+    badge: u32,
+    /// бейдж: 0..1 масштаб появления (пружина с отскоком)
+    badge_pop: Spring,
+    /// бейдж уже считали хотя бы раз (рост при первом подсчёте не повод прыгать)
+    badge_seen: bool,
+    /// когда последний раз прыгали из-за роста бейджа
+    badge_jump: Option<Instant>,
+    /// прыжки «обрати внимание» или при росте бейджа: начало, число прыжков, высота в долях значка
+    jump: Option<(Instant, u32, f32)>,
+    /// последнее «обрати внимание» (HSHELL_FLASH): повтор не раньше, чем пользователь заглянет в программу
+    attn: Option<Instant>,
 }
 
 impl Item {
@@ -197,15 +236,112 @@ impl Item {
             here: Vec::new(),
             other: Vec::new(),
             active: false,
+            run_dot: Spring::unit(0.0, 0.28, 0.65),
             appear,
             removing: false,
             bmp: None,
-            bmp_key: String::new(),
+            bmp_key: None,
             bounce_t0: None,
             hole: Spring::unit(1.0, 0.3, 0.92),
             pre: Spring::unit(0.0, 0.3, 0.92),
             hl: Spring::unit(0.0, 0.18, 1.0),
+            badge: 0,
+            badge_pop: Spring::unit(0.0, 0.32, 0.55),
+            badge_seen: false,
+            badge_jump: None,
+            jump: None,
+            attn: None,
         }
+    }
+
+    fn set_run_dot(&mut self, visible: bool) {
+        let damping = if visible { 0.65 } else { 1.0 };
+        self.run_dot.damping = 2.0 * damping * self.run_dot.stiffness.sqrt();
+        self.run_dot.set(if visible { 1.0 } else { 0.0 });
+    }
+
+    /// Начать прыжки (если уже прыгает, не перебивать).
+    fn start_jump(&mut self, count: u32, height: f32) {
+        if self.jump.is_none() && self.bounce_t0.is_none() {
+            self.jump = Some((Instant::now(), count, height));
+        }
+    }
+}
+
+/// Прыжки как в macOS: каждый следующий ниже и короче (мяч теряет энергию), полёт по параболе.
+/// t: секунды от начала, count: прыжков, height: высота первого в долях значка.
+/// Подъём в долях значка или None, когда прыжки кончились.
+fn jump_lift(t: f32, count: u32, height: f32) -> Option<f32> {
+    // первый прыжок 0.5 с, высота каждого следующего 0.62 от прошлого, длительность как корень из высоты
+    const FIRST: f32 = 0.5;
+    const DECAY: f32 = 0.62;
+    if t < 0.0 {
+        return Some(0.0);
+    }
+    let mut t0 = 0.0;
+    let mut h = height;
+    for _ in 0..count {
+        let d = FIRST * (h / height.max(0.001)).sqrt();
+        if t < t0 + d {
+            let u = (t - t0) / d;
+            return Some(h * 4.0 * u * (1.0 - u));
+        }
+        t0 += d;
+        h *= DECAY;
+    }
+    None
+}
+
+/// Браузеры: число в заголовке это вкладка (YouTube, почта), а не уведомления самой программы.
+const BROWSERS: [&str; 9] = ["browser", "chrome", "msedge", "firefox", "opera", "brave", "vivaldi", "yandex", "iexplore"];
+
+/// Число непрочитанного из заголовка окна: "(3) Discord | #общий", "Telegram (5)", "(12+) Discord".
+/// Суффикс "(N)" считается, только если перед ним имя самой программы (иначе "Фильм (2019)" дал бы бейдж).
+/// app: имя значка, stem: имя exe без расширения (нижний регистр). 0: числа нет.
+fn parse_badge(title: &str, app: &str, stem: &str) -> u32 {
+    if BROWSERS.contains(&stem) {
+        return 0;
+    }
+    let num = |s: &str| -> Option<u32> {
+        let s = s.trim().trim_end_matches('+');
+        if s.is_empty() || s.len() > 5 || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<u32>().ok().filter(|n| *n > 0)
+    };
+    let t = title.trim();
+    // префикс "(N) остальное"
+    if let Some(rest) = t.strip_prefix('(') {
+        if let Some((n, tail)) = rest.split_once(')') {
+            if let Some(v) = num(n) {
+                if tail.starts_with(' ') && !tail.trim().is_empty() {
+                    return v;
+                }
+            }
+        }
+    }
+    // суффикс "Имя (N)"
+    if let Some(head) = t.strip_suffix(')') {
+        if let Some((name, n)) = head.rsplit_once(" (") {
+            if let Some(v) = num(n) {
+                let r = name.trim().to_lowercase();
+                let a = app.trim().to_lowercase();
+                let same = !r.is_empty() && (r == stem || r.starts_with(stem) && !stem.is_empty() || r == a || (!a.is_empty() && a.starts_with(&r)));
+                if same {
+                    return v;
+                }
+            }
+        }
+    }
+    0
+}
+
+/// Текст бейджа: больше 99 не помещается.
+fn badge_text(n: u32) -> String {
+    if n > 99 {
+        "99+".into()
+    } else {
+        n.to_string()
     }
 }
 
@@ -229,7 +365,7 @@ struct Shared {
     pins: Vec<Pin>,
     wins: Vec<AppWindow>,
     fg: isize,
-    icons: HashMap<String, Option<icons::Icon>>,
+    icons: HashMap<IconKey, Option<icons::Icon>>,
     names: HashMap<String, String>,
     /// мониторы по порядку номеров (основной первый)
     monitors: Vec<isize>,
@@ -240,10 +376,10 @@ struct Shared {
     reserve: bool,
     icon_px: u32,
     trash_full: bool,
-    /// прятать панель задач Windows (как MyDockFinder)
+    /// прятать панель задач Windows (как MyDockFinder); саму работу делает поток панели задач (tb_*)
     hide_taskbar: bool,
-    /// состояние автоскрытия панели задач до нас (вернём при выходе)
-    taskbar_prev: Option<u32>,
+    /// своя высота резерва внизу (dock_reserve_px, логические px); None: по верх значков
+    reserve_px: Option<f32>,
     house: u32,
     /// порядок запущенных (не закреплённых) программ
     run_order: Vec<String>,
@@ -265,8 +401,6 @@ struct Shared {
     preview_delay: u32,
     /// «Заблокировать перемещение значков»: перестановка и вынос выключены, бросок файлов работает
     lock_icons: bool,
-    /// хук появления окон панели задач (сразу прячем снова)
-    tray_hook: isize,
     _watcher: Option<Watcher>,
 }
 
@@ -284,11 +418,12 @@ fn num(key: &str, d: f32) -> f32 {
 
 /// Прочитать настройки дока из settings.txt.
 fn load_cfg(sh: &mut Shared) {
-    sh.size = num("dock_size", 42.0).clamp(28.0, 80.0);
+    sh.size = num("dock_size", 42.0).clamp(MIN_ICON_SIZE, 80.0);
     sh.mag = num("dock_mag", sh.size * 1.75).clamp(sh.size, WIN_MAG_MAX);
     sh.mag_on = flag("dock_mag_on", true);
     sh.visible_mode = sh.force_visible || flag("dock_visible", false);
     sh.reserve = flag("dock_reserve", true);
+    sh.reserve_px = crate::setting("dock_reserve_px").and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.0);
     sh.hide_taskbar = flag("dock_hide_taskbar", true);
     sh.hide_mode = match crate::setting("dock_hide_mode").as_deref() {
         Some("auto") => HideMode::Auto,
@@ -322,6 +457,13 @@ struct Slot {
     bottom: f32,
 }
 
+struct DesktopActivation {
+    hwnd: HWND,
+    path: String,
+    exe: String,
+    tried_switch: bool,
+}
+
 struct Dock {
     hwnd: HWND,
     hmon: isize,
@@ -347,6 +489,7 @@ struct Dock {
     hidden: bool,
     appbar: bool,
     menu_key: Option<String>,
+    desktop_activation: Option<DesktopActivation>,
     /// окна из открытого меню (в порядке пунктов)
     menu_wins: Vec<isize>,
     /// последний выставленный прямоугольник AppBar (не дёргать систему зря)
@@ -458,6 +601,7 @@ struct Docks {
 
 thread_local! {
     static DOCKS: RefCell<Option<Docks>> = const { RefCell::new(None) };
+    static MDF_TIMER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn with_docks<R>(f: impl FnOnce(&mut Docks) -> R) -> Option<R> {
@@ -479,10 +623,20 @@ fn text_format(dw: &IDWriteFactory, family: PCWSTR, weight: DWRITE_FONT_WEIGHT, 
 /// Ключ окна: путь exe, а для UWP AUMID (у них exe не запускается напрямую).
 fn win_key(w: &AppWindow) -> String {
     let uwp = w.exe.is_empty() || w.exe.ends_with("\\applicationframehost.exe") || w.exe.contains("\\windowsapps\\");
-    match (&w.aumid, uwp) {
-        (Some(a), true) => format!("aumid:{}", a.to_lowercase()),
+    match &w.aumid {
+        Some(a) if uwp || is_package_aumid(a) => format!("aumid:{}", a.to_lowercase()),
         _ => w.exe.clone(),
     }
+}
+
+fn is_package_aumid(aumid: &str) -> bool {
+    aumid.split_once('!').and_then(|(family, _)| family.rsplit_once('_'))
+        .is_some_and(|(_, publisher)| publisher.len() == 13 && publisher.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+fn is_icon_host(path: &str) -> bool {
+    let exe = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    ["applicationframehost.exe", "electron.exe", "javaw.exe", "pythonw.exe"].iter().any(|name| exe.eq_ignore_ascii_case(name))
 }
 
 fn pin_key(path: &str) -> String {
@@ -499,8 +653,11 @@ fn win_matches(key: &str, w: &AppWindow) -> bool {
     }
     match key.strip_prefix("aumid:") {
         Some(a) => w.aumid.as_deref().map(|x| x.to_lowercase() == a).unwrap_or(false),
-        // по имени exe: путь меняется после обновлений (Discord: app-<версия>)
-        None => !w.exe.is_empty() && w.exe.rsplit('\\').next() == key.rsplit('\\').next(),
+        // У разных приложений бывают одинаковые имена exe, особенно у хостов.
+        // По имени ищем только замену для пути, исчезнувшего после обновления.
+        None => !w.exe.is_empty() && !is_icon_host(&w.exe)
+            && w.exe.rsplit('\\').next() == key.rsplit('\\').next()
+            && !std::path::Path::new(key).exists(),
     }
 }
 
@@ -902,54 +1059,80 @@ impl Shared {
     }
 
     /// Ключ кэша иконки (у корзины два состояния).
-    fn icon_key(&self, key: &str) -> String {
-        if key == "trash" {
+    fn icon_key(&self, key: &str, path: &str, win: Option<&AppWindow>) -> IconKey {
+        let app = if key == "trash" {
             if self.trash_full { "trash:full".into() } else { "trash:empty".into() }
         } else {
             key.to_string()
-        }
+        };
+        let aumid = path.split_once('\\').filter(|(prefix, _)| prefix.eq_ignore_ascii_case("shell:AppsFolder")).map(|(_, a)| a)
+            .or_else(|| win.and_then(|w| w.aumid.as_deref()).filter(|a| is_package_aumid(a)));
+        let source = match (aumid, win) {
+            (Some(a), _) => IconSource::Package(a.to_string()),
+            (None, Some(w)) if is_icon_host(&w.exe) || w.exe.is_empty() => IconSource::Window(w.hwnd),
+            (None, Some(w)) if !path.eq_ignore_ascii_case(&w.exe) && !std::path::Path::new(path).exists() => IconSource::LiveExe(w.exe.clone()),
+            _ => IconSource::Path,
+        };
+        IconKey { app, source }
     }
 
-    fn icon(&mut self, key: &str, path: &str, hwnd: Option<isize>) -> Option<icons::Icon> {
-        let ik = self.icon_key(key);
-        if let Some(i) = self.icons.get(&ik) {
+    fn icon(&mut self, ik: &IconKey, path: &str, win: Option<&AppWindow>) -> Option<icons::Icon> {
+        if let Some(i) = self.icons.get(ik) {
             return i.clone();
         }
         let px = self.icon_px;
         let mdf = |rel: &str| -> Option<icons::Icon> {
             let p = format!("{MDF}\\{rel}");
             if std::path::Path::new(&p).exists() {
-                icons::from_file(&p, px)
+                let icon = icons::from_file(&p, px);
+                #[cfg(debug_assertions)]
+                if icon.is_some() {
+                    crate::log("значок дока: системное оформление MyDockFinder");
+                }
+                icon
             } else {
                 None
             }
         };
         // своя иконка (окно «Изменить иконку…», icons.txt) важнее всего остального
-        let custom = if key == "trash" {
+        let custom = if ik.app.starts_with("trash:") {
             None
         } else {
-            icons::override_for(key).or_else(|| icons::override_for(path)).and_then(|spec| icons::from_spec(&spec, px))
+            icons::override_for(&ik.app).or_else(|| icons::override_for(path)).and_then(|spec| icons::from_spec(&spec, px))
         };
         let icon = if custom.is_some() {
+            #[cfg(debug_assertions)]
+            crate::log("значок дока: пользовательская картинка");
             custom
-        } else if ik == "trash:full" {
+        } else if ik.app == "trash:full" {
             mdf("icons\\mac-icon\\app\\Trash_Full.png").or_else(|| icons::for_path(TRASH, px))
-        } else if ik == "trash:empty" {
+        } else if ik.app == "trash:empty" {
             mdf("icons\\mac-icon\\app\\Trash_Empty.png").or_else(|| icons::for_path(TRASH, px))
-        } else if key == EXPLORER {
+        } else if ik.app == EXPLORER {
             mdf("icons\\mac-icon\\app\\Finder.png").or_else(|| icons::for_path(path, px))
         } else {
-            // свои картинки из MyDockFinder (runpng\<имя exe>.png), потом оболочка, потом иконка окна
-            mdf(&format!("runpng\\{}.png", exe_stem(path)))
-                .or_else(|| match key.strip_prefix("aumid:") {
-                    Some(_) => path.strip_prefix("shell:AppsFolder\\").and_then(|a| icons::for_aumid(a, px)),
-                    None => icons::for_path(path, px),
-                })
-                .or_else(|| hwnd.and_then(|h| icons::for_window(h, px)))
+            match &ik.source {
+                IconSource::Package(aumid) => icons::for_aumid(aumid, px)
+                    .or_else(|| win.filter(|w| !w.exe.is_empty() && !is_icon_host(&w.exe)).and_then(|w| icons::for_path(&w.exe, px)))
+                    .or_else(|| win.and_then(|w| icons::for_window(w.hwnd, px))),
+                IconSource::Window(hwnd) => icons::for_window(*hwnd, px),
+                IconSource::LiveExe(exe) => icons::for_path(exe, px),
+                IconSource::Path if !is_icon_host(path) => icons::for_path(path, px),
+                IconSource::Path => None,
+            }
         };
-        self.icons.insert(ik, icon.clone());
+        if icon.is_some() || !matches!(ik.source, IconSource::Window(_)) {
+            self.icons.insert(ik.clone(), icon.clone());
+        }
         icon
     }
+}
+
+/// Резерв внизу экрана в логических px. По умолчанию до верха значков в покое (отступ, 10 px под значком,
+/// значок): стеклянный край над значками окна не отнимает. Раньше резерв шёл до верха панели (на 6 px больше).
+/// Явное значение задаёт отступ от края экрана.
+fn reserve_logical(size: f32, margin: f32, custom: Option<f32>) -> f32 {
+    custom.unwrap_or(size + 10.0 + margin).clamp(0.0, MAX_RESERVE)
 }
 
 fn screen_of(monitors: &[isize], hmon: isize) -> usize {
@@ -1017,7 +1200,7 @@ pub fn start(hinst: HINSTANCE) {
     let first_run = pins.is_none();
     let mut sh = Shared {
         pins: pins.unwrap_or_default(),
-        wins: winlist::list(),
+        wins: winlist::list_current_desktop(),
         fg: winlist::foreground(),
         icons: HashMap::new(),
         names: HashMap::new(),
@@ -1028,7 +1211,7 @@ pub fn start(hinst: HINSTANCE) {
         visible_mode: false,
         reserve: true,
         hide_taskbar: true,
-        taskbar_prev: None,
+        reserve_px: None,
         house: 0,
         run_order: Vec::new(),
         icon_px: 128,
@@ -1047,7 +1230,6 @@ pub fn start(hinst: HINSTANCE) {
         preview_on: true,
         preview_delay: 350,
         lock_icons: false,
-        tray_hook: 0,
         _watcher: None,
     };
     load_cfg(&mut sh);
@@ -1069,53 +1251,61 @@ pub fn start(hinst: HINSTANCE) {
             Err(e) => crate::log(&format!("док на экране {}: {e}", i + 1)),
         }
     }
-    if docks.is_empty() {
+    if docks.is_empty() && !skip_primary {
         return;
     }
-    let max_s = docks.iter().map(|d| d.s).fold(1.0f32, f32::max);
-    sh.icon_px = if sh.mag * max_s > 128.0 { 256 } else { 128 };
-    sh._watcher = Some(Watcher::start(docks[0].hwnd));
-    if sh.hide_taskbar {
-        sh.taskbar_prev = Some(taskbar_hide(true, None));
-    }
-    sh.tray_hook = tray_hook_start();
     let mut all = Docks { sh, docks };
-    let t_icons = Instant::now();
-    all.refresh();
-    crate::log(&format!("док: значки и окна {} мс", t_icons.elapsed().as_millis()));
-    for d in &all.docks {
-        unsafe {
-            let _ = ShowWindow(d.hwnd, SW_SHOWNOACTIVATE);
+    if !all.docks.is_empty() {
+        all.start_notifications();
+        let t_icons = Instant::now();
+        all.update_icon_resolution();
+        all.refresh();
+        crate::log(&format!("док: значки и окна {} мс", t_icons.elapsed().as_millis()));
+        for d in &mut all.docks {
+            d.show(&all.sh);
         }
-    }
-    for d in all.docks.iter_mut() {
-        if all.sh.hide_mode != HideMode::Always {
-            // автоскрытие: сначала показываемся, потом уезжаем
-            unsafe {
-                SetTimer(Some(d.hwnd), T_HIDE, 1500, None);
-            }
-        }
-    }
-    // файлы из Проводника: OLE на UI-потоке (поток уже STA из main.rs, OleInitialize с ним совместим)
-    let ole = unsafe { OleInitialize(None).is_ok() };
-    OLE_INIT.with(|c| c.set(ole));
-    if ole {
-        for d in all.docks.iter_mut() {
-            let t: IDropTarget = DropTarget { hwnd: d.hwnd.0 as isize }.into();
-            match unsafe { RegisterDragDrop(d.hwnd, &t) } {
-                Ok(()) => d.drop_reg = true,
-                Err(e) => crate::log(&format!("док: RegisterDragDrop: {e}")),
-            }
-        }
-    } else {
-        crate::log("док: OleInitialize не удался, бросок файлов на док выключен");
     }
     crate::log(&format!("док: {} шт., запуск {} мс", all.docks.len(), t_start.elapsed().as_millis()));
     DOCKS.with(|d| *d.borrow_mut() = Some(all));
+    if skip_primary {
+        // Таймер потока работает и на ПК с одним монитором, пока у нас ещё нет окна дока.
+        let timer = unsafe { SetTimer(None, 0, 3000, Some(check_mdf)) };
+        MDF_TIMER.with(|t| t.set(timer));
+        if timer == 0 {
+            crate::log("док: не удалось запустить таймер проверки MyDockFinder");
+        }
+    }
+}
+
+fn stop_mdf_timer() {
+    let timer = MDF_TIMER.with(|t| t.replace(0));
+    if timer != 0 {
+        let _ = unsafe { KillTimer(None, timer) };
+    }
+}
+
+unsafe extern "system" fn check_mdf(_: HWND, _: u32, timer: usize, _: u32) {
+    if MDF_TIMER.with(|t| t.get()) != timer {
+        return;
+    }
+    let result = std::panic::catch_unwind(|| {
+        if crate::lockscreen::is_showing() || mdf_dock_running() {
+            return;
+        }
+        match with_docks(Docks::add_primary) {
+            Some(Ok(true)) => stop_mdf_timer(),
+            Some(Err(e)) => crate::log(&format!("док на основном экране: {e}")),
+            _ => {}
+        }
+    });
+    if result.is_err() {
+        stop_mdf_timer();
+        crate::log("док: паника при восстановлении дока на основном экране");
+    }
 }
 
 pub fn wants_frames() -> bool {
-    if LOST_WINDOWS.with(|c| c.get()) || LOST_BACKDROP.with(|c| c.get()) {
+    if LOST_WINDOWS.with(|c| c.get()) || LOST_DESKTOP_SWITCH.with(|c| c.get()) || LOST_BACKDROP.with(|c| c.get()) {
         return true;
     }
     with_docks(|d| d.docks.iter().any(|k| k.wants_frames())).unwrap_or(false)
@@ -1123,6 +1313,9 @@ pub fn wants_frames() -> bool {
 
 pub fn frame() {
     with_docks(|d| {
+        if LOST_DESKTOP_SWITCH.with(|c| c.replace(false)) {
+            d.on_desktop_switch();
+        }
         if LOST_WINDOWS.with(|c| c.replace(false)) {
             d.refresh();
             for k in d.docks.iter_mut() {
@@ -1145,11 +1338,17 @@ pub fn frame() {
 }
 
 pub fn shutdown() {
+    stop_mdf_timer();
     // состояние забираем целиком: DestroyWindow и ReleaseCapture шлют сообщения уже без заимствования
     let Some(all) = DOCKS.with(|d| d.try_borrow_mut().ok().and_then(|mut g| g.take())) else { return };
-    tray_hook_stop(all.sh.tray_hook);
-    if let Some(prev) = all.sh.taskbar_prev {
-        taskbar_hide(false, Some(prev));
+    // панель задач возвращает её поток (ждём недолго: зависший Проводник вернёт сторож)
+    tb_stop();
+    if SHELL_MSG.with(|c| c.replace(0)) != 0 {
+        if let Some(k) = all.docks.first() {
+            unsafe {
+                let _ = DeregisterShellHookWindow(k.hwnd);
+            }
+        }
     }
     for k in all.docks {
         unsafe {
@@ -1180,14 +1379,14 @@ pub fn icon_changed(key: &str) -> bool {
     DOCKS.with(|d| {
         let Ok(mut g) = d.try_borrow_mut() else { return false };
         if let Some(all) = g.as_mut() {
-            all.sh.icons.remove(&k);
+            all.sh.icons.retain(|ik, _| ik.app != k);
             let Docks { sh, docks } = all;
             for dk in docks.iter_mut() {
                 for t in dk.items.iter_mut().filter(|t| t.key == k || t.path.to_lowercase() == k) {
                     // значок мог найтись по пути, а в кэше лежать под своим ключом
-                    sh.icons.remove(&t.key);
+                    sh.icons.retain(|ik, _| ik.app != t.key);
                     t.bmp = None;
-                    t.bmp_key.clear();
+                    t.bmp_key = None;
                 }
                 dk.need_frame = true;
             }
@@ -1204,31 +1403,15 @@ pub fn reload_settings() {
         let old_visible = d.sh.visible_mode;
         let old_taskbar = d.sh.hide_taskbar;
         let old_mode = d.sh.hide_mode;
-        let old_size = (d.sh.size, d.sh.margin);
+        let old_size = (d.sh.size, d.sh.margin, d.sh.reserve_px);
         load_cfg(&mut d.sh);
         if d.sh.visible_mode != old_visible {
             // другой источник фона стекла: проще перезапуститься
             return true;
         }
-        let max_s = d.docks.iter().map(|k| k.s).fold(1.0f32, f32::max);
-        let px = if d.sh.mag * max_s > 128.0 { 256 } else { 128 };
-        if px != d.sh.icon_px {
-            d.sh.icon_px = px;
-            d.sh.icons.clear();
-            for k in d.docks.iter_mut() {
-                for t in k.items.iter_mut() {
-                    t.bmp = None;
-                    t.bmp_key.clear();
-                }
-            }
-        }
+        d.update_icon_resolution();
         if d.sh.hide_taskbar != old_taskbar {
-            if d.sh.hide_taskbar {
-                let prev = taskbar_hide(true, None);
-                d.sh.taskbar_prev.get_or_insert(prev);
-            } else if let Some(prev) = d.sh.taskbar_prev.take() {
-                taskbar_hide(false, Some(prev));
-            }
+            tb_set(d.sh.hide_taskbar);
         }
         let Docks { sh, docks } = d;
         for k in docks.iter_mut() {
@@ -1239,7 +1422,7 @@ pub fn reload_settings() {
                 k.remove_appbar();
                 k.appbar = false;
                 k.last_appbar = None;
-            } else if (sh.size, sh.margin) != old_size {
+            } else if (sh.size, sh.margin, sh.reserve_px) != old_size {
                 k.last_appbar = None;
                 k.set_appbar_pos(sh);
             }
@@ -1268,6 +1451,22 @@ pub fn icon_rect_for_window(hwnd: isize) -> Option<RECT> {
         }
         let w = sh.wins.iter().find(|w| w.hwnd == hwnd)?;
         let k = docks.iter().find(|k| k.hmon == w.monitor)?;
+        let t = k.items.iter().find(|t| !t.removing && t.kind == Kind::App && win_matches(&t.key, w))?;
+        k.icon_rect_of(sh, &t.key)
+    })
+    .flatten()
+}
+
+/// Значок программы окна hwnd в доке монитора hmon (сворачивание летит в док того экрана, где окно было,
+/// даже если списки доков уже пересобраны и свёрнутое окно числится за другим монитором).
+pub fn icon_rect_for_window_on(hwnd: isize, hmon: isize) -> Option<RECT> {
+    with_docks(|d| {
+        let Docks { sh, docks } = d;
+        let k = docks.iter().find(|k| k.hmon == hmon)?;
+        if let Some(t) = k.items.iter().find(|t| !t.removing && (t.here.contains(&hwnd) || t.other.iter().any(|o| o.0 == hwnd))) {
+            return k.icon_rect_of(sh, &t.key);
+        }
+        let w = sh.wins.iter().find(|w| w.hwnd == hwnd)?;
         let t = k.items.iter().find(|t| !t.removing && t.kind == Kind::App && win_matches(&t.key, w))?;
         k.icon_rect_of(sh, &t.key)
     })
@@ -1307,7 +1506,7 @@ fn trays() -> Vec<HWND> {
     unsafe {
         let _ = EnumWindows(Some(enum_trays), LPARAM(&mut v as *mut _ as isize));
     }
-    // окна панели задач первыми (tray_hook_start берёт pid первого); кнопки Button только Проводника
+    // окна панели задач первыми; кнопки Button только Проводника (того же процесса, что панель)
     let (mut tr, bt): (Vec<HWND>, Vec<HWND>) = v.into_iter().partition(|h| is_tray_class(*h));
     let pids: Vec<u32> = tr.iter().map(|h| pid_of_win(*h)).collect();
     tr.extend(bt.into_iter().filter(|h| pids.contains(&pid_of_win(*h))));
@@ -1321,45 +1520,6 @@ fn is_tray_class(h: HWND) -> bool {
     c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd"
 }
 
-/// Спрятать (или вернуть) панель задач Windows. Возвращает прежнее состояние автоскрытия.
-/// Автоскрытие нужно, чтобы панель не держала место внизу экрана; сами окна панели прячем совсем.
-fn taskbar_hide(hide: bool, restore: Option<u32>) -> u32 {
-    unsafe {
-        let all = trays();
-        let main = all.iter().copied().find(|h| {
-            let mut cls = [0u16; 64];
-            let n = GetClassNameW(*h, &mut cls);
-            String::from_utf16_lossy(&cls[..n.max(0) as usize]) == "Shell_TrayWnd"
-        });
-        let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: main.unwrap_or_default(), ..Default::default() };
-        let prev = SHAppBarMessage(ABM_GETSTATE, &mut abd) as u32;
-        let state = if hide { prev | ABS_AUTOHIDE } else { restore.unwrap_or(prev) };
-        if state != prev {
-            abd.lParam = LPARAM(state as isize);
-            SHAppBarMessage(ABM_SETSTATE, &mut abd);
-        }
-        HIDE_TB.store(hide, std::sync::atomic::Ordering::Relaxed);
-        for h in all {
-            let _ = ShowWindow(h, if hide { SW_HIDE } else { SW_SHOWNOACTIVATE });
-        }
-        prev
-    }
-}
-
-/// Панель задач снова показалась (перезапуск Проводника, клавиша Win): спрятать опять.
-fn taskbar_keep_hidden() {
-    unsafe {
-        for h in trays() {
-            if IsWindowVisible(h).as_bool() {
-                let _ = ShowWindowAsync(h, SW_HIDE);
-            }
-        }
-    }
-}
-
-/// прятать ли панель задач (читает хук событий, он вне состояния дока)
-static HIDE_TB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// Хук слушает только процесс Проводника, поэтому верхнее окно Button здесь это кнопка «Пуск».
 fn is_tray(h: HWND) -> bool {
     if is_tray_class(h) {
@@ -1370,35 +1530,365 @@ fn is_tray(h: HWND) -> bool {
     String::from_utf16_lossy(&cls[..n.max(0) as usize]) == "Button" && unsafe { GetAncestor(h, GA_PARENT) == GetDesktopWindow() }
 }
 
-unsafe extern "system" fn tray_event(_hook: HWINEVENTHOOK, _event: u32, h: HWND, id_object: i32, _id_child: i32, _thread: u32, _time: u32) {
-    if id_object != OBJID_WINDOW.0 || h.0.is_null() || !HIDE_TB.load(std::sync::atomic::Ordering::Relaxed) {
+// ---------------- панель задач Windows ----------------
+//
+// Как прячем. Панель задач в режиме автоскрытия (не держит место внизу экрана), а окнам панели
+// (Shell_TrayWnd, Shell_SecondaryTrayWnd, старая кнопка «Пуск») ставим пустой регион окна.
+// Видимость окон (ShowWindow) больше не трогаем: Проводник сам показывает и выдвигает панель
+// (клавиша Win, мигающие кнопки, курсор у края), но с пустым регионом она не рисуется и не ловит мышь.
+// Раньше окна прятали SW_HIDE, Проводник показывал их снова, хук прятал опять: панель мигала.
+// Всё это делает отдельный поток: SetWindowRgn и SHAppBarMessage синхронно ждут поток Проводника,
+// зависший Проводник не должен держать док.
+// Возврат: при выходе (shutdown -> tb_stop) и при падении: процесс-сторож (--taskbar-guard <pid>)
+// ждёт завершения AquaShell и, если файл-метка taskbar.txt остался, возвращает панель сам.
+// Метка остаётся и после выключения питания: следующий запуск берёт из неё прежнее состояние автоскрытия.
+
+const TBM_SET: u32 = 0x8000 + 40;
+const TBM_RESCAN: u32 = 0x8000 + 41;
+const TBM_QUIT: u32 = 0x8000 + 42;
+/// проверка, не снял ли Проводник регион (пересоздал окно без события, сменил DPI)
+const TB_CHECK_MS: u32 = 2000;
+
+/// прятать ли панель задач (читает хук событий в потоке панели)
+static TB_HIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// регион пришлось ставить заново из хука (счётчик для лога без спама)
+static TB_REAPPLIED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static TB_GUARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct TbCtl {
+    tid: u32,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+thread_local! {
+    static TB_CTL: RefCell<Option<TbCtl>> = const { RefCell::new(None) };
+}
+
+fn tb_marker_path() -> String {
+    let dir = std::env::var("LOCALAPPDATA").map(|d| format!("{d}\\AquaShell")).unwrap_or_else(|_| ".".into());
+    let _ = std::fs::create_dir_all(&dir);
+    format!("{dir}\\taskbar.txt")
+}
+
+/// Метка «панель задач спрятана процессом pid, прежнее состояние автоскрытия prev».
+fn tb_marker_text(pid: u32, prev: u32) -> String {
+    format!("# AquaShell прячет панель задач; если процесса нет, панель вернёт сторож или следующий запуск\npid={pid}\nprev={prev}\n")
+}
+
+fn tb_marker_parse(text: &str) -> Option<(u32, u32)> {
+    let get = |k: &str| text.lines().find_map(|l| l.trim().strip_prefix(k).and_then(|v| v.strip_prefix('=')).and_then(|v| v.trim().parse::<u32>().ok()));
+    Some((get("pid")?, get("prev")?))
+}
+
+fn tb_read_marker() -> Option<(u32, u32)> {
+    tb_marker_parse(&std::fs::read_to_string(tb_marker_path()).ok()?)
+}
+
+fn tb_class(h: HWND) -> String {
+    let mut cls = [0u16; 64];
+    let n = unsafe { GetClassNameW(h, &mut cls) };
+    String::from_utf16_lossy(&cls[..n.max(0) as usize])
+}
+
+fn tb_main_tray(all: &[HWND]) -> HWND {
+    all.iter().copied().find(|h| tb_class(*h) == "Shell_TrayWnd").unwrap_or_default()
+}
+
+fn tb_get_state(main: HWND) -> u32 {
+    let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: main, ..Default::default() };
+    unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) as u32 }
+}
+
+fn tb_set_state(main: HWND, state: u32) {
+    let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: main, lParam: LPARAM(state as isize), ..Default::default() };
+    unsafe {
+        SHAppBarMessage(ABM_SETSTATE, &mut abd);
+    }
+}
+
+/// У окна пустой регион (его ставили мы).
+fn tb_region_empty(h: HWND) -> bool {
+    let mut r = RECT::default();
+    unsafe { GetWindowRgnBox(h, &mut r) == NULLREGION }
+}
+
+/// Пустой регион окну панели: не рисуется и пропускает мышь. true: ставили сейчас.
+fn tb_cloak(h: HWND) -> bool {
+    if tb_region_empty(h) {
+        return false;
+    }
+    unsafe {
+        let rgn = CreateRectRgn(0, 0, 0, 0);
+        if rgn.is_invalid() {
+            return false;
+        }
+        // при успехе регион принадлежит окну
+        if SetWindowRgn(h, Some(rgn), true) == 0 {
+            let _ = DeleteObject(rgn.into());
+            return false;
+        }
+        // прошлые версии AquaShell прятали панель SW_HIDE: вернуть видимость, раз она уже невидима регионом
+        if is_tray_class(h) && !IsWindowVisible(h).as_bool() {
+            let _ = ShowWindowAsync(h, SW_SHOWNA);
+        }
+    }
+    true
+}
+
+/// Вернуть панель задач: снять наш пустой регион, показать окна, прежнее автоскрытие.
+/// Зовут поток панели при выходе и сторож после падения.
+fn tb_restore(prev: u32) {
+    let all = trays();
+    for h in all.iter().copied() {
+        unsafe {
+            if tb_region_empty(h) {
+                let _ = SetWindowRgn(h, None, true);
+            }
+            if is_tray_class(h) && !IsWindowVisible(h).as_bool() {
+                let _ = ShowWindowAsync(h, SW_SHOWNA);
+            }
+        }
+    }
+    let main = tb_main_tray(&all);
+    if !main.0.is_null() && tb_get_state(main) != prev {
+        tb_set_state(main, prev);
+    }
+}
+
+unsafe extern "system" fn tb_event(_hook: HWINEVENTHOOK, _event: u32, h: HWND, id_object: i32, id_child: i32, _thread: u32, _time: u32) {
+    if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 || h.0.is_null() || !TB_HIDE.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    if is_tray(h) {
-        // Проводник показал панель задач (клавиша Win, уведомления, смена экрана): сразу прячем, без мигания на секунду
-        let _ = ShowWindowAsync(h, SW_HIDE);
+    // Проводник создал или показал окно панели (перезапуск, смена экрана): регион сразу, до первого кадра
+    if is_tray(h) && tb_cloak(h) {
+        TB_REAPPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
-/// Хук на появление окон процесса Проводника (только его, чтобы не будить нас на каждое окно).
-fn tray_hook_start() -> isize {
+/// Сторож падения: тот же exe с ключом --taskbar-guard, ждёт конца этого процесса (один на запуск).
+fn tb_spawn_guard() {
+    if TB_GUARD.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let pid = unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
+    if let Err(e) = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg("--taskbar-guard").arg(pid.to_string()).spawn()) {
+        TB_GUARD.store(false, std::sync::atomic::Ordering::Release);
+        crate::log(&format!("панель задач: сторож не запустился: {e}"));
+    }
+}
+
+/// Точка входа сторожа (main.rs, ключ --taskbar-guard <pid>): ждать конца AquaShell, вернуть панель, если он не успел.
+pub fn taskbar_guard(pid: u32) {
+    use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
     unsafe {
-        let Some(tray) = trays().into_iter().next() else { return 0 };
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(tray, Some(&mut pid));
-        if pid == 0 {
-            return 0;
+        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            let _ = WaitForSingleObject(h, INFINITE);
+            let _ = CloseHandle(h);
         }
-        let h = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(tray_event), pid, 0, WINEVENT_OUTOFCONTEXT);
-        h.0 as isize
+    }
+    if let Some((owner, prev)) = tb_read_marker() {
+        if owner == pid {
+            tb_restore(prev);
+            let _ = std::fs::remove_file(tb_marker_path());
+            crate::log("сторож: AquaShell завершился, не вернув панель задач; вернул её");
+        }
     }
 }
 
-fn tray_hook_stop(h: isize) {
-    if h != 0 {
-        unsafe {
-            let _ = UnhookWinEvent(HWINEVENTHOOK(h as *mut _));
+/// Состояние потока панели задач.
+struct Tb {
+    me: u32,
+    hide: bool,
+    /// автоскрытие до нас (вернём при выходе)
+    prev: Option<u32>,
+    hook: HWINEVENTHOOK,
+    timer: usize,
+    logged_reapply: Option<Instant>,
+}
+
+impl Tb {
+    fn hook_on(&mut self) {
+        self.hook_off();
+        let Some(tray) = trays().into_iter().find(|h| is_tray_class(*h)) else { return };
+        let pid = pid_of_win(tray);
+        if pid == 0 {
+            return;
         }
+        // только процесс Проводника; создание и показ окон (EVENT_OBJECT_DESTROY между ними отсеет is_tray)
+        self.hook = unsafe { SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, None, Some(tb_event), pid, 0, WINEVENT_OUTOFCONTEXT) };
+    }
+
+    fn hook_off(&mut self) {
+        if !self.hook.0.is_null() {
+            unsafe {
+                let _ = UnhookWinEvent(self.hook);
+            }
+            self.hook = HWINEVENTHOOK::default();
+        }
+    }
+
+    fn cloak_all(&mut self) -> usize {
+        trays().into_iter().filter(|h| tb_cloak(*h)).count()
+    }
+
+    fn set(&mut self, hide: bool) {
+        if hide && !self.hide {
+            let all = trays();
+            let main = tb_main_tray(&all);
+            let cur = if main.0.is_null() { 0 } else { tb_get_state(main) };
+            let prev = *self.prev.get_or_insert(cur);
+            let _ = std::fs::write(tb_marker_path(), tb_marker_text(self.me, prev));
+            tb_spawn_guard();
+            if !main.0.is_null() && cur & ABS_AUTOHIDE == 0 {
+                tb_set_state(main, cur | ABS_AUTOHIDE);
+            }
+            TB_HIDE.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.hide = true;
+            self.hook_on();
+            self.timer = unsafe { SetTimer(None, 0, TB_CHECK_MS, None) };
+            let n = self.cloak_all();
+            crate::log(&format!("панель задач: спрятана (автоскрытие и пустой регион, окон {n}, прежнее состояние {prev})"));
+        } else if !hide {
+            if self.hide {
+                TB_HIDE.store(false, std::sync::atomic::Ordering::Relaxed);
+                self.hide = false;
+                self.hook_off();
+                if self.timer != 0 {
+                    unsafe {
+                        let _ = KillTimer(None, self.timer);
+                    }
+                    self.timer = 0;
+                }
+            }
+            if let Some(prev) = self.prev.take() {
+                tb_restore(prev);
+                let _ = std::fs::remove_file(tb_marker_path());
+                crate::log("панель задач: возвращена");
+            }
+        }
+    }
+
+    /// Проводник перезапущен: новый процесс, новые окна.
+    fn rescan(&mut self) {
+        if !self.hide {
+            return;
+        }
+        self.hook_on();
+        let all = trays();
+        let main = tb_main_tray(&all);
+        if !main.0.is_null() {
+            let cur = tb_get_state(main);
+            if cur & ABS_AUTOHIDE == 0 {
+                tb_set_state(main, cur | ABS_AUTOHIDE);
+            }
+        }
+        let n = self.cloak_all();
+        crate::log(&format!("панель задач: Проводник перезапущен, спрятал заново (окон {n})"));
+    }
+
+    /// Раз в 2 с: регион на месте? Ставим заново молча, в лог не чаще раза в минуту.
+    fn check(&mut self) {
+        if !self.hide {
+            return;
+        }
+        let n = self.cloak_all() as u32 + TB_REAPPLIED.swap(0, std::sync::atomic::Ordering::Relaxed);
+        if n > 0 && self.logged_reapply.map(|t| t.elapsed() > Duration::from_secs(60)).unwrap_or(true) {
+            self.logged_reapply = Some(Instant::now());
+            crate::log(&format!("панель задач: Проводник снял регион, поставил снова (окон {n})"));
+        }
+    }
+}
+
+fn tb_loop(hide0: bool) {
+    let me = unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
+    let mut tb = Tb { me, hide: false, prev: None, hook: HWINEVENTHOOK::default(), timer: 0, logged_reapply: None };
+    // метка от прошлого запуска: он упал или выключили питание, панель могла остаться спрятанной
+    if let Some((owner, prev)) = tb_read_marker() {
+        if owner != me {
+            crate::log(&format!("панель задач: прошлый запуск не вернул панель (метка процесса {owner}), прежнее состояние {prev}"));
+            tb.prev = Some(prev);
+            if !hide0 {
+                tb.set(false);
+            }
+        }
+    }
+    if hide0 {
+        tb.set(true);
+    }
+    let mut msg = MSG::default();
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            match msg.message {
+                TBM_SET => tb.set(msg.wParam.0 != 0),
+                TBM_RESCAN => tb.rescan(),
+                TBM_QUIT => {
+                    tb.set(false);
+                    break;
+                }
+                WM_TIMER if msg.hwnd.0.is_null() => tb.check(),
+                _ => {
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+    }
+    tb.hook_off();
+}
+
+/// Запустить поток панели задач (из start). hide: сразу прятать.
+fn tb_start(hide: bool) {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<u32>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let spawned = std::thread::Builder::new().name("taskbar".into()).spawn(move || {
+        unsafe {
+            // очередь сообщений потока нужна до первого PostThreadMessage
+            let mut m = MSG::default();
+            let _ = PeekMessageW(&mut m, None, WM_USER, WM_USER, PM_NOREMOVE);
+            let _ = ready_tx.send(windows::Win32::System::Threading::GetCurrentThreadId());
+        }
+        if std::panic::catch_unwind(|| tb_loop(hide)).is_err() {
+            crate::log("панель задач: паника в потоке, панель вернёт сторож после выхода");
+        }
+        let _ = done_tx.send(());
+    });
+    if let Err(e) = spawned {
+        crate::log(&format!("панель задач: поток не запустился: {e}"));
+        return;
+    }
+    match ready_rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(tid) => TB_CTL.with(|c| *c.borrow_mut() = Some(TbCtl { tid, done: done_rx })),
+        Err(_) => crate::log("панель задач: поток не ответил"),
+    }
+}
+
+fn tb_post(msg: u32, wp: usize) {
+    TB_CTL.with(|c| {
+        if let Some(t) = c.borrow().as_ref() {
+            unsafe {
+                let _ = PostThreadMessageW(t.tid, msg, WPARAM(wp), LPARAM(0));
+            }
+        }
+    });
+}
+
+/// Прятать или вернуть панель задач (настройка, меню дока).
+fn tb_set(hide: bool) {
+    tb_post(TBM_SET, hide as usize);
+}
+
+/// Проводник перезапущен (TaskbarCreated).
+fn tb_rescan() {
+    tb_post(TBM_RESCAN, 0);
+}
+
+/// Выход: вернуть панель и дождаться (не дольше 2 с; зависший Проводник вернёт сторож по метке).
+fn tb_stop() {
+    let Some(t) = TB_CTL.with(|c| c.borrow_mut().take()) else { return };
+    unsafe {
+        let _ = PostThreadMessageW(t.tid, TBM_QUIT, WPARAM(0), LPARAM(0));
+    }
+    if t.done.recv_timeout(Duration::from_secs(2)).is_err() {
+        crate::log("панель задач: поток не успел вернуть панель за 2 с, вернёт сторож");
     }
 }
 
@@ -1413,6 +1903,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     if busy {
         match msg {
             WM_APP_WINDOWS => LOST_WINDOWS.with(|c| c.set(true)),
+            WM_APP_DESKTOP_SWITCH => LOST_DESKTOP_SWITCH.with(|c| c.set(true)),
             WM_APP_BACKDROP => LOST_BACKDROP.with(|c| c.set(true)),
             WM_APPBAR => LOST_WINDOWS.with(|c| c.set(true)),
             _ => {}
@@ -1435,10 +1926,71 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 }
 
 impl Docks {
+    fn start_notifications(&mut self) {
+        let hwnd = self.docks[0].hwnd;
+        self.sh._watcher = Some(Watcher::start(hwnd));
+        // Панель задач обслуживает свой поток.
+        tb_start(self.sh.hide_taskbar);
+        unsafe {
+            let m = RegisterWindowMessageW(w!("SHELLHOOK"));
+            if m != 0 && RegisterShellHookWindow(hwnd).as_bool() {
+                SHELL_MSG.with(|c| c.set(m));
+            } else {
+                crate::log("док: RegisterShellHookWindow не удался, прыжков по вниманию не будет");
+            }
+            // Поток UI уже STA. OLE нужен для приёма файлов из Проводника.
+            let ole = OleInitialize(None).is_ok();
+            OLE_INIT.with(|c| c.set(ole));
+            if !ole {
+                crate::log("док: OleInitialize не удался, бросок файлов на док выключен");
+            }
+        }
+    }
+
+    fn update_icon_resolution(&mut self) {
+        let max_s = self.docks.iter().map(|d| d.s).fold(1.0f32, f32::max);
+        let px = if self.sh.mag * max_s > 128.0 { 256 } else { 128 };
+        if px != self.sh.icon_px {
+            self.sh.icon_px = px;
+            self.sh.icons.clear();
+            for d in &mut self.docks {
+                for item in &mut d.items {
+                    item.bmp = None;
+                    item.bmp_key = None;
+                }
+            }
+        }
+    }
+
+    fn add_primary(&mut self) -> Result<bool> {
+        let mons = monitors();
+        let Some(&(hmon, mon, _)) = mons.iter().find(|m| m.2) else { return Ok(false) };
+        if self.docks.iter().any(|d| d.hmon == hmon) {
+            return Ok(true);
+        }
+        let hinst = unsafe { GetModuleHandleW(None)? }.into();
+        let d = Dock::new(hinst, hmon, mon, 1, &self.sh)?;
+        self.sh.monitors = mons.iter().map(|m| m.0).collect();
+        self.docks.push(d);
+        if self.docks.len() == 1 {
+            self.start_notifications();
+        }
+        self.update_icon_resolution();
+        self.refresh();
+        if let Some(d) = self.docks.last_mut() {
+            d.show(&self.sh);
+        }
+        crate::log("док: MyDockFinder закрылся, док на основном экране создан");
+        Ok(true)
+    }
+
     /// Пересобрать списки программ во всех доках (закреплённые, окна, корзина).
     fn refresh(&mut self) {
         REFRESHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.sh.wins = winlist::list();
+        self.sh.wins = winlist::list_current_desktop();
+        self.sh.icons.retain(|ik, _| {
+            !matches!(ik.source, IconSource::Window(hwnd) if !self.sh.wins.iter().any(|w| w.hwnd == hwnd))
+        });
         self.sh.fg = winlist::foreground();
         // порядок ключей: закреплённые, затем запущенные (по первому появлению)
         let mut order: Vec<(String, String, bool, Option<isize>)> = Vec::new();
@@ -1484,6 +2036,28 @@ impl Docks {
         self.docks.iter().position(|d| d.hwnd == hwnd)
     }
 
+    fn refresh_windows(&mut self) {
+        self.refresh();
+        let Docks { sh, docks } = self;
+        for d in docks {
+            d.check_fullscreen(sh.fg);
+            d.check_overlap(sh);
+        }
+    }
+
+    fn on_desktop_switch(&mut self) {
+        crate::preview::hide();
+        for d in &mut self.docks {
+            d.preview_key = None;
+            d.menu_wins.clear();
+            unsafe {
+                let _ = KillTimer(Some(d.hwnd), T_PREVIEW);
+                let _ = KillTimer(Some(d.hwnd), T_REFRESH);
+            }
+        }
+        self.refresh_windows();
+    }
+
     fn on_message(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         let i = self.dock_index(hwnd)?;
         match msg {
@@ -1494,16 +2068,19 @@ impl Docks {
                 }
                 Some(LRESULT(0))
             }
+            WM_APP_DESKTOP_SWITCH => {
+                self.on_desktop_switch();
+                Some(LRESULT(0))
+            }
             WM_TIMER if wp.0 == T_REFRESH => {
                 unsafe {
                     let _ = KillTimer(Some(hwnd), T_REFRESH);
                 }
-                self.refresh();
-                let Docks { sh, docks } = self;
-                for d in docks.iter_mut() {
-                    d.check_fullscreen(sh.fg);
-                    d.check_overlap(sh);
-                }
+                self.refresh_windows();
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wp.0 == T_DESKTOP_ACTIVATE => {
+                self.docks[i].check_desktop_activation();
                 Some(LRESULT(0))
             }
             WM_APP_MENU => {
@@ -1519,29 +2096,29 @@ impl Docks {
                 self.docks[i].leave_if_outside();
                 Some(LRESULT(0))
             }
+            m if m != 0 && m == SHELL_MSG.with(|c| c.get()) => {
+                // HSHELL_FLASH (HSHELL_REDRAW со старшим битом): окно мигает кнопкой, просит внимания
+                if wp.0 & 0x7fff == HSHELL_REDRAW_ && wp.0 & HSHELL_HIGHBIT_ != 0 {
+                    self.attention(lp.0);
+                }
+                Some(LRESULT(0))
+            }
             m if m != 0 && m == TASKBAR_CREATED.with(|c| c.get()) => {
                 // Проводник перезапустился: AppBar и скрытие панели задач заново
                 crate::log("док: Проводник перезапущен, восстанавливаю");
-                if self.sh.hide_taskbar {
-                    taskbar_hide(true, None);
-                }
-                tray_hook_stop(self.sh.tray_hook);
-                self.sh.tray_hook = tray_hook_start();
-                for d in self.docks.iter_mut() {
-                    if d.appbar {
-                        d.appbar = false;
-                        d.last_appbar = None;
-                        d.add_appbar(&self.sh);
-                    }
+                tb_rescan();
+                let d = &mut self.docks[i];
+                if d.appbar {
+                    d.remove_appbar();
+                    d.appbar = false;
+                    d.last_appbar = None;
+                    d.add_appbar(&self.sh);
                 }
                 Some(LRESULT(0))
             }
             WM_TIMER if wp.0 == T_HOUSE && i != 0 => Some(LRESULT(0)),
             WM_TIMER if wp.0 == T_HOUSE => {
                 self.sh.house = self.sh.house.wrapping_add(1);
-                if self.sh.hide_taskbar {
-                    taskbar_keep_hidden();
-                }
                 // раз в 10 с: сколько кадров и обновлений было (поиск лишней нагрузки в покое)
                 if i == 0 && HOUSE_TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 10 == 9 {
                     use std::sync::atomic::Ordering::Relaxed;
@@ -1578,18 +2155,40 @@ impl Docks {
         }
     }
 
+    /// Окно просит внимания: значок его программы прыгает три раза, затухая. Повтор только после того,
+    /// как в программу заглянули (иначе Telegram с каждым сообщением дёргал бы док без конца).
+    fn attention(&mut self, hwnd: isize) {
+        if hwnd == 0 || !self.sh.bounce {
+            return;
+        }
+        let root = unsafe { GetAncestor(HWND(hwnd as *mut _), GA_ROOTOWNER).0 as isize };
+        let fg = winlist::foreground();
+        if root == fg || hwnd == fg {
+            return;
+        }
+        for d in self.docks.iter_mut() {
+            if let Some(t) = d.items.iter_mut().find(|t| t.kind == Kind::App && !t.removing && (t.here.iter().any(|h| *h == root || *h == hwnd) || t.other.iter().any(|o| o.0 == root || o.0 == hwnd))) {
+                if t.attn.is_none() && !t.active {
+                    t.start_jump(3, 0.55);
+                    t.attn = Some(Instant::now());
+                    d.need_frame = true;
+                }
+            }
+        }
+    }
+
     /// Корзина пустая или полная (опрос трогает все диски: не чаще раза в 5 с, если не force).
     fn check_trash(&mut self, force: bool) {
         let full = if force || self.sh.house % 5 == 0 { trash_full() } else { self.sh.trash_full };
         if full != self.sh.trash_full {
             self.sh.trash_full = full;
-            let icon = self.sh.icon("trash", TRASH, None);
-            let ik = self.sh.icon_key("trash");
+            let ik = self.sh.icon_key("trash", TRASH, None);
+            let icon = self.sh.icon(&ik, TRASH, None);
             for d in self.docks.iter_mut() {
                 let bmp = icon.as_ref().and_then(|ic| d.make_bitmap(ic));
                 if let Some(t) = d.items.iter_mut().find(|t| t.kind == Kind::Trash) {
                     t.bmp = bmp;
-                    t.bmp_key = ik.clone();
+                    t.bmp_key = Some(ik.clone());
                 }
                 d.need_frame = true;
             }
@@ -1762,6 +2361,16 @@ impl Docks {
             crate::jumplist::MI_FIRST..=crate::jumplist::MI_LAST => {
                 crate::jumplist::command(id);
             }
+            crate::appactions::DOCK_FIRST..=crate::appactions::DOCK_LAST => {
+                // окно этого монитора первым (here), потом с других экранов
+                let path = item.map(|t| t.path.clone());
+                let wins = std::mem::take(&mut self.docks[i].menu_wins);
+                if let (Some(p), Some(&h)) = (path, wins.first()) {
+                    if unsafe { IsWindow(Some(HWND(h as *mut _))).as_bool() } {
+                        crate::appactions::dock_command(id, &p, h);
+                    }
+                }
+            }
             MI_WIN..=1099 => {
                 let wins = std::mem::take(&mut self.docks[i].menu_wins);
                 if let Some(h) = wins.get((id - MI_WIN) as usize) {
@@ -1792,7 +2401,8 @@ impl Docks {
             }
             MI_CLOSE_ALL => {
                 if let Some(t) = item {
-                    for h in t.here.iter().copied().chain(t.other.iter().map(|o| o.0)) {
+                    // закреплённые окна (pins.rs) не закрываем
+                    for h in t.here.iter().copied().chain(t.other.iter().map(|o| o.0)).filter(|h| !crate::pins::is_pinned(*h)) {
                         winlist::close(h);
                     }
                 }
@@ -1879,19 +2489,14 @@ impl Docks {
                 restart();
             }
             MI_SETTINGS => {
-                let hinst = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None).map(|h| HINSTANCE(h.0)).unwrap_or_default() };
+                let hinst = unsafe { GetModuleHandleW(None).map(|h| HINSTANCE(h.0)).unwrap_or_default() };
                 crate::settings::open(hinst, 1);
             }
             MI_TASKBAR => {
                 let v = !self.sh.hide_taskbar;
                 crate::set_setting("dock_hide_taskbar", if v { "1" } else { "0" });
                 self.sh.hide_taskbar = v;
-                if v {
-                    let prev = taskbar_hide(true, None);
-                    self.sh.taskbar_prev.get_or_insert(prev);
-                } else if let Some(prev) = self.sh.taskbar_prev.take() {
-                    taskbar_hide(false, Some(prev));
-                }
+                tb_set(v);
             }
             MI_RESERVE => {
                 let v = !self.sh.reserve;
@@ -1946,7 +2551,23 @@ impl Dock {
                 None,
             )?
         };
-        let g = Gfx::new(hwnd, mw, h)?;
+        let resources = (|| {
+            let g = Gfx::new(hwnd, mw, h)?;
+            let dw = &g.dwrite;
+            let fonts = Fonts {
+                tip: text_format(dw, w!("Segoe UI Variable Text"), DWRITE_FONT_WEIGHT_NORMAL, 13.0 * s)?,
+                badge: text_format(dw, w!("Segoe UI Variable Display"), DWRITE_FONT_WEIGHT_BOLD, 11.5 * s)?,
+            };
+            let brush = unsafe { g.d2d.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 1.0), None)? };
+            Ok((g, fonts, brush))
+        })();
+        let (g, fonts, brush) = match resources {
+            Ok(resources) => resources,
+            Err(e) => {
+                let _ = unsafe { DestroyWindow(hwnd) };
+                return Err(e);
+            }
+        };
         let glass = match DockGlass::new(&g) {
             Ok(gl) => Some(gl),
             Err(e) => {
@@ -1972,12 +2593,6 @@ impl Dock {
                 }
             }
         }
-        let dw = &g.dwrite;
-        let fonts = Fonts {
-            tip: text_format(dw, w!("Segoe UI Variable Text"), DWRITE_FONT_WEIGHT_NORMAL, 13.0 * s)?,
-            badge: text_format(dw, w!("Segoe UI Variable Display"), DWRITE_FONT_WEIGHT_SEMI_BOLD, 10.0 * s)?,
-        };
-        let brush = unsafe { g.d2d.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 1.0), None)? };
         let mut d = Dock {
             hwnd,
             hmon,
@@ -2001,6 +2616,7 @@ impl Dock {
             hidden: false,
             appbar: false,
             menu_key: None,
+            desktop_activation: None,
             menu_wins: Vec::new(),
             last_appbar: None,
             tip_key: None,
@@ -2038,9 +2654,31 @@ impl Dock {
         Ok(d)
     }
 
+    fn show(&mut self, sh: &Shared) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            if sh.hide_mode != HideMode::Always {
+                SetTimer(Some(self.hwnd), T_HIDE, 1500, None);
+            }
+            if OLE_INIT.with(|c| c.get()) {
+                let target: IDropTarget = DropTarget { hwnd: self.hwnd.0 as isize }.into();
+                match RegisterDragDrop(self.hwnd, &target) {
+                    Ok(()) => self.drop_reg = true,
+                    Err(e) => crate::log(&format!("док: RegisterDragDrop: {e}")),
+                }
+            }
+        }
+    }
+
     // ---------------- AppBar: резерв места внизу экрана ----------------
 
+    /// Резерв внизу экрана (AppBar), физические px.
     fn reserve_height(&self, sh: &Shared) -> i32 {
+        (reserve_logical(sh.size, sh.margin, sh.reserve_px) * self.s).round() as i32
+    }
+
+    /// Видимая высота дока от нижнего края экрана (верх стеклянной панели), физические px.
+    fn visible_height(&self, sh: &Shared) -> i32 {
         ((sh.size + 16.0 + sh.margin) * self.s).round() as i32
     }
 
@@ -2062,9 +2700,11 @@ impl Dock {
         }
         unsafe {
             let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: self.hwnd, uEdge: ABE_BOTTOM, rc: self.mon, ..Default::default() };
-            abd.rc.top = abd.rc.bottom - self.reserve_height(sh);
+            let top = self.mon.bottom - self.reserve_height(sh);
+            abd.rc.top = top;
             SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-            abd.rc.top = abd.rc.bottom - self.reserve_height(sh);
+            // Док привязан к краю экрана: часть полосы уже может занимать другая панель.
+            abd.rc.top = top.min(abd.rc.bottom);
             // одно и то же не выставляем: иначе панели пингуют друг друга ABN_POSCHANGED
             if self.last_appbar == Some(abd.rc) {
                 return;
@@ -2086,8 +2726,8 @@ impl Dock {
     // ---------------- список программ ----------------
 
     /// Что видно на экране: если не поменялось, перерисовывать незачем.
-    fn signature(&self) -> Vec<(String, bool, bool, usize, Vec<usize>, bool)> {
-        self.items.iter().filter(|t| !t.removing).map(|t| (t.key.clone(), t.pinned, t.active, t.here.len(), t.other.iter().map(|o| o.1).collect(), t.bmp.is_some())).collect()
+    fn signature(&self) -> Vec<(String, bool, bool, usize, Vec<usize>, bool, u32)> {
+        self.items.iter().filter(|t| !t.removing).map(|t| (t.key.clone(), t.pinned, t.active, t.here.len(), t.other.iter().map(|o| o.1).collect(), t.bmp.is_some(), t.badge)).collect()
     }
 
     fn sync_items(&mut self, sh: &mut Shared, order: &[(String, String, bool, Option<isize>)]) {
@@ -2116,20 +2756,37 @@ impl Dock {
             }
             it.here.clear();
             it.other.clear();
+            let mut badge = 0u32;
             for w in sh.wins.iter().filter(|w| win_matches(key, w)) {
                 if w.monitor == self.hmon {
                     it.here.push(w.hwnd);
                 } else {
                     it.other.push((w.hwnd, screen_of(&monitors, w.monitor)));
                 }
+                // непрочитанное из заголовка (заголовки меняются: winlist ловит EVENT_OBJECT_NAMECHANGE)
+                badge = badge.max(parse_badge(&w.title, &it.name, &exe_stem(&w.exe)));
             }
             it.active = it.here.contains(&fg) || it.other.iter().any(|o| o.0 == fg);
+            it.set_run_dot(sh.dots && !it.here.is_empty());
+            if it.active {
+                // в программу заглянули: следующее «обрати внимание» снова прыгает
+                it.attn = None;
+            }
             if !it.here.is_empty() || !it.other.is_empty() {
                 it.bounce_t0 = None; // окно появилось: хватит прыгать
             }
-            if it.bmp.is_none() {
-                it.bmp_key.clear();
+            if badge != it.badge {
+                // бейдж вырос: один прыжок (не чаще раза в 8 с, не у активной программы, не при первом подсчёте)
+                let grew = badge > it.badge && it.badge_seen && !it.active;
+                let rested = it.badge_jump.map(|t| t.elapsed() > Duration::from_secs(8)).unwrap_or(true);
+                if grew && rested && sh.bounce {
+                    it.start_jump(1, 0.32);
+                    it.badge_jump = Some(Instant::now());
+                }
+                it.badge = badge;
+                it.badge_pop.set(if badge > 0 { 1.0 } else { 0.0 });
             }
+            it.badge_seen = true;
             new_items.push(it);
         }
         // разделитель и корзина
@@ -2142,6 +2799,11 @@ impl Dock {
         for mut t in old {
             if t.kind == Kind::App || (t.kind == Kind::Sep && t.key.starts_with("sep:")) {
                 t.removing = true;
+                t.here.clear();
+                t.other.clear();
+                t.active = false;
+                t.set_run_dot(false);
+                t.badge = 0;
                 t.appear.set(0.0);
                 // вставить рядом с тем, кто шёл перед ним раньше (приблизительно: в конец запущенных)
                 let pos = new_items.len().saturating_sub(2);
@@ -2152,17 +2814,20 @@ impl Dock {
         // иконки
         for i in 0..self.items.len() {
             let (key, path, kind) = (self.items[i].key.clone(), self.items[i].path.clone(), self.items[i].kind);
-            if kind == Kind::Sep {
+            if kind == Kind::Sep || self.items[i].removing {
                 continue;
             }
-            let ik = sh.icon_key(&key);
-            if self.items[i].bmp.is_some() && self.items[i].bmp_key == ik {
+            let hwnd = self.items[i].here.iter().copied().min().or_else(|| self.items[i].other.iter().map(|o| o.0).min());
+            let win = hwnd.and_then(|h| sh.wins.iter().find(|w| w.hwnd == h)).cloned();
+            let path = if kind == Kind::Trash { TRASH } else { &path };
+            let ik = sh.icon_key(&key, path, win.as_ref());
+            if self.items[i].bmp_key.as_ref() == Some(&ik) && self.items[i].bmp.is_some() {
                 continue;
             }
-            let hw = order.iter().find(|o| o.0 == key).and_then(|o| o.3).or_else(|| self.items[i].here.first().copied());
-            let icon = sh.icon(&key, if kind == Kind::Trash { TRASH } else { &path }, hw);
+            let icon = sh.icon(&ik, path, win.as_ref());
             self.items[i].bmp = icon.and_then(|ic| self.make_bitmap(&ic));
-            self.items[i].bmp_key = ik;
+            self.items[i].bmp_key = Some(ik);
+            self.need_frame |= self.items[i].bmp.is_some();
         }
         if self.signature() != before {
             self.need_frame = true;
@@ -2215,7 +2880,7 @@ impl Dock {
             }
             self.need_frame = true;
         }
-        if !full {
+        if !full && !crate::lockscreen::is_showing() {
             unsafe {
                 let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
             }
@@ -2225,7 +2890,7 @@ impl Dock {
     // ---------------- анимация и раскладка ----------------
 
     fn bouncing(&self) -> bool {
-        self.items.iter().any(|t| t.bounce_t0.is_some())
+        self.items.iter().any(|t| t.bounce_t0.is_some() || t.jump.is_some())
     }
 
     fn wants_frames(&self) -> bool {
@@ -2243,7 +2908,7 @@ impl Dock {
             || self.poof.is_some()
             || !self.flift.settled()
             || !self.frm.settled()
-            || self.items.iter().any(|t| !t.appear.settled() || !t.hole.settled() || !t.pre.settled() || !t.hl.settled())
+            || self.items.iter().any(|t| !t.appear.settled() || !t.hole.settled() || !t.pre.settled() || !t.hl.settled() || !t.badge_pop.settled() || !t.run_dot.settled())
     }
 
     /// Раскладка: (индекс, левый край, правый край, размер значка). Увеличение «рыбий глаз» под курсором,
@@ -2252,7 +2917,7 @@ impl Dock {
     fn layout(&self, sh: &Shared) -> (Vec<(usize, f32, f32, f32)>, f32, f32) {
         let s = self.s;
         let b = sh.size * s;
-        let m = if sh.mag_on { sh.mag * s } else { b };
+        let growth = if sh.mag_on { (sh.mag - sh.size).max(0.0) * s } else { 0.0 };
         let gap = (sh.spacing * s).round();
         let sep_w = 14.0 * s;
         let cx = self.g.w as f32 / 2.0;
@@ -2287,15 +2952,18 @@ impl Dock {
                 if t.kind == Kind::Sep {
                     return 0.0;
                 }
+                if growth == 0.0 || k <= 0.001 {
+                    return b;
+                }
                 let d = (mx - centers[i]).abs();
                 let f = if d >= range { 0.0 } else { (1.0 + (std::f32::consts::PI * d / range).cos()) / 2.0 };
-                b + (m - b) * f * k
+                b + growth * f * k
             })
             .collect();
         let widths: Vec<f32> = self.items.iter().zip(&sizes).zip(&pre).map(|((t, sz), p)| slot(t, *sz) + p).collect();
         // точка под курсором остаётся на месте
         let mut shift = 0.0;
-        if k > 0.001 {
+        if growth > 0.0 && k > 0.001 {
             let mut x0 = left0;
             let mut x1 = 0.0f32;
             let mut found = false;
@@ -2363,6 +3031,9 @@ impl Dock {
         let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.0, 0.05);
         self.last_frame = now;
         self.need_frame = false;
+        if !sh.mag_on || sh.mag <= sh.size {
+            self.mag.snap(self.mag.target);
+        }
         for sp in [&mut self.mag, &mut self.liquid, &mut self.tip, &mut self.shown, &mut self.fx, &mut self.fy, &mut self.flift, &mut self.frm] {
             sp.step(dt);
         }
@@ -2371,6 +3042,8 @@ impl Dock {
             t.hole.step(dt);
             t.pre.step(dt);
             t.hl.step(dt);
+            t.badge_pop.step(dt);
+            t.run_dot.step(dt);
         }
         // схлопнувшиеся убираем
         self.items.retain(|t| !(t.removing && t.appear.value < 0.02));
@@ -2379,6 +3052,12 @@ impl Dock {
             if let Some(t0) = t.bounce_t0 {
                 if t0.elapsed() > Duration::from_millis(4000) {
                     t.bounce_t0 = None;
+                }
+            }
+            // прыжки «обрати внимание» и от бейджа: сами кончаются
+            if let Some((t0, n, hgt)) = t.jump {
+                if jump_lift(t0.elapsed().as_secs_f32(), n, hgt).is_none() {
+                    t.jump = None;
                 }
             }
         }
@@ -2449,7 +3128,19 @@ impl Dock {
             d.BeginDraw();
             d.SetTransform(&Matrix3x2::identity());
             if self.glass.is_none() {
-                // запасная панель без шейдера
+                // Запасная панель с тенью той же формы.
+                for step in (1..=SHADOW_BLUR as i32).rev() {
+                    let spread = step as f32 * s;
+                    let dy = 3.0 * s;
+                    let shadow = D2D1_ROUNDED_RECT {
+                        rect: rect(pl - spread, top - spread + dy, pr + spread, bottom + spread + dy),
+                        radiusX: radius + spread,
+                        radiusY: radius + spread,
+                    };
+                    let weight = 1.0 - step as f32 / (SHADOW_BLUR + 1.0);
+                    self.brush.SetColor(&color(0.0, 0.0, 0.0, 0.033 * weight * fade));
+                    d.FillRoundedRectangle(&shadow, &self.brush);
+                }
                 let rr = D2D1_ROUNDED_RECT { rect: rect(pl, top, pr, bottom), radiusX: radius, radiusY: radius };
                 self.brush.SetColor(&color(0.11, 0.11, 0.13, 0.82 * fade));
                 d.FillRoundedRectangle(&rr, &self.brush);
@@ -2487,10 +3178,13 @@ impl Dock {
                 let cx = (x0 + x1 - gap * a) / 2.0;
                 let hl = t.hl.value.clamp(0.0, 1.0);
                 let sz = size * a * (1.0 + 0.1 * hl);
-                let mut lift = 0.0;
+                let mut lift = 0.0f32;
                 if let Some(t0) = t.bounce_t0.filter(|_| sh.bounce) {
                     let tt = t0.elapsed().as_secs_f32();
                     lift = (std::f32::consts::PI * tt / 0.55).sin().abs() * b * 0.45;
+                }
+                if let Some((t0, n, hgt)) = t.jump.filter(|_| sh.bounce) {
+                    lift = lift.max(jump_lift(t0.elapsed().as_secs_f32(), n, hgt).unwrap_or(0.0) * b);
                 }
                 let itop = icon_bottom - sz - lift;
                 let ir = rect(cx - sz / 2.0, itop, cx + sz / 2.0, icon_bottom - lift);
@@ -2515,27 +3209,33 @@ impl Dock {
                         d.FillRoundedRectangle(&rr, &self.brush);
                     }
                 }
-                // точка запущенной программы
-                if sh.dots && (!t.here.is_empty() || !t.other.is_empty()) {
-                    let dr = 2.0 * s;
-                    let alpha = if t.here.is_empty() { 0.35 } else { 0.85 } * a * fade;
-                    self.brush.SetColor(&color(1.0, 1.0, 1.0, alpha));
+                let dot = t.run_dot.value.max(0.0);
+                if t.here.is_empty() && !t.other.is_empty() {
+                    // окна только на другом экране: маленькая серая метка с номером экрана (как было раньше)
+                    let scr = t.other.iter().map(|&(_, n)| n).min().unwrap_or(1);
+                    let num: Vec<u16> = scr.to_string().encode_utf16().collect();
+                    let hgt = 13.0 * s;
+                    let cyp = bottom - 5.0 * s;
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: rect(cx - hgt / 2.0, cyp - hgt / 2.0, cx + hgt / 2.0, cyp + hgt / 2.0),
+                        radiusX: hgt / 2.0,
+                        radiusY: hgt / 2.0,
+                    };
+                    self.brush.SetColor(&color(1.0, 1.0, 1.0, 0.22 * a * fade));
+                    d.FillRoundedRectangle(&rr, &self.brush);
+                    self.brush.SetColor(&color(1.0, 1.0, 1.0, 0.88 * a * fade));
+                    let tr = rect(cx - hgt / 2.0, cyp - hgt / 2.0 - 0.5 * s, cx + hgt / 2.0, cyp + hgt / 2.0 - 0.5 * s);
+                    d.DrawText(&num, &self.fonts.badge, &tr, &self.brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                } else if sh.dots && dot > 0.0 {
+                    let dr = 2.0 * s * dot;
+                    self.brush.SetColor(&color(1.0, 1.0, 1.0, 0.85 * a * fade * dot.min(1.0)));
                     let e = D2D1_ELLIPSE { point: windows_numerics::Vector2 { x: cx, y: bottom - 5.0 * s }, radiusX: dr, radiusY: dr };
                     d.FillEllipse(&e, &self.brush);
                 }
-                // окна только на другом экране: значок с номером экрана
-                if dim {
-                    let n = t.other[0].1;
-                    let br = 8.0 * s;
-                    let bc = windows_numerics::Vector2 { x: ir.right - br * 0.7, y: ir.top + br * 0.7 };
-                    let e = D2D1_ELLIPSE { point: bc, radiusX: br, radiusY: br };
-                    self.brush.SetColor(&color(0.06, 0.06, 0.07, 0.92 * a * fade));
-                    d.FillEllipse(&e, &self.brush);
-                    self.brush.SetColor(&color(1.0, 1.0, 1.0, 0.28 * a * fade));
-                    d.DrawEllipse(&e, &self.brush, 1.0, None);
-                    let txt: Vec<u16> = n.to_string().encode_utf16().collect();
-                    self.brush.SetColor(&color(1.0, 1.0, 1.0, 0.95 * a * fade));
-                    d.DrawText(&txt, &self.fonts.badge, &rect(bc.x - br, bc.y - br, bc.x + br, bc.y + br), &self.brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                // красный бейдж непрочитанного, как в macOS: растёт вместе со значком, прыгает с ним
+                let bp = t.badge_pop.value.max(0.0);
+                if bp > 0.01 && t.badge > 0 {
+                    self.draw_badge(&d, &badge_text(t.badge), ir.right, ir.top, sz / b, bp, a * fade);
                 }
                 slots.push(Slot { key: t.key.clone(), l: x0, r: x1, top: itop, bottom });
             }
@@ -2658,8 +3358,10 @@ impl Dock {
         self.slots = slots;
         // область кликов: панель и поднявшиеся значки
         // регион режет и отрисовку: пока видна подсказка, область выше значков тоже наша
-        let tip_room = if self.tip.value > 0.01 || self.tip.target > 0.5 { 46.0 * s } else { 6.0 * s };
-        let side = if tip_room > 10.0 * s { 140.0 * s } else { 4.0 * s };
+        // Регион должен вмещать плавный спад тени у скруглённых углов.
+        let tip_visible = self.tip.value > 0.01 || self.tip.target > 0.5;
+        let tip_room = if tip_visible { 46.0 * s } else { SHADOW_BLUR * s };
+        let side = if tip_visible { 140.0 * s } else { SHADOW_BLUR * s };
         let mut rg = ((pl - side).floor().max(0.0) as i32, (min_top - tip_room).floor().max(0.0) as i32, (pr + side).ceil() as i32, self.g.h as i32);
         if self.shown.target < 0.5 && hv < 0.02 {
             // спрятан: остаётся полоска 2 px у края экрана, подвод курсора к ней показывает док
@@ -2682,6 +3384,39 @@ impl Dock {
                     }
                 }
             }
+        }
+    }
+
+    /// Бейдж: красная капсула с белым числом у правого верхнего угла значка (right, top).
+    /// k: масштаб значка относительно покоя (увеличение), pop: пружина появления, op: прозрачность.
+    fn draw_badge(&self, d: &ID2D1DeviceContext, text: &str, right: f32, top: f32, k: f32, pop: f32, op: f32) {
+        let s = self.s;
+        let txt: Vec<u16> = text.encode_utf16().collect();
+        // размер в покое: высота 18 px при значке 42; шире для двух и трёх цифр
+        let hgt = 18.0 * s;
+        let w = match txt.len() {
+            0 | 1 => hgt,
+            2 => hgt + 7.0 * s,
+            _ => hgt + 13.0 * s,
+        };
+        // центр чуть заходит за угол значка, как в macOS
+        let (cx, cy) = (right - 4.0 * s * k, top + 4.0 * s * k);
+        let sc = k * pop;
+        unsafe {
+            d.SetTransform(&Matrix3x2::scale_around(sc, sc, windows_numerics::Vector2 { x: cx, y: cy }));
+            let r = rect(cx - w / 2.0, cy - hgt / 2.0, cx + w / 2.0, cy + hgt / 2.0);
+            // мягкая тень
+            let sh = D2D1_ROUNDED_RECT { rect: rect(r.left, r.top + 1.0 * s, r.right, r.bottom + 1.0 * s), radiusX: hgt / 2.0, radiusY: hgt / 2.0 };
+            self.brush.SetColor(&color(0.0, 0.0, 0.0, 0.28 * op));
+            d.FillRoundedRectangle(&sh, &self.brush);
+            let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: hgt / 2.0, radiusY: hgt / 2.0 };
+            // системный красный macOS (#FF3B30)
+            self.brush.SetColor(&color(1.0, 0.231, 0.188, op));
+            d.FillRoundedRectangle(&rr, &self.brush);
+            self.brush.SetColor(&color(1.0, 1.0, 1.0, op));
+            let tr = rect(r.left, r.top - 0.5 * s, r.right, r.bottom - 0.5 * s);
+            d.DrawText(&txt, &self.fonts.badge, &tr, &self.brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            d.SetTransform(&Matrix3x2::identity());
         }
     }
 
@@ -2719,7 +3454,7 @@ impl Dock {
         }
     }
 
-    /// Летящий на место значок: цель следует за раскладкой; долетел - открытое рядом место становится его местом.
+    /// Возврат заканчивается, когда значок и его место в ряду перестали двигаться.
     fn step_land(&mut self, sh: &Shared) {
         let Some(key) = self.land.clone() else { return };
         let Some(idx) = self.index_of(&key) else {
@@ -2731,20 +3466,15 @@ impl Dock {
         self.fy.set(ty);
         self.flift.set(0.0);
         self.frm.set(0.0);
-        let near = (self.fx.value - tx).abs() < 1.0 && (self.fy.value - ty).abs() < 1.0 && self.fx.velocity.abs() < 30.0 && self.fy.velocity.abs() < 30.0;
-        if near && self.items.iter().all(|t| t.pre.settled()) {
-            // место перед соседом (pre) превращается в место самого значка (hole): ширина ряда та же
-            let sum: f32 = self.items.iter().map(|t| t.pre.value.max(0.0)).sum::<f32>().min(1.0);
-            for t in self.items.iter_mut() {
-                t.pre.snap(0.0);
-            }
-            let t = &mut self.items[idx];
-            let v = (t.hole.value + sum).min(1.0);
-            t.hole.snap(v);
-            t.hole.set(1.0);
+        let near = (self.fx.value - tx).abs() < 0.2 && (self.fy.value - ty).abs() < 0.2 && self.fx.velocity.abs() < 2.0 && self.fy.velocity.abs() < 2.0;
+        if near && self.flift.settled() && self.frm.settled() && self.mag.settled()
+            && self.items[idx].hole.settled() && self.items.iter().all(|t| t.pre.settled())
+        {
             self.land = None;
-            self.flift.snap(0.0);
-            self.frm.snap(0.0);
+            if !self.leave_if_outside() {
+                self.last_mx = self.cursor_local().0;
+                self.begin_hover(sh);
+            }
             self.need_frame = true;
         }
     }
@@ -2856,7 +3586,7 @@ impl Dock {
                 let mut wr = RECT::default();
                 let _ = GetWindowRect(self.hwnd, &mut wr);
                 if !shell && !IsIconic(h).as_bool() && IsWindowVisible(h).as_bool() && GetWindowRect(h, &mut rc).is_ok() {
-                    let band_top = self.mon.bottom - self.reserve_height(sh);
+                    let band_top = self.mon.bottom - self.visible_height(sh);
                     let (pl, _, pr, _) = self.panel;
                     let (l, r) = (wr.left + pl as i32, wr.left + pr as i32);
                     over = rc.bottom > band_top && rc.top < self.mon.bottom && rc.right > l && rc.left < r;
@@ -2874,7 +3604,14 @@ impl Dock {
     /// Показать превью окон значка key (если у него есть окна).
     fn show_preview(&mut self, sh: &Shared, key: &str) {
         let Some(t) = self.items.iter().find(|t| t.key == key && t.kind == Kind::App) else { return };
-        let wins: Vec<(isize, String)> = t.here.iter().copied().chain(t.other.iter().map(|o| o.0)).map(|h| (h, window_title(h))).collect();
+        let wins: Vec<(isize, String)> = t
+            .here
+            .iter()
+            .copied()
+            .chain(t.other.iter().map(|o| o.0))
+            .filter(|&h| winlist::is_on_current_desktop(HWND(h as *mut _)))
+            .map(|h| (h, window_title(h)))
+            .collect();
         if wins.is_empty() {
             crate::preview::hide();
             return;
@@ -2935,15 +3672,8 @@ impl Dock {
     }
 
     /// Курсор не над доком (меню закрыли, мышь ушла давно): снять увеличение.
-    fn leave_if_outside(&mut self) {
-        let mut pt = POINT::default();
-        let mut wr = RECT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut pt);
-            let _ = GetWindowRect(self.hwnd, &mut wr);
-        }
-        let x = (pt.x - wr.left) as f32;
-        let y = (pt.y - wr.top) as f32;
+    fn leave_if_outside(&mut self) -> bool {
+        let (x, y) = self.cursor_local();
         let (pl, pt_, pr, pb) = self.panel;
         let inside = x >= pl - 4.0 && x <= pr + 4.0 && y >= pt_ - self.s * 60.0 && y <= pb + 6.0;
         if !inside {
@@ -2956,6 +3686,17 @@ impl Dock {
                 b.set_fps(2);
             }
             self.need_frame = true;
+        }
+        !inside
+    }
+
+    fn begin_hover(&mut self, sh: &Shared) {
+        self.mag.set(1.0);
+        if sh.liquid_on {
+            self.liquid.set(1.0);
+        }
+        if let Some(b) = &self.backdrop {
+            b.set_fps(30);
         }
     }
 
@@ -3188,16 +3929,23 @@ impl Dock {
         self.leave_if_outside();
     }
 
-    /// Значок летит на своё место. Если место рядом не открыто (вынесли запущенную программу), оно раскрывается.
+    /// Значок летит в своё место в новом ряду, увеличение ждёт окончания возврата.
     fn start_land(&mut self, key: &str) {
         self.land = Some(key.to_string());
+        self.mag.set(0.0);
         self.flift.set(0.0);
         self.frm.set(0.0);
-        let opening = self.items.iter().any(|t| t.pre.target > 0.5);
-        if !opening {
-            if let Some(i) = self.index_of(key) {
-                self.items[i].hole.set(1.0);
+        if let Some(i) = self.index_of(key) {
+            // Передача уже открытого места от правого соседа без сдвига остальных значков.
+            if let Some(next) = self.items.get(i + 1) {
+                let transfer = next.pre.value.max(0.0).min((1.0 - self.items[i].hole.value).max(0.0));
+                self.items[i + 1].pre.value -= transfer;
+                self.items[i].hole.value += transfer;
             }
+            self.items[i].hole.set(1.0);
+        }
+        for t in &mut self.items {
+            t.pre.set(0.0);
         }
         self.need_frame = true;
     }
@@ -3331,17 +4079,13 @@ impl Dock {
                     self.mouse = Some((x, y));
                     return Some(LRESULT(0));
                 }
-                if self.mag.target < 0.5 {
-                    self.mag.set(1.0);
-                    if sh.liquid_on {
-                        self.liquid.set(1.0);
-                    }
-                    if let Some(b) = &self.backdrop {
-                        b.set_fps(30);
-                    }
+                if self.land.is_none() && self.mag.target < 0.5 {
+                    self.begin_hover(sh);
                 }
                 self.mouse = Some((x, y));
-                self.last_mx = x;
+                if self.land.is_none() {
+                    self.last_mx = x;
+                }
                 let hit = self.hit_key(x, y);
                 if hit != self.tip_key {
                     // между соседними значками подсказка не гаснет, а переезжает
@@ -3441,6 +4185,14 @@ impl Dock {
                 // раскладка могла не успеть перерисоваться после быстрого движения: пересчитать сейчас
                 self.render(sh);
                 self.pressed_key = self.hit_key(x, y);
+                if msg == WM_LBUTTONDOWN {
+                    // свёрнутые окна программы: картинку для джинна готовим уже на нажатии (genie.rs)
+                    if let Some(t) = self.pressed_key.as_ref().and_then(|k| self.items.iter().find(|t| &t.key == k)) {
+                        for h in t.here.iter().copied().chain(t.other.iter().map(|o| o.0)).take(2) {
+                            crate::genie::prefetch(h);
+                        }
+                    }
+                }
                 if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK {
                     // левая кнопка: может стать перетаскиванием (значок или свой разделитель)
                     self.press = self.pressed_key.clone().or_else(|| self.hit_sep(x, y)).map(|key| Press { key, x, y });
@@ -3575,10 +4327,7 @@ impl Dock {
             }
             WM_APPBAR => {
                 match wp.0 as u32 {
-                    ABN_POSCHANGED => {
-                        self.last_appbar = None;
-                        self.set_appbar_pos(sh);
-                    }
+                    ABN_POSCHANGED => self.set_appbar_pos(sh),
                     ABN_FULLSCREENAPP => {
                         // полноэкранная игра/видео: проверим, на нашем ли экране
                         self.check_fullscreen(winlist::foreground());
@@ -3629,6 +4378,10 @@ impl Dock {
     }
 
     fn activate_item(&mut self, sh: &mut Shared, i: usize) {
+        self.desktop_activation = None;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), T_DESKTOP_ACTIVATE);
+        }
         let t = &self.items[i];
         match t.kind {
             Kind::Trash => winlist::launch("shell:RecycleBinFolder", ""),
@@ -3652,6 +4405,8 @@ impl Dock {
                     } else {
                         self.activate_win(sh, &t.key, *h);
                     }
+                } else if let Some(w) = winlist::list_other_desktops().into_iter().find(|w| win_matches(&t.key, w)) {
+                    self.activate_on_other_desktop(w.hwnd, t.path.clone(), w.exe);
                 } else {
                     let p = t.path.clone();
                     winlist::launch(&p, "");
@@ -3662,6 +4417,49 @@ impl Dock {
             }
         }
         self.need_frame = true;
+    }
+
+    fn activate_on_other_desktop(&mut self, hwnd: isize, path: String, exe: String) {
+        let h = HWND(hwnd as *mut _);
+        unsafe {
+            if IsWindow(Some(h)).as_bool() && !IsHungAppWindow(h).as_bool() {
+                if IsIconic(h).as_bool() {
+                    let _ = ShowWindowAsync(h, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(h);
+                if SetTimer(Some(self.hwnd), T_DESKTOP_ACTIVATE, 250, None) != 0 {
+                    self.desktop_activation = Some(DesktopActivation { hwnd: h, path, exe, tried_switch: false });
+                    return;
+                }
+            }
+        }
+        winlist::launch_new_window(&path, &exe);
+    }
+
+    fn check_desktop_activation(&mut self) {
+        let Some(mut activation) = self.desktop_activation.take() else { return };
+        let h = activation.hwnd;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), T_DESKTOP_ACTIVATE);
+            if IsWindow(Some(h)).as_bool() && !IsHungAppWindow(h).as_bool() {
+                // Активация чужого окна асинхронна: проверяем, на каком столе оно оказалось.
+                if winlist::is_on_current_desktop(h) {
+                    if winlist::foreground() != h.0 as isize {
+                        winlist::activate(h.0 as isize);
+                    }
+                    return;
+                }
+                if !activation.tried_switch {
+                    SwitchToThisWindow(h, true);
+                    if SetTimer(Some(self.hwnd), T_DESKTOP_ACTIVATE, 350, None) != 0 {
+                        activation.tried_switch = true;
+                        self.desktop_activation = Some(activation);
+                        return;
+                    }
+                }
+            }
+        }
+        winlist::launch_new_window(&activation.path, &activation.exe);
     }
 
     fn show_menu(&mut self, sh: &Shared, hit: Option<usize>, x: f32) {
@@ -3689,21 +4487,37 @@ impl Dock {
                 // список переходов (jumplist.rs): закреплённые, недавние и задачи программы над её окнами
                 // AUMID окна (если задан); у закреплённых UWP он в пути shell:AppsFolder, jumplist достанет сам
                 let aumid = sh.wins.iter().filter(|w| t.here.contains(&w.hwnd) || t.other.iter().any(|o| o.0 == w.hwnd)).find_map(|w| w.aumid.clone());
-                let (jump, jx) = crate::jumplist::menu_items(&t.path, aumid.as_deref(), self.s, t.here.len() + t.other.len() + 7);
+                // строки под действия программы (appactions.rs) тоже занимают высоту меню
+                let act_rows = if t.here.is_empty() && t.other.is_empty() { 0 } else { crate::appactions::for_exe(&t.path).len() + 1 };
+                let (jump, jx) = crate::jumplist::menu_items(&t.path, aumid.as_deref(), self.s, t.here.len() + t.other.len() + 7 + act_rows);
                 opts = crate::jumplist::menu_opts(jx);
                 items.extend(jump);
+                // тексты списка переходов: действия программы (appactions.rs) их не повторяют
+                let mut taken: Vec<String> = items.iter().filter(|it| !it.separator).map(|it| it.text.clone()).collect();
                 let mut n = 0u32;
                 self.menu_wins = t.here.iter().copied().chain(t.other.iter().map(|o| o.0)).collect();
+                // закреплённое окно со значком булавки: «Закрыть все окна» его не тронет
+                let glyph = |h: isize| if crate::pins::is_pinned(h) { '\u{E718}' } else { '\u{E737}' };
                 for h in t.here.iter() {
-                    items.push(item(MI_WIN + n, window_title(*h), '\u{E737}'));
+                    items.push(item(MI_WIN + n, window_title(*h), glyph(*h)));
                     n += 1;
                 }
                 for (h, scr) in t.other.iter() {
-                    items.push(item(MI_WIN + n, format!("{} · экран {}", window_title(*h), scr), '\u{E737}'));
+                    items.push(item(MI_WIN + n, format!("{} · экран {}", window_title(*h), scr), glyph(*h)));
                     n += 1;
                 }
+                let closable = t.here.iter().copied().chain(t.other.iter().map(|o| o.0)).filter(|h| !crate::pins::is_pinned(*h)).count();
                 if n > 0 {
                     items.push(sep());
+                    // действия программы без родного меню: только у запущенной (клавиши уходят её окну)
+                    taken.push("Новое окно".into());
+                    let acts = crate::appactions::dock_items(&t.path, &taken);
+                    if !acts.is_empty() {
+                        for (id, a) in acts {
+                            items.push(item(id, a.label.to_string(), a.glyph));
+                        }
+                        items.push(sep());
+                    }
                 }
                 items.push(item(MI_NEW, if n > 0 { "Новое окно".into() } else { "Открыть".into() }, '\u{E710}'));
                 if t.pinned {
@@ -3719,9 +4533,15 @@ impl Dock {
                     items.push(item(MI_REVEAL, "Показать в Проводнике".into(), '\u{E838}'));
                 }
                 items.push(item(MI_ICON, "Изменить иконку…".into(), '\u{E8B9}'));
-                if n > 0 {
+                if closable > 0 {
                     items.push(sep());
-                    let mut c = item(MI_CLOSE_ALL, if n > 1 { "Закрыть все окна".into() } else { "Закрыть".into() }, '\u{E711}');
+                    let text = match (closable, closable < n as usize) {
+                        (1, false) => "Закрыть",
+                        (_, false) => "Закрыть все окна",
+                        (1, true) => "Закрыть незакреплённое окно",
+                        (_, true) => "Закрыть незакреплённые окна",
+                    };
+                    let mut c = item(MI_CLOSE_ALL, text.into(), '\u{E711}');
                     c.danger = true;
                     items.push(c);
                 }
@@ -3793,7 +4613,6 @@ mod tests {
     use windows::Win32::Graphics::Direct3D11::*;
     use windows::Win32::Graphics::Imaging::*;
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
     fn ent(key: &str, pinned: bool, id: u32) -> Ent {
         let path = if key.starts_with("sep") { SEP_PATH.to_string() } else { key.to_string() };
@@ -3923,6 +4742,87 @@ mod tests {
         assert!(is_app_path("C:\\X\\Y.EXE") && is_app_path("c:\\l.lnk") && !is_app_path("c:\\t.txt"));
     }
 
+    #[test]
+    fn dock_badge_parse() {
+        // префикс "(N) ": Discord и подобные
+        assert_eq!(parse_badge("(2) Discord | #общий | Сервер", "Discord", "discord"), 2);
+        assert_eq!(parse_badge("(12+) Discord", "Discord", "discord"), 12);
+        // суффикс "Имя (N)": только если перед ним имя программы
+        assert_eq!(parse_badge("Telegram (5)", "Telegram Desktop", "telegram"), 5);
+        assert_eq!(parse_badge("Telegram Desktop (31)", "Telegram Desktop", "telegram"), 31);
+        assert_eq!(parse_badge("Фильм (2019)", "Кино", "mpc-hc64"), 0);
+        assert_eq!(parse_badge("Отчёт (3)", "Word", "winword"), 0);
+        // без числа, мусор, ноль
+        assert_eq!(parse_badge("Discord", "Discord", "discord"), 0);
+        assert_eq!(parse_badge("• Discord | #общий", "Discord", "discord"), 0);
+        assert_eq!(parse_badge("(0) Discord", "Discord", "discord"), 0);
+        assert_eq!(parse_badge("(abc) Discord", "Discord", "discord"), 0);
+        assert_eq!(parse_badge("(3)", "Discord", "discord"), 0);
+        // браузеры: число в заголовке это вкладка
+        assert_eq!(parse_badge("(3) YouTube - Яндекс Браузер", "Яндекс Браузер", "browser"), 0);
+        assert_eq!(parse_badge("(1) Входящие - Google Chrome", "Google Chrome", "chrome"), 0);
+        assert_eq!(badge_text(7), "7");
+        assert_eq!(badge_text(140), "99+");
+    }
+
+    #[test]
+    fn dock_bounce_curve() {
+        // три прыжка «обрати внимание»: каждый ниже прошлого, потом конец
+        let (n, h) = (3, 0.55);
+        assert_eq!(jump_lift(0.0, n, h), Some(0.0));
+        let mut peaks = Vec::new();
+        let mut cur = 0.0f32;
+        let mut rising = true;
+        let mut t = 0.0;
+        let mut end = None;
+        while t < 3.0 {
+            match jump_lift(t, n, h) {
+                Some(v) => {
+                    if rising && v < cur {
+                        peaks.push(cur);
+                        rising = false;
+                    } else if !rising && v > cur {
+                        rising = true;
+                    }
+                    cur = v;
+                }
+                None => {
+                    end = Some(t);
+                    break;
+                }
+            }
+            t += 0.002;
+        }
+        assert_eq!(peaks.len(), 3, "три прыжка: {peaks:?}");
+        assert!((peaks[0] - h).abs() < 0.01, "первый в полную высоту");
+        assert!(peaks[1] < peaks[0] * 0.7 && peaks[2] < peaks[1] * 0.7, "затухают: {peaks:?}");
+        let end = end.expect("прыжки кончаются");
+        assert!(end > 1.0 && end < 1.6, "длятся около 1.3 с: {end}");
+        // один прыжок от бейджа
+        assert!(jump_lift(0.25, 1, 0.32).unwrap() > 0.3);
+        assert!(jump_lift(0.51, 1, 0.32).is_none());
+    }
+
+    #[test]
+    fn dock_reserve_height() {
+        // по умолчанию до верха значков: 42 + 10 + 6 = 58 (раньше 64, до верха панели)
+        assert_eq!(reserve_logical(42.0, 6.0, None), 58.0);
+        assert_eq!(reserve_logical(52.0, 6.0, None), 68.0);
+        // своё значение, но не выше видимой высоты дока
+        assert_eq!(reserve_logical(42.0, 6.0, Some(50.0)), 50.0);
+        assert_eq!(reserve_logical(42.0, 6.0, Some(120.0)), 120.0);
+        assert_eq!(reserve_logical(42.0, 6.0, Some(500.0)), 160.0);
+    }
+
+    #[test]
+    fn dock_taskbar_marker() {
+        let t = tb_marker_text(4242, 3);
+        assert_eq!(tb_marker_parse(&t), Some((4242, 3)));
+        assert_eq!(tb_marker_parse("pid=1\n"), None);
+        assert_eq!(tb_marker_parse("мусор"), None);
+        assert!(!t.contains('\u{2014}'));
+    }
+
     // ---------------- кадры в PNG ----------------
 
     fn read_back(g: &Gfx) -> Vec<u8> {
@@ -3994,7 +4894,7 @@ mod tests {
             icon_px: 128,
             trash_full: false,
             hide_taskbar: false,
-            taskbar_prev: None,
+            reserve_px: None,
             house: 0,
             run_order: Vec::new(),
             force_visible: true,
@@ -4011,9 +4911,43 @@ mod tests {
             preview_on: false,
             preview_delay: 350,
             lock_icons: false,
-            tray_hook: 0,
             _watcher: None,
         }
+    }
+
+    #[test]
+    fn dock_icon_identity() {
+        let sh = test_shared();
+        let path = "c:\\app\\electron.exe";
+        let mut win = AppWindow { hwnd: 11, title: String::new(), exe: path.into(), aumid: None, monitor: 0, minimized: false };
+        assert!(!win_matches("c:\\other\\electron.exe", &win));
+        let first = sh.icon_key(path, path, Some(&win));
+        assert!(matches!(first.source, IconSource::Window(11)));
+        win.hwnd = 12;
+        assert!(first != sh.icon_key(path, path, Some(&win)));
+        win.aumid = Some("Example.App_123456789abcd!App".into());
+        assert!(matches!(sh.icon_key(path, path, Some(&win)).source, IconSource::Package(_)));
+    }
+
+    #[test]
+    fn dock_run_dot() {
+        let mut item = Item::new("app", Kind::App, "", "", true, Spring::unit(1.0, 0.3, 1.0));
+        assert!(item.run_dot.settled());
+        item.set_run_dot(true);
+        let mut peak: f32 = 0.0;
+        for _ in 0..60 {
+            item.run_dot.step(1.0 / 60.0);
+            peak = peak.max(item.run_dot.value);
+        }
+        assert!(peak > 1.0);
+        assert!(item.run_dot.settled());
+        item.set_run_dot(false);
+        for _ in 0..60 {
+            item.run_dot.step(1.0 / 60.0);
+            assert!(item.run_dot.value >= 0.0);
+        }
+        assert_eq!(item.run_dot.value, 0.0);
+        assert!(item.run_dot.settled());
     }
 
     /// Значок-заглушка: скруглённый квадрат с вертикальным градиентом (premultiplied BGRA).
@@ -4050,6 +4984,7 @@ mod tests {
                 t.hole.step(dt);
                 t.pre.step(dt);
                 t.hl.step(dt);
+                t.run_dot.step(dt);
             }
             if d.drag.is_some() {
                 d.update_drag_targets();
@@ -4223,6 +5158,110 @@ mod tests {
             sh.lock_icons = false;
             d.press = Some(Press { key: "trash".into(), x: ts.0, y: ts.1 });
             assert!(!d.start_drag(&sh, ts.0 - 10.0, ts.1));
+            let _ = DestroyWindow(d.hwnd);
+        }
+    }
+
+    /// Бейджи, колечко «окна на другом экране» и кадр прыжка в PNG (скрытое окно, мышь не трогаем).
+    #[test]
+    fn dock_badges_png() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let hinst: HINSTANCE = GetModuleHandleW(None).expect("module").into();
+            register_class(hinst);
+            let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(hmon, &mut mi);
+            let mut mon = mi.rcMonitor;
+            mon.right = mon.left + 760;
+            let mut sh = test_shared();
+            sh.size = 42.0;
+            sh.mag = 74.0;
+            let mut d = Dock::new(hinst, hmon.0 as isize, mon, 1, &sh).expect("док");
+            assert!(!IsWindowVisible(d.hwnd).as_bool());
+            let s = d.s;
+            let b = sh.size * s;
+            // Finder, Discord (2 пинга), Telegram (5), программа только на втором экране, почта (140), корзина
+            let apps: [(&str, &str, (f32, f32, f32)); 5] = [
+                ("c:\\windows\\explorer.exe", "Проводник", (0.25, 0.6, 1.0)),
+                ("c:\\discord\\discord.exe", "(2) Discord | #общий", (0.35, 0.4, 0.95)),
+                ("c:\\tg\\telegram.exe", "Telegram (5)", (0.2, 0.65, 0.95)),
+                ("c:\\yandex\\browser.exe", "(3) YouTube - Яндекс Браузер", (1.0, 0.8, 0.2)),
+                ("c:\\mail\\mail.exe", "Почта (140)", (0.3, 0.8, 0.5)),
+            ];
+            let mut hw = 100isize;
+            for (k, title, (r, g, bl)) in apps {
+                let name = match exe_stem(k).as_str() {
+                    "explorer" => "Проводник".to_string(),
+                    "discord" => "Discord".into(),
+                    "telegram" => "Telegram Desktop".into(),
+                    "browser" => "Яндекс Браузер".into(),
+                    _ => "Почта".into(),
+                };
+                sh.pins.push(Pin::new(k));
+                sh.wins.push(AppWindow { hwnd: hw, title: title.into(), exe: k.into(), aumid: None, monitor: if k.contains("browser") { 777 } else { d.hmon }, minimized: false });
+                hw += 1;
+                sh.names.insert(k.to_string(), name);
+                // значки-заглушки кладём в кэш: sync_items возьмёт их оттуда, не трогая систему
+                sh.icons.insert(sh.icon_key(k, k, None), Some(fake_icon(r, g, bl)));
+            }
+            sh.icons.insert(sh.icon_key("trash", TRASH, None), Some(fake_icon(0.75, 0.78, 0.82)));
+            sh.monitors = vec![d.hmon, 777];
+            let order: Vec<(String, String, bool, Option<isize>)> = sh.pins.iter().map(|p| (pin_key(&p.path), p.path.clone(), true, None)).collect();
+            d.sync_items(&mut sh, &order);
+            let badge = |d: &Dock, k: &str| d.items.iter().find(|t| t.key == k).map(|t| t.badge).unwrap_or(99999);
+            assert_eq!(badge(&d, "c:\\discord\\discord.exe"), 2, "у Discord два пинга");
+            assert_eq!(badge(&d, "c:\\tg\\telegram.exe"), 5);
+            assert_eq!(badge(&d, "c:\\yandex\\browser.exe"), 0, "браузер без бейджа");
+            assert_eq!(badge(&d, "c:\\mail\\mail.exe"), 140);
+            // первый подсчёт не прыгает
+            assert!(d.items.iter().all(|t| t.jump.is_none()));
+            let dir = format!("{}\\png", env!("CARGO_MANIFEST_DIR"));
+            let _ = std::fs::create_dir_all(&dir);
+            let (w, h) = (d.g.w, d.g.h);
+            let settle_all = |d: &mut Dock, sh: &Shared| {
+                for _ in 0..90 {
+                    for t in d.items.iter_mut() {
+                        t.badge_pop.step(1.0 / 60.0);
+                    }
+                    settle(d, sh, 1);
+                }
+            };
+            // 1. покой: бейджи, точки, колечко у браузера (окно на втором экране)
+            settle_all(&mut d, &sh);
+            let px = read_back(&d.g);
+            save_png(&px, w, h, &format!("{dir}\\badges_0_rest.png"));
+            let ds = d.slots.iter().find(|q| q.key == "c:\\discord\\discord.exe").map(|q| (q.l, q.r - (sh.spacing * s).round(), q.top)).expect("слот Discord");
+            // красный пиксель бейджа у правого верхнего угла значка Discord (левее цифры)
+            let bx = (ds.1 - 4.0 * s - 6.5 * s).round() as u32;
+            let by = (ds.2 + 4.0 * s).round() as u32;
+            let i = ((by * w + bx) * 4) as usize;
+            assert!(px[i + 2] > 200 && px[i + 1] < 120 && px[i] < 120, "бейдж красный: {:?}", &px[i..i + 4]);
+            // 2. ещё сообщение в Telegram: бейдж растёт, один прыжок
+            sh.wins[2].title = "Telegram (6)".into();
+            d.sync_items(&mut sh, &order);
+            let tg = d.index_of("c:\\tg\\telegram.exe").unwrap();
+            assert_eq!(d.items[tg].badge, 6);
+            assert!(matches!(d.items[tg].jump, Some((_, 1, _))), "рост бейджа: один прыжок");
+            d.items[tg].jump = None;
+            // 3. Discord мигает кнопкой: три прыжка; кадр на вершине первого
+            let di = d.index_of("c:\\discord\\discord.exe").unwrap();
+            d.items[di].start_jump(3, 0.55);
+            d.items[di].jump = Some((Instant::now() - Duration::from_millis(250), 3, 0.55));
+            d.render(&sh);
+            d.render(&sh);
+            let px = read_back(&d.g);
+            save_png(&px, w, h, &format!("{dir}\\badges_1_jump.png"));
+            let ds2 = d.slots.iter().find(|q| q.key == "c:\\discord\\discord.exe").map(|q| q.top).unwrap();
+            assert!(ds.2 - ds2 > b * 0.45, "значок подпрыгнул: {} -> {}", ds.2, ds2);
+            // 4. увеличение под курсором над Discord: бейдж растёт вместе со значком
+            d.items[di].jump = None;
+            d.mouse = Some(((ds.0 + ds.1) / 2.0, ds.2 + b / 2.0));
+            d.last_mx = (ds.0 + ds.1) / 2.0;
+            d.mag.set(1.0);
+            settle(&mut d, &sh, 60);
+            let px = read_back(&d.g);
+            save_png(&px, w, h, &format!("{dir}\\badges_2_magnified.png"));
             let _ = DestroyWindow(d.hwnd);
         }
     }

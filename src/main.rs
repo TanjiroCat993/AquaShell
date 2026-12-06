@@ -4,10 +4,12 @@
 
 mod anim;
 mod audio;
+mod calls;
 mod capture;
 mod gfx;
 mod glass;
 mod island;
+mod lockscreen;
 mod media;
 mod menu;
 mod preview;
@@ -20,8 +22,14 @@ mod dock;
 mod dockglass;
 mod menubar;
 mod ccenter;
+mod mixer;
 mod iconpick;
 mod genie;
+mod genie_capture;
+mod genie_draw;
+mod pins;
+mod aboutpc;
+mod appactions;
 
 use std::io::Write;
 
@@ -64,6 +72,7 @@ fn apply_settings_if_changed() {
         island::reload_settings();
         menubar::reload_settings();
         ccenter::reload_settings();
+        mixer::reload_settings();
         settings::reload_settings();
         iconpick::reload_settings();
     }
@@ -124,6 +133,14 @@ pub fn set_ui_size(v: f32) {
 
 fn main() -> Result<()> {
     std::panic::set_hook(Box::new(|info| log(&format!("PANIC: {info}"))));
+    // сторож панели задач: ждёт конца основного процесса и возвращает панель, если тот упал (dock.rs)
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--taskbar-guard") {
+        if let Some(pid) = args.get(i + 1).and_then(|p| p.parse::<u32>().ok()) {
+            dock::taskbar_guard(pid);
+        }
+        return Ok(());
+    }
     if std::env::args().any(|a| a == "--probe") {
         // служебное: что сейчас звучит и что нашёл запасной путь (в лог)
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
@@ -160,15 +177,22 @@ fn main() -> Result<()> {
         let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
         // чёлки: на каждом мониторе своя (или только на основном), см. island.rs
         island::start(hinst)?;
+        lockscreen::start(hinst);
+        if args.iter().any(|a| a == "--lock-preview") {
+            // служебное: показать экран блокировки на 3 с без настоящей блокировки (проверка вида)
+            lockscreen::preview();
+        }
         log("запущен");
         dock::start(hinst);
         genie::start(hinst);
         menubar::start(hinst);
+        ccenter::prewarm();
 
         let mut msg = MSG::default();
         'outer: loop {
             apply_settings_if_changed();
-            let animating = island::wants_frames() || dock::wants_frames() || settings::wants_frames() || menubar::wants_frames() || ccenter::wants_frames() || preview::wants_frames() || iconpick::wants_frames() || genie::wants_frames();
+            lockscreen::update();
+            let animating = island::wants_frames() || dock::wants_frames() || settings::wants_frames() || menubar::wants_frames() || ccenter::wants_frames() || mixer::wants_frames() || preview::wants_frames() || iconpick::wants_frames() || genie::wants_frames() || aboutpc::wants_frames() || lockscreen::wants_frames();
             if animating {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_QUIT {
@@ -187,6 +211,9 @@ fn main() -> Result<()> {
                 if ccenter::wants_frames() {
                     ccenter::frame();
                 }
+                if mixer::wants_frames() {
+                    mixer::frame();
+                }
                 if preview::wants_frames() {
                     preview::frame();
                 }
@@ -196,6 +223,10 @@ fn main() -> Result<()> {
                 if iconpick::wants_frames() {
                     iconpick::frame();
                 }
+                if aboutpc::wants_frames() {
+                    aboutpc::frame();
+                }
+                lockscreen::update();
                 dock::wait_vblank();
             } else {
                 // покой: спим, пока не придёт сообщение (0% CPU)
@@ -207,10 +238,13 @@ fn main() -> Result<()> {
                 DispatchMessageW(&msg);
             }
         }
+        lockscreen::shutdown();
+        aboutpc::shutdown();
         iconpick::shutdown();
         genie::shutdown();
         island::shutdown();
         preview::shutdown();
+        mixer::shutdown();
         ccenter::shutdown();
         menubar::shutdown();
         dock::shutdown();

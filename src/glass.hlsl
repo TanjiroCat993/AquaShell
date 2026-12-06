@@ -12,7 +12,7 @@ cbuffer Params : register(b0)
     float  Dpi;
     float  Shadow;        // 0..1, тень под раскрытой чёлкой
     float  Sweep;         // -1..1 бегущий блик (интро), вне диапазона = выключен
-    float4 Tint;          // не используется (совместимость структуры)
+    float4 Tint;          // x: 1 = «пилюля», тело не прилегает к краю экрана (кромка и тень и сверху)
     float2 Mouse;
     float  Hover;
     float  Shoulder;      // радиус вогнутых «плечиков» у верхнего края
@@ -62,10 +62,20 @@ float ShoulderSDF(float2 p, float2 h, float s, float side)
     return max(sdBox, s - length(p - cc));
 }
 
+// Обычное круговое скругление: у пилюли концы должны быть полукругами (капсула).
+float CapsuleSDF(float2 p, float2 h, float r)
+{
+    float2 q = abs(p) - (h - r);
+    return length(max(q, float2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
 float ShapeSDF(float2 p)
 {
     float2 h = max(ShapeHalf, float2(1.0, 1.0));
     float r = clamp(Radius, 0.0, min(h.x, h.y));
+    [branch]
+    if (Tint.x > 0.5)
+        return CapsuleSDF(p, h, r);
     float sd = RoundedRectSDF(p, h, r);
     float s = Shoulder;
     [branch]
@@ -96,7 +106,7 @@ float4 PSMain(VSOutput input) : SV_Target0
         float2 hb = max(ShapeHalf, float2(1.0, 1.0));
         float ds = RoundedRectSDF(p - float2(0.0, 4.0 * dpi), hb, clamp(Radius, 0.0, min(hb.x, hb.y)));
         float f = 1.0 - smoothstep(0.0, 22.0 * dpi, max(ds, 0.0));
-        float topCut = smoothstep(Shoulder, Shoulder + 14.0 * dpi, px.y);
+        float topCut = lerp(smoothstep(Shoulder, Shoulder + 14.0 * dpi, px.y), 1.0, saturate(Tint.x));
         shadowA = 0.55 * Shadow * f * f * topCut;
     }
 
@@ -107,7 +117,7 @@ float4 PSMain(VSOutput input) : SV_Target0
     // ---- кромка и блик внутри чёрного тела ----
     float depth = max(-sd, 0.0);
     float yFromTop = px.y;                                     // экранная координата: верх окна = верх экрана
-    float topFade = smoothstep(0.0, 10.0 * dpi, yFromTop);     // верх срастается с краем экрана: без кромки
+    float topFade = lerp(smoothstep(0.0, 10.0 * dpi, yFromTop), 1.0, saturate(Tint.x)); // верх срастается с краем экрана: без кромки
     float rimBand = 1.0 - smoothstep(0.0, 1.2 * dpi, depth);
     float glass = saturate(Glass);
 

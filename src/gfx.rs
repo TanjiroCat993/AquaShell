@@ -60,7 +60,7 @@ fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
 }
 
 /// Общее устройство потока (создаётся при первом окне).
-fn shared_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+pub fn shared_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     if let Some((d, c)) = DEVICE.with(|s| s.borrow().clone()) {
         if unsafe { d.GetDeviceRemovedReason() }.is_ok() {
             return Ok((d, c));

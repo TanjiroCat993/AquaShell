@@ -67,8 +67,9 @@ const WIDTH: f32 = 272.0;
 const PAD: f32 = 6.0;
 const ITEM_H: f32 = 34.0;
 const SEP_H: f32 = 9.0;
-const RADIUS: f32 = 14.0;
-const PLATE_R: f32 = 9.0;
+/// скругление: суперэллипс, как у стекла (см. squircle); на глаз как круговое ~10-11 px у меню macOS
+const RADIUS: f32 = 18.0;
+const PLATE_R: f32 = 8.0;
 const TEXT_PX: f32 = 13.0;
 const ICON_PX: f32 = 16.0;
 const CHECK_PX: f32 = 14.0;
@@ -107,6 +108,9 @@ struct Menu {
     panel: D2D_RECT_F,
     /// жидкое стекло под меню (снимок экрана под ним); None: чёрная панель
     glass: Option<crate::dockglass::DockGlass>,
+    /// форма панели и ободка той же кривой, что у шейдера стекла: углы без светлых «ушек»
+    shape: Option<ID2D1PathGeometry1>,
+    rim_shape: Option<ID2D1PathGeometry1>,
     /// точка, от которой растёт меню при появлении
     anchor: (f32, f32),
     g: Gfx,
@@ -133,6 +137,7 @@ struct Menu {
 struct Post {
     choose: Option<(HWND, u32)>,
     release_capture: bool,
+    bar_click: Option<HWND>,
     restore_fg: Option<HWND>,
     destroy: bool,
 }
@@ -175,6 +180,19 @@ pub fn show_above_ex(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f
 
 pub fn is_open() -> bool {
     OPEN.with(|o| o.get())
+}
+
+pub(crate) fn dismiss() {
+    let mut post = Post::default();
+    let hwnd = MENU.with(|m| {
+        let mut g = m.try_borrow_mut().ok()?;
+        let st = g.as_mut()?;
+        st.close(&mut post, true);
+        Some(st.hwnd)
+    });
+    if let Some(h) = hwnd {
+        apply(h, post);
+    }
 }
 
 fn text_format(dw: &IDWriteFactory, family: PCWSTR, size: f32) -> Result<IDWriteTextFormat> {
@@ -229,6 +247,39 @@ fn retune(sp: &Spring, response: f32, damping: f32, target: f32) -> Spring {
     n
 }
 
+/// Скруглённый прямоугольник с углами-суперэллипсами степени 4, как RoundedRectSDF в dock.hlsl
+/// (|x|^4 + |y|^4 = r^4 от центра угла). Обычное круговое скругление того же радиуса уже, и по углам
+/// из-под тёмной заливки выглядывало светлое стекло: «квадратная подложка».
+pub fn squircle(factory: &ID2D1Factory1, rc: D2D_RECT_F, r: f32) -> Option<ID2D1PathGeometry1> {
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let r = r.clamp(0.0, w.min(h) / 2.0);
+    const N: usize = 24;
+    let mut pts: Vec<windows_numerics::Vector2> = Vec::with_capacity(4 * (N + 1));
+    // по часовой стрелке: правый верхний, правый нижний, левый нижний, левый верхний
+    let corners = [(rc.right - r, rc.top + r, 1.0f32, -1.0f32, false), (rc.right - r, rc.bottom - r, 1.0, 1.0, true), (rc.left + r, rc.bottom - r, -1.0, 1.0, false), (rc.left + r, rc.top + r, -1.0, -1.0, true)];
+    for (cx, cy, sx, sy, cos_first) in corners {
+        for i in 0..=N {
+            let t = i as f32 / N as f32 * std::f32::consts::FRAC_PI_2;
+            let (a, b) = (t.sin().max(0.0).sqrt(), t.cos().max(0.0).sqrt());
+            let (dx, dy) = if cos_first { (b, a) } else { (a, b) };
+            pts.push(windows_numerics::Vector2 { x: cx + sx * dx * r, y: cy + sy * dy * r });
+        }
+    }
+    unsafe {
+        let geo = factory.CreatePathGeometry().ok()?;
+        let sink = geo.Open().ok()?;
+        sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddLines(&pts[1..]);
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close().ok()?;
+        Some(geo)
+    }
+}
+
 fn take_state() -> Option<Menu> {
     MENU.with(|m| m.try_borrow_mut().ok().and_then(|mut g| g.take()))
 }
@@ -242,6 +293,16 @@ fn close_now() {
             let _ = DestroyWindow(h);
         }
         drop(old);
+    }
+}
+
+pub(crate) fn finish_closing() {
+    let hwnd = MENU.with(|m| {
+        let st = m.try_borrow().ok()?;
+        st.as_ref().filter(|st| st.closing).map(|st| st.hwnd)
+    });
+    if let Some(h) = hwnd {
+        apply(h, Post { destroy: true, ..Default::default() });
     }
 }
 
@@ -342,6 +403,8 @@ fn show_inner(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32) -> 
             let mf = m as f32;
             let panel = rect(mf, mf, mf + pw as f32, mf + ph as f32);
             let r = RADIUS * s;
+            let shape = squircle(&g.d2d_factory, panel, r);
+            let rim_shape = squircle(&g.d2d_factory, rect(panel.left + 0.5, panel.top + 0.5, panel.right - 0.5, panel.bottom - 0.5), r - 0.5);
             let ax = mf + ((x - pl) as f32).clamp(r, (pw as f32 - r).max(r));
             let texts = items.iter().map(|it| it.text.encode_utf16().collect()).collect();
             let hints = extras.iter().map(|e| e.hint.encode_utf16().collect()).collect();
@@ -375,6 +438,8 @@ fn show_inner(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32) -> 
                 s,
                 panel,
                 glass,
+                shape,
+                rim_shape,
                 // появление растёт от края, ближнего к точке вызова
                 anchor: (ax, if above { mf + ph as f32 } else { mf }),
                 g,
@@ -423,6 +488,7 @@ fn show_inner(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32) -> 
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(hwnd));
         SetCapture(hwnd);
+        crate::island::raise_over_popup();
         if GetForegroundWindow() != hwnd {
             crate::log("меню: не удалось стать активным окном");
         }
@@ -590,6 +656,17 @@ impl Menu {
         }
     }
 
+    /// Панель формой стекла (суперэллипс); без геометрии обычное скругление.
+    fn fill_shape(&self, rc: D2D_RECT_F, r: f32, c: D2D1_COLOR_F) {
+        match &self.shape {
+            Some(geo) => unsafe {
+                self.brush.SetColor(&c);
+                self.g.d2d.FillGeometry(geo, &self.brush, None);
+            },
+            None => self.fill_rr(rc, r, c),
+        }
+    }
+
     fn text(&self, s: &[u16], f: &IDWriteTextFormat, rc: D2D_RECT_F, c: D2D1_COLOR_F) {
         unsafe {
             self.brush.SetColor(&c);
@@ -673,10 +750,10 @@ impl Menu {
                 let e = i as f32 * 2.1 * s;
                 self.fill_rr(rect(p.left - e, p.top - e + dy, p.right + e, p.bottom + e + dy), r + e, color(0.0, 0.0, 0.0, 0.035));
             }
-            self.fill_rr(p, r, color(0.0, 0.0, 0.0, 1.0));
+            self.fill_shape(p, r, color(0.0, 0.0, 0.0, 1.0));
         } else {
             // затемнение поверх стекла: над белым окном белый текст иначе почти не читается
-            self.fill_rr(p, r, color(0.03, 0.04, 0.07, 0.60));
+            self.fill_shape(p, r, color(0.03, 0.04, 0.07, 0.60));
         }
 
         // скользящая подсветка
@@ -747,8 +824,13 @@ impl Menu {
         // тонкий внутренний ободок
         unsafe {
             self.brush.SetColor(&color(1.0, 1.0, 1.0, 0.10));
-            let rr = D2D1_ROUNDED_RECT { rect: rect(p.left + 0.5, p.top + 0.5, p.right - 0.5, p.bottom - 0.5), radiusX: r - 0.5, radiusY: r - 0.5 };
-            self.g.d2d.DrawRoundedRectangle(&rr, &self.brush, 1.0, None);
+            match &self.rim_shape {
+                Some(geo) => self.g.d2d.DrawGeometry(geo, &self.brush, 1.0, None),
+                None => {
+                    let rr = D2D1_ROUNDED_RECT { rect: rect(p.left + 0.5, p.top + 0.5, p.right - 0.5, p.bottom - 0.5), radiusX: r - 0.5, radiusY: r - 0.5 };
+                    self.g.d2d.DrawRoundedRectangle(&rr, &self.brush, 1.0, None);
+                }
+            }
         }
     }
 
@@ -775,7 +857,10 @@ impl Menu {
                     if self.inside_panel(x as f32, y as f32) {
                         self.pressed = true;
                     } else {
-                        // клик мимо меню: закрываем, сам клик съедается (как у системных меню)
+                        // Захваченное нажатие может закрыть меню до обработки клика полосой.
+                        if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
+                            post.bar_click = Some(self.owner);
+                        }
                         self.close(post, true);
                     }
                 }
@@ -863,17 +948,20 @@ impl Menu {
 }
 
 fn apply(hwnd: HWND, post: Post) {
+    if let Some(owner) = post.bar_click {
+        crate::menubar::popup_closed_by_click(Some(owner));
+    }
     unsafe {
-        if let Some((owner, id)) = post.choose {
-            let _ = PostMessageW(Some(owner), WM_APP_MENU, WPARAM(id as usize), LPARAM(0));
-        }
         if post.release_capture && GetCapture() == hwnd {
             let _ = ReleaseCapture();
         }
         if let Some(fg) = post.restore_fg {
-            if IsWindow(Some(fg)).as_bool() {
+            if IsWindow(Some(fg)).as_bool() && crate::winlist::is_on_current_desktop(fg) {
                 let _ = SetForegroundWindow(fg);
             }
+        }
+        if let Some((owner, id)) = post.choose {
+            let _ = PostMessageW(Some(owner), WM_APP_MENU, WPARAM(id as usize), LPARAM(0));
         }
         if post.destroy {
             let st = MENU.with(|m| {
@@ -891,6 +979,9 @@ fn apply(hwnd: HWND, post: Post) {
 }
 
 fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    if crate::island::route_popup_mouse(hwnd, msg, wp, lp) {
+        return Some(LRESULT(0));
+    }
     if msg == WM_DESTROY {
         // окно уничтожили снаружи (например, вместе с владельцем): освобождаем состояние
         let st = MENU.with(|m| {
@@ -932,7 +1023,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 
 /// Превью меню в PNG без показа окна (список переходов дока). Только тесты.
 #[cfg(test)]
-mod jumplist_preview {
+pub(crate) mod jumplist_preview {
     use super::*;
     use windows::core::{GUID, HSTRING};
     use windows::Win32::Graphics::Direct3D11::*;
@@ -993,8 +1084,9 @@ mod jumplist_preview {
         }
     }
 
-    /// Меню как в show_inner, но окно не показывается и стекла нет (чёрная панель).
-    fn render_png(items: Vec<MenuItem>, opts: Opts, s: f32, path: &str) {
+    /// Меню как в show_inner, но окно не показывается. with_glass: стекло над обоями основного монитора
+    /// (как у живого меню), иначе чёрная панель.
+    pub(crate) fn render_png(items: Vec<MenuItem>, opts: Opts, s: f32, path: &str, with_glass: bool) {
         unsafe {
             let hinst: HINSTANCE = GetModuleHandleW(None).expect("module").into();
             assert!(register_class(hinst));
@@ -1014,6 +1106,18 @@ mod jumplist_preview {
             let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP, CLASS, w!("AquaShell Menu Preview"), WS_POPUP, -30000, -30000, ww, wh, None, None, Some(hinst), None).expect("окно");
             assert!(!IsWindowVisible(hwnd).as_bool());
             let g = Gfx::new(hwnd, ww as u32, wh as u32).expect("gfx");
+            let glass = if with_glass {
+                let gl = crate::dockglass::DockGlass::new(&g).expect("стекло");
+                let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+                let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+                let _ = GetMonitorInfoW(hmon, &mut mi);
+                let mon = mi.rcMonitor;
+                let win = RECT { left: mon.left + 40, top: mon.top + 30, right: mon.left + 40 + ww, bottom: mon.top + 30 + wh };
+                gl.backdrop_from_wallpaper(&g, mon, win);
+                Some(gl)
+            } else {
+                None
+            };
             let brush = g.d2d.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 1.0), None).expect("кисть");
             let icons = icon_family();
             let text_fmt = text_format(&g.dwrite, w!("Segoe UI Variable Text"), TEXT_PX * s).expect("шрифт");
@@ -1046,7 +1150,9 @@ mod jumplist_preview {
                 rows,
                 s,
                 panel: rect(mf, mf, mf + pw as f32, mf + ph as f32),
-                glass: None,
+                glass,
+                shape: squircle(&g.d2d_factory, rect(mf, mf, mf + pw as f32, mf + ph as f32), RADIUS * s),
+                rim_shape: squircle(&g.d2d_factory, rect(mf + 0.5, mf + 0.5, mf + pw as f32 - 0.5, mf + ph as f32 - 0.5), RADIUS * s - 0.5),
                 anchor: (mf + pw as f32 / 2.0, mf + ph as f32),
                 g,
                 brush,
@@ -1074,6 +1180,21 @@ mod jumplist_preview {
             }
             // как render(), но без Present: во flip-модели после Present буфер уже другой
             menu.g.clear();
+            if let Some(gl) = &menu.glass {
+                let p = menu.panel;
+                let params = crate::dockglass::DockParams {
+                    view_size: [menu.g.w as f32, menu.g.h as f32],
+                    panel_center: [(p.left + p.right) / 2.0, (p.top + p.bottom) / 2.0],
+                    panel_half: [(p.right - p.left) / 2.0, (p.bottom - p.top) / 2.0],
+                    radius: RADIUS * s,
+                    liquid: 0.35,
+                    dpi: s,
+                    mouse: [-1.0, -1.0],
+                    opacity: 1.0,
+                    ..Default::default()
+                };
+                gl.draw(&menu.g, &params);
+            }
             let d = menu.g.d2d.clone();
             d.BeginDraw();
             d.SetTransform(&Matrix3x2::identity());
@@ -1116,7 +1237,7 @@ mod jumplist_preview {
             items.push(c);
             let opts = crate::jumplist::menu_opts(extras);
             println!("{name}: пунктов списка {jump_n}");
-            render_png(items, opts, 1.5, &format!("{dir}\\{name}"));
+            render_png(items, opts, 1.5, &format!("{dir}\\{name}"), name.contains("chrome"));
         }
     }
 }

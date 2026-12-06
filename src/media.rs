@@ -19,7 +19,7 @@ pub const WM_APP_MEDIA: u32 = 0x8000 + 1;
 pub const COVER: u32 = 112;
 
 /// Общий доступ к медиа для других окон (центр управления): состояние и команды.
-static SHARED: Mutex<Option<(Arc<Mutex<MediaState>>, Sender<Cmd>)>> = Mutex::new(None);
+static SHARED: Mutex<Option<(Arc<Mutex<MediaState>>, Sender<Request>)>> = Mutex::new(None);
 /// Ещё одно окно, которому слать WM_APP_MEDIA при смене трека (0 = никому).
 static LISTENER: AtomicIsize = AtomicIsize::new(0);
 
@@ -32,10 +32,10 @@ pub fn snapshot() -> Option<MediaState> {
 }
 
 /// Команда плееру (плей/пауза, вперёд, назад) из любого окна.
-pub fn command(c: Cmd) {
+pub fn command(session: Option<&Session>, c: Cmd) {
     if let Ok(g) = SHARED.lock() {
         if let Some((_, tx)) = g.as_ref() {
-            let _ = tx.send(c);
+            send_control(tx, session, c);
         }
     }
 }
@@ -55,6 +55,7 @@ pub struct Cover {
 
 #[derive(Clone, Default)]
 pub struct MediaState {
+    pub session: Option<Session>,
     pub has_session: bool,
     pub playing: bool,
     pub title: String,
@@ -86,21 +87,31 @@ impl MediaState {
 }
 
 pub enum Cmd {
-    Refresh,
     Toggle,
     Next,
     Prev,
 }
 
+enum Request {
+    Refresh,
+    Control(Session, Cmd),
+}
+
+fn send_control(tx: &Sender<Request>, session: Option<&Session>, cmd: Cmd) {
+    if let Some(session) = session {
+        let _ = tx.send(Request::Control(session.clone(), cmd));
+    }
+}
+
 pub struct Media {
     pub state: Arc<Mutex<MediaState>>,
-    tx: Sender<Cmd>,
+    tx: Sender<Request>,
 }
 
 impl Media {
     pub fn start(hwnd: HWND) -> Media {
         let state = Arc::new(Mutex::new(MediaState::default()));
-        let (tx, rx) = channel::<Cmd>();
+        let (tx, rx) = channel::<Request>();
         let st = state.clone();
         let tx2 = tx.clone();
         let hwnd_raw = hwnd.0 as isize;
@@ -129,7 +140,13 @@ impl Media {
                 {
                     let t = tx2.clone();
                     let _ = mgr.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
-                        let _ = t.send(Cmd::Refresh);
+                        let _ = t.send(Request::Refresh);
+                        Ok(())
+                    }));
+                    // сессии появляются и пропадают не только у «текущей»: выбираем сами (см. pick_session)
+                    let t = tx2.clone();
+                    let _ = mgr.SessionsChanged(&TypedEventHandler::new(move |_, _| {
+                        let _ = t.send(Request::Refresh);
                         Ok(())
                     }));
                 }
@@ -137,199 +154,225 @@ impl Media {
                 let mut tokens: (i64, i64, i64) = (0, 0, 0);
                 let mut last_cover_key = String::new();
                 let mut cover_gen = 0u64;
-                let mut pending = true;
                 // запасной путь: какое приложение играло и когда его было слышно в последний раз
                 let mut fb_exe: Option<String> = None;
                 let mut fb_heard: Option<Instant> = None;
                 loop {
-                    if pending {
-                        pending = false;
-                        let cur = mgr.GetCurrentSession().ok();
-                        let same = match (&cur, &session) {
-                            (Some(a), Some(b)) => a.as_raw() == b.as_raw(),
-                            (None, None) => true,
-                            _ => false,
-                        };
-                        if !same {
-                            if let Some(old) = &session {
-                                let _ = old.RemoveMediaPropertiesChanged(tokens.0);
-                                let _ = old.RemovePlaybackInfoChanged(tokens.1);
-                                let _ = old.RemoveTimelinePropertiesChanged(tokens.2);
-                            }
-                            if let Some(s) = &cur {
-                                let (a, b, c) = (tx2.clone(), tx2.clone(), tx2.clone());
-                                tokens.0 = s
-                                    .MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
-                                        let _ = a.send(Cmd::Refresh);
-                                        Ok(())
-                                    }))
-                                    .unwrap_or(0);
-                                tokens.1 = s
-                                    .PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
-                                        let _ = b.send(Cmd::Refresh);
-                                        Ok(())
-                                    }))
-                                    .unwrap_or(0);
-                                tokens.2 = s
-                                    .TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
-                                        let _ = c.send(Cmd::Refresh);
-                                        Ok(())
-                                    }))
-                                    .unwrap_or(0);
-                            }
-                            session = cur;
+                    let selected = pick_session(&mgr, session.as_ref());
+                    let cur = selected.as_ref().map(|(s, ..)| s.clone());
+                    let same = cur == session;
+                    if !same {
+                        if let Some(old) = &session {
+                            let _ = old.RemoveMediaPropertiesChanged(tokens.0);
+                            let _ = old.RemovePlaybackInfoChanged(tokens.1);
+                            let _ = old.RemoveTimelinePropertiesChanged(tokens.2);
                         }
-                        let mut ns = MediaState::default();
-                        if let Some(s) = &session {
-                            ns.has_session = true;
-                            ns.app = s.SourceAppUserModelId().map(|h| h.to_string_lossy()).unwrap_or_default();
-                            if let Ok(pi) = s.GetPlaybackInfo() {
-                                ns.playing = pi
-                                    .PlaybackStatus()
-                                    .map(|p| p == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-                                    .unwrap_or(false);
-                            }
-                            if let Ok(tl) = s.GetTimelineProperties() {
-                                let pos = tl.Position().map(|t| t.duration).unwrap_or(0) as f64 / 1e7;
-                                let end = tl.EndTime().map(|t| t.duration).unwrap_or(0) as f64 / 1e7;
-                                let start = tl.StartTime().map(|t| t.duration).unwrap_or(0) as f64 / 1e7;
-                                ns.duration = (end - start).max(0.0);
-                                ns.position = (pos - start).max(0.0);
-                                // LastUpdatedTime: сколько прошло с обновления позиции
-                                let age = tl
-                                    .LastUpdatedTime()
-                                    .ok()
-                                    .map(|d| filetime_age_secs(d.universal_time))
-                                    .unwrap_or(0.0);
-                                if ns.playing && age > 0.0 && age < 3600.0 {
-                                    ns.position += age;
-                                }
-                                ns.updated = Some(Instant::now());
-                            }
-                            if let Ok(props) = s.TryGetMediaPropertiesAsync().and_then(|op| op.join()) {
-                                ns.title = props.Title().map(|h| h.to_string_lossy()).unwrap_or_default();
-                                ns.artist = props.Artist().map(|h| h.to_string_lossy()).unwrap_or_default();
-                                let key = format!("{}\u{1}{}\u{1}{}", ns.app, ns.title, ns.artist);
-                                if key != last_cover_key {
-                                    last_cover_key = key;
-                                    cover_gen += 1;
-                                    ns.cover = props
-                                        .Thumbnail()
-                                        .ok()
-                                        .and_then(|r| read_cover(&r, cover_gen).ok());
-                                } else {
-                                    ns.cover = st.lock().unwrap().cover.clone();
-                                }
-                            }
+                        if let Some(s) = &cur {
+                            let (a, b, c) = (tx2.clone(), tx2.clone(), tx2.clone());
+                            tokens.0 = s
+                                .MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                                    let _ = a.send(Request::Refresh);
+                                    Ok(())
+                                }))
+                                .unwrap_or(0);
+                            tokens.1 = s
+                                .PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+                                    let _ = b.send(Request::Refresh);
+                                    Ok(())
+                                }))
+                                .unwrap_or(0);
+                            tokens.2 = s
+                                .TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                                    let _ = c.send(Request::Refresh);
+                                    Ok(())
+                                }))
+                                .unwrap_or(0);
                         }
-                        // браузер не отдаёт медиа в Windows (Яндекс Браузер): смотрим, кто звучит, и заголовок вкладки
-                        if session.is_none() || !ns.playing {
-                            match crate::sound::detect(fb_exe.as_deref()) {
-                                Some(f) => {
-                                    if fb_exe.as_deref() != Some(f.exe.as_str()) {
-                                        fb_heard = None;
-                                    }
-                                    if f.audible {
-                                        fb_heard = Some(Instant::now());
-                                    }
-                                    // тишина в ролике бывает: «играет», если звук был за последние 2.5 с
-                                    let recent = fb_heard.map(|t| t.elapsed() < Duration::from_millis(2500)).unwrap_or(false);
-                                    // на паузе держим карточку 2 минуты, пока вкладка открыта
-                                    let alive = fb_heard.map(|t| t.elapsed() < Duration::from_secs(120)).unwrap_or(false);
-                                    if recent || (alive && session.is_none()) {
-                                        fb_exe = Some(f.exe.clone());
-                                        ns = MediaState {
-                                            has_session: true,
-                                            playing: recent,
-                                            title: f.title,
-                                            artist: f.source,
-                                            app: f.exe,
-                                            updated: Some(Instant::now()),
-                                            fallback: true,
-                                            ..Default::default()
-                                        };
-                                    } else if !alive {
-                                        fb_exe = None;
-                                    }
-                                }
-                                None => {
-                                    fb_exe = None;
-                                    fb_heard = None;
-                                }
+                        session = cur;
+                    }
+                    let mut ns = MediaState::default();
+                    if let Some((s, props, app, title, playing)) = selected {
+                        ns.session = Some(s.clone());
+                        ns.has_session = true;
+                        ns.app = app;
+                        ns.playing = playing;
+                        if let Ok(tl) = s.GetTimelineProperties() {
+                            let pos = tl.Position().map(|t| t.duration).unwrap_or(0) as f64 / 1e7;
+                            let end = tl.EndTime().map(|t| t.duration).unwrap_or(0) as f64 / 1e7;
+                            let start = tl.StartTime().map(|t| t.duration).unwrap_or(0) as f64 / 1e7;
+                            ns.duration = (end - start).max(0.0);
+                            ns.position = (pos - start).max(0.0);
+                            // LastUpdatedTime: сколько прошло с обновления позиции
+                            let age = tl
+                                .LastUpdatedTime()
+                                .ok()
+                                .map(|d| filetime_age_secs(d.universal_time))
+                                .unwrap_or(0.0);
+                            if ns.playing && age > 0.0 && age < 3600.0 {
+                                ns.position += age;
                             }
+                            ns.updated = Some(Instant::now());
                         }
                         {
-                            let mut g = st.lock().unwrap();
-                            let changed = g.title != ns.title
-                                || g.artist != ns.artist
-                                || g.playing != ns.playing
-                                || g.has_session != ns.has_session
-                                || g.cover.as_ref().map(|c| c.gen) != ns.cover.as_ref().map(|c| c.gen)
-                                || (g.duration - ns.duration).abs() > 0.5
-                                || (g.position_now() - ns.position).abs() > 1.5;
-                            *g = ns;
-                            if changed {
-                                notify();
+                            ns.title = title;
+                            ns.artist = props.Artist().map(|h| h.to_string_lossy()).unwrap_or_default();
+                            let key = format!("{}\u{1}{}\u{1}{}", ns.app, ns.title, ns.artist);
+                            if !same || key != last_cover_key {
+                                last_cover_key = key;
+                                cover_gen += 1;
+                                ns.cover = props
+                                    .Thumbnail()
+                                    .ok()
+                                    .and_then(|r| read_cover(&r, cover_gen).ok());
+                            } else {
+                                ns.cover = st.lock().unwrap().cover.clone();
                             }
+                        }
+                    }
+                    // Заголовок вкладки без медиасессии даёт только информацию о текущей музыке.
+                    if !ns.has_session {
+                        match crate::sound::detect(fb_exe.as_deref()) {
+                            Some(f) => {
+                                if fb_exe.as_deref() != Some(f.exe.as_str()) {
+                                    fb_heard = None;
+                                }
+                                if f.audible {
+                                    fb_heard = Some(Instant::now());
+                                }
+                                // тишина в ролике бывает: «играет», если звук был за последние 2.5 с
+                                let recent = fb_heard.map(|t| t.elapsed() < Duration::from_millis(2500)).unwrap_or(false);
+                                // на паузе держим карточку 2 минуты, пока вкладка открыта
+                                let alive = fb_heard.map(|t| t.elapsed() < Duration::from_secs(120)).unwrap_or(false);
+                                if recent || alive {
+                                    fb_exe = Some(f.exe.clone());
+                                    ns = MediaState {
+                                        has_session: true,
+                                        playing: recent,
+                                        title: f.title,
+                                        artist: f.source,
+                                        app: f.exe,
+                                        updated: Some(Instant::now()),
+                                        fallback: true,
+                                        ..Default::default()
+                                    };
+                                } else if !alive {
+                                    fb_exe = None;
+                                }
+                            }
+                            None => {
+                                fb_exe = None;
+                                fb_heard = None;
+                            }
+                        }
+                    } else {
+                        fb_exe = None;
+                        fb_heard = None;
+                    }
+                    {
+                        let mut g = st.lock().unwrap();
+                        let changed = g.title != ns.title
+                            || g.session != ns.session
+                            || g.artist != ns.artist
+                            || g.playing != ns.playing
+                            || g.has_session != ns.has_session
+                            || g.cover.as_ref().map(|c| c.gen) != ns.cover.as_ref().map(|c| c.gen)
+                            || (g.duration - ns.duration).abs() > 0.5
+                            || (g.position_now() - ns.position).abs() > 1.5;
+                        *g = ns;
+                        if changed {
+                            notify();
                         }
                     }
                     // в запасном режиме событий нет: опрашиваем чаще
-                    let fb_mode = fb_exe.is_some() || session.is_none();
-                    let wait = if fb_exe.is_some() { 700 } else if fb_mode { 2500 } else { 5000 };
+                    let wait = if fb_exe.is_some() { 700 } else if session.is_none() { 2500 } else { 5000 };
                     match rx.recv_timeout(Duration::from_millis(wait)) {
-                        Ok(Cmd::Refresh) => pending = true,
-                        Ok(c) if st.lock().unwrap().fallback => {
-                            use windows::Win32::UI::Input::KeyboardAndMouse::*;
-                            crate::sound::media_key(match c {
-                                Cmd::Next => VK_MEDIA_NEXT_TRACK,
-                                Cmd::Prev => VK_MEDIA_PREV_TRACK,
-                                _ => VK_MEDIA_PLAY_PAUSE,
-                            });
-                            std::thread::sleep(Duration::from_millis(300));
-                            pending = true;
-                        }
-                        Ok(c) => {
-                            if let Some(s) = &session {
-                                let r = match c {
-                                    Cmd::Toggle => s.TryTogglePlayPauseAsync(),
-                                    Cmd::Next => s.TrySkipNextAsync(),
-                                    Cmd::Prev => s.TrySkipPreviousAsync(),
-                                    Cmd::Refresh => unreachable!(),
-                                };
-                                if let Ok(op) = r {
-                                    let _ = op.join();
+                        Ok(Request::Refresh) | Err(RecvTimeoutError::Timeout) => {}
+                        Ok(Request::Control(target, c)) => {
+                            if let Some(s) = sessions(&mgr).into_iter().find(|s| s == &target) {
+                                match run_control(&s, c) {
+                                    Ok(true) => {}
+                                    Ok(false) => log("медиа: показанная сессия отклонила команду"),
+                                    Err(e) => log(&format!("медиа: команда не выполнилась: {e}")),
                                 }
                             }
-                            pending = true;
                         }
-                        // сверяемся сами: не все плееры шлют события
-                        Err(RecvTimeoutError::Timeout) => pending = true,
                         Err(RecvTimeoutError::Disconnected) => break,
-                    }
-                    // события часто приходят пачкой: собираем их за 60 мс
-                    std::thread::sleep(Duration::from_millis(60));
-                    while let Ok(c) = rx.try_recv() {
-                        match c {
-                            Cmd::Refresh => pending = true,
-                            other => {
-                                let _ = tx2.send(other);
-                                break;
-                            }
-                        }
                     }
                 }
             })
             .expect("media thread");
-        let _ = tx.send(Cmd::Refresh);
         if let Ok(mut g) = SHARED.lock() {
             *g = Some((state.clone(), tx.clone()));
         }
         Media { state, tx }
     }
 
-    pub fn send(&self, c: Cmd) {
-        let _ = self.tx.send(c);
+    pub fn send(&self, session: Option<&Session>, c: Cmd) {
+        send_control(&self.tx, session, c);
     }
+}
+
+pub type Session = GlobalSystemMediaTransportControlsSession;
+
+fn run_control(s: &Session, cmd: Cmd) -> windows::core::Result<bool> {
+    match cmd {
+        Cmd::Next => s.TrySkipNextAsync()?.join(),
+        Cmd::Prev => s.TrySkipPreviousAsync()?.join(),
+        Cmd::Toggle => {
+            if s.TryTogglePlayPauseAsync()?.join()? {
+                return Ok(true);
+            }
+            // Некоторые плееры публикуют отдельные кнопки Play и Pause.
+            if session_playing(s) { s.TryPauseAsync()?.join() } else { s.TryPlayAsync()?.join() }
+        }
+    }
+}
+
+/// Программы звонков и голосовых чатов: их медиасессии (звуки и голос Discord, звонки) не музыка.
+pub const NOT_MUSIC: [&str; 8] = ["discord", "teams", "zoom", "skype", "whatsapp", "viber", "slack", "webex"];
+
+/// Служебные webview-сессии без нормального имени: Tauri/Electron-приложения отдают
+/// AppUserModelId вроде «tauri.localhost» или адрес. В чёлке это выглядит как мусор, отбрасываем.
+pub const JUNK_SOURCE: [&str; 4] = ["localhost", "tauri", "://", "127.0.0.1"];
+
+/// Можно ли считать медиасессию этой программы музыкой (по AppUserModelId, без учёта регистра).
+pub fn is_music_app(aumid: &str) -> bool {
+    let a = aumid.to_lowercase();
+    !NOT_MUSIC.iter().any(|b| a.contains(b)) && !JUNK_SOURCE.iter().any(|b| a.contains(b))
+}
+
+fn session_playing(s: &Session) -> bool {
+    s.GetPlaybackInfo()
+        .and_then(|p| p.PlaybackStatus())
+        .map(|p| p == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+        .unwrap_or(false)
+}
+
+fn sessions(mgr: &GlobalSystemMediaTransportControlsSessionManager) -> Vec<Session> {
+    let Ok(list) = mgr.GetSessions() else { return Vec::new() };
+    (0..list.Size().unwrap_or(0)).filter_map(|i| list.GetAt(i).ok()).collect()
+}
+
+/// Сначала играющие сессии, при равенстве сохраняем показанную. Пустая карточка не перекрывает музыку.
+fn pick_session(mgr: &GlobalSystemMediaTransportControlsSessionManager, previous: Option<&Session>)
+    -> Option<(Session, GlobalSystemMediaTransportControlsSessionMediaProperties, String, String, bool)>
+{
+    let current = mgr.GetCurrentSession().ok();
+    let mut candidates: Vec<_> = sessions(mgr).into_iter().filter_map(|s| {
+        let app = s.SourceAppUserModelId().ok()?.to_string_lossy();
+        if app.trim().is_empty() || !is_music_app(&app) {
+            return None;
+        }
+        let playing = session_playing(&s);
+        let priority = (playing, previous == Some(&s), current.as_ref() == Some(&s));
+        Some((priority, s, app))
+    }).collect();
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.into_iter().find_map(|((playing, ..), s, app)| {
+        let props = s.TryGetMediaPropertiesAsync().and_then(|op| op.join()).ok()?;
+        let title = props.Title().ok()?.to_string_lossy();
+        (!title.trim().is_empty()).then_some((s, props, app, title, playing))
+    })
 }
 
 fn filetime_age_secs(universal_time_100ns: i64) -> f64 {
@@ -387,4 +430,22 @@ pub fn log(s: &str) {
 #[allow(dead_code)]
 fn _h(s: &str) -> HSTRING {
     HSTRING::from(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_discord_is_not_music() {
+        assert!(!is_music_app("com.squirrel.Discord.Discord"));
+        assert!(!is_music_app("Discord.exe"));
+        assert!(!is_music_app("MSTeams_8wekyb3d8bbwe!MSTeams"));
+        assert!(is_music_app("Spotify.exe"));
+        assert!(is_music_app("Yandex.Music"));
+        assert!(!is_music_app("tauri.localhost"));
+        assert!(!is_music_app("https://127.0.0.1"));
+        assert!(is_music_app("TelegramDesktop"), "плеер Telegram может играть музыку (звонки без названия отсекаются отдельно)");
+        assert!(is_music_app("Chrome"));
+    }
 }

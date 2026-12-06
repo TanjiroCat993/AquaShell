@@ -30,6 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::anim::{lerp, Spring};
+use crate::calls::{Hotkey, DISCORD_LEAVE_KEY, DISCORD_MIC_KEY};
 use crate::dockglass::{Backdrop, DockGlass, DockParams, WM_APP_BACKDROP};
 use crate::gfx::{color, rect, Gfx};
 
@@ -111,6 +112,7 @@ const SECTION_TINT: [(f32, f32, f32); N_SEC] = [(0.369, 0.361, 0.902), BLUE, (0.
 /// порядок разделов в сайдбаре сверху вниз
 const SIDEBAR: [usize; N_SEC] = [SECTION_NOTCH, SECTION_MENUBAR, SECTION_DOCK, SECTION_APPEARANCE, SECTION_GENERAL];
 const BANNER_TEXT: &str = "Применится после перезапуска";
+const LOCKSCREEN_PREVIEW: &str = "Проверить экран блокировки";
 
 thread_local! {
     static STATE: RefCell<Option<St>> = const { RefCell::new(None) };
@@ -134,6 +136,11 @@ enum Id {
     NotchWings,
     NotchAllScreens,
     NotchClick,
+    NotchStyle,
+    NotchWidth,
+    NotchCalls,
+    NotchMic,
+    NotchLeave,
     Autostart,
     Menubar,
     MenubarAppMenus,
@@ -158,24 +165,29 @@ enum Id {
     DockPreviewSize,
     DockPreviewDelay,
     DockReserve,
+    DockReservePx,
     DockHideTaskbar,
     DockVisible,
     DockLiquid,
     Accent,
+    Lockscreen,
+    LockSounds,
+    StartupSound,
+    LockscreenPreview,
     OpenFolder,
     Restart,
     Exit,
     BannerRestart,
 }
-const N_ID: usize = 39;
+const N_ID: usize = 49;
 const _: () = assert!(Id::BannerRestart as usize == N_ID - 1);
 
 const ALL: [Id; N_ID] = {
     use Id::*;
     [
-        NotchSize, NotchHover, NotchVolume, NotchVolumeMs, NotchWings, NotchAllScreens, NotchClick, Autostart, Menubar, MenubarAppMenus, MenubarReserve, DockSize, MagOn, DockMag,
+        NotchSize, NotchHover, NotchVolume, NotchVolumeMs, NotchWings, NotchAllScreens, NotchClick, NotchStyle, NotchWidth, NotchCalls, NotchMic, NotchLeave, Autostart, Menubar, MenubarAppMenus, MenubarReserve, DockSize, MagOn, DockMag,
         DockMode, DockSpacing, DockMargin, DockHideMode, DockHideAnim, DockHideDelay, DockMinAnim, DockMinAnimMs, DockLabels, DockBounce, DockDots, DockRunning, DockLock, DockPreview, DockPreviewSize, DockPreviewDelay,
-        DockReserve, DockHideTaskbar, DockVisible, DockLiquid, Accent, OpenFolder, Restart, Exit, BannerRestart,
+        DockReserve, DockReservePx, DockHideTaskbar, DockVisible, DockLiquid, Accent, Lockscreen, LockSounds, StartupSound, LockscreenPreview, OpenFolder, Restart, Exit, BannerRestart,
     ]
 };
 
@@ -207,6 +219,13 @@ const DOCK_MODES: [Opt; 4] = [
     opt("off", "Выключен", "Выключен"),
 ];
 const DOCK_OFF: usize = 3;
+/// вид чёлки (island.rs, Style)
+const NOTCH_STYLES: [Opt; 4] = [
+    opt("classic", "Классика", "Классика"),
+    opt("pill", "Пилюля (капсула чуть ниже края)", "Пилюля"),
+    opt("thin", "Тонкая полоска", "Тонкая"),
+    opt("activity", "Только при активности", "При активности"),
+];
 const HIDE_MODES: [Opt; 3] = [
     opt("always", "Всегда показывать", "Всегда показывать"),
     opt("auto", "Автоматически скрывать", "Автоматически скрывать"),
@@ -243,6 +262,7 @@ enum Unit {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
     Action,
+    Hotkey,
     Toggle(bool),
     Slider { lo: f32, hi: f32, step: f32, def: f32, unit: Unit },
     Choice(&'static [Opt], usize),
@@ -270,15 +290,23 @@ fn spec(id: Id) -> Spec {
         NotchWings => tg("notch_wings", true),
         NotchAllScreens => Spec { restart: true, ..tg("notch_all_screens", true) },
         NotchClick => tg("notch_clickthrough", true),
+        NotchStyle => ch("notch_style", &NOTCH_STYLES, 0),
+        NotchWidth => sl("notch_width", 0.8, 1.3, 0.05, 1.0, Unit::Pct),
+        NotchCalls => tg("notch_calls", true),
+        NotchMic | NotchLeave => Spec {
+            key: if id == NotchMic { DISCORD_MIC_KEY } else { DISCORD_LEAVE_KEY },
+            kind: Kind::Hotkey,
+            restart: false,
+        },
         // автозапуск живёт в реестре, не в файле
         Autostart => tg("", false),
         Menubar => Spec { restart: true, ..tg("menubar", true) },
         MenubarAppMenus => tg("menubar_app_menus", true),
         MenubarReserve => tg("menubar_reserve", true),
-        DockSize => sl("dock_size", 28.0, 80.0, 2.0, 42.0, Unit::Px),
+        DockSize => sl("dock_size", crate::dock::MIN_ICON_SIZE, 80.0, 2.0, 42.0, Unit::Px),
         MagOn => tg("dock_mag_on", true),
         // нижняя граница и умолчание зависят от размера значков (см. Values)
-        DockMag => sl("dock_mag", 28.0, 128.0, 2.0, 74.0, Unit::Px),
+        DockMag => sl("dock_mag", crate::dock::MIN_ICON_SIZE, 128.0, 2.0, 74.0, Unit::Px),
         DockMode => Spec { restart: true, ..ch("dock_mode", &DOCK_MODES, 0) },
         DockSpacing => sl("dock_spacing", 0.0, 24.0, 1.0, 6.0, Unit::Px),
         DockMargin => sl("dock_margin", 0.0, 40.0, 1.0, 6.0, Unit::Px),
@@ -296,11 +324,16 @@ fn spec(id: Id) -> Spec {
         DockPreviewSize => sl("dock_preview_size", 120.0, 360.0, 10.0, 220.0, Unit::Px),
         DockPreviewDelay => sl("dock_preview_delay_ms", 0.0, 1000.0, 50.0, 350.0, Unit::Ms),
         DockReserve => tg("dock_reserve", true),
+        // высота места под доком; 58 = до верха значков при размере 42 и отступе 6 (dock.rs: reserve_logical)
+        DockReservePx => sl("dock_reserve_px", 30.0, crate::dock::MAX_RESERVE, 1.0, 58.0, Unit::Px),
         DockHideTaskbar => tg("dock_hide_taskbar", true),
         DockVisible => tg("dock_visible", false),
         DockLiquid => tg("dock_liquid", true),
         Accent => Spec { key: "ui_accent", kind: Kind::Accent, restart: false },
-        OpenFolder | Restart | Exit | BannerRestart => Spec { key: "", kind: Kind::Action, restart: false },
+        Lockscreen => tg(crate::lockscreen::ENABLED, true),
+        LockSounds => tg(crate::lockscreen::LOCK_SOUNDS, true),
+        StartupSound => tg(crate::lockscreen::STARTUP_SOUND, true),
+        LockscreenPreview | OpenFolder | Restart | Exit | BannerRestart => Spec { key: "", kind: Kind::Action, restart: false },
     }
 }
 
@@ -315,6 +348,7 @@ struct Values {
     v: [f32; N_ID],
     /// dock_mag записан явно (иначе он следует за размером значков)
     mag_set: bool,
+    hotkeys: [Option<Hotkey>; 2],
 }
 
 impl Values {
@@ -344,13 +378,22 @@ impl Values {
                     raw.and_then(|r| opts.iter().position(|o| o.val == r.trim())).unwrap_or(d) as f32
                 }
                 Kind::Accent => get(sp.key).and_then(|r| ACCENTS.iter().position(|a| a.0 == r.trim())).unwrap_or(ACCENT_DEFAULT) as f32,
-                Kind::Action => 0.0,
+                Kind::Action | Kind::Hotkey => 0.0,
             };
         }
         let ds = v[Id::DockSize.idx()];
         let mag = num("dock_mag");
         v[Id::DockMag.idx()] = mag.unwrap_or(ds * 1.75).clamp(ds, 128.0);
-        Values { v, mag_set: mag.is_some() }
+        let hotkeys = [DISCORD_MIC_KEY, DISCORD_LEAVE_KEY].map(|key| get(key).and_then(|v| Hotkey::parse(&v)));
+        Values { v, mag_set: mag.is_some(), hotkeys }
+    }
+
+    fn hotkey(&self, id: Id) -> Option<Hotkey> {
+        self.hotkeys[usize::from(id == Id::NotchLeave)]
+    }
+
+    fn set_hotkey(&mut self, id: Id, key: Option<Hotkey>) {
+        self.hotkeys[usize::from(id == Id::NotchLeave)] = key;
     }
 
     fn get(&self, id: Id) -> f32 {
@@ -480,7 +523,7 @@ impl Values {
 
     /// Значение слайдера для файла.
     fn slider_store(&self, id: Id) -> String {
-        if id == Id::NotchSize {
+        if id == Id::NotchSize || id == Id::NotchWidth {
             fmt_num(self.slider(id))
         } else {
             (self.slider(id).round() as i32).to_string()
@@ -532,6 +575,7 @@ fn persist(id: Id, v: &Values) {
             Kind::Slider { .. } => store_set(sp.key, &v.slider_store(id)),
             Kind::Choice(opts, _) => store_set(sp.key, opts[v.choice(id).min(opts.len() - 1)].val),
             Kind::Accent => store_set(sp.key, ACCENTS[v.choice(id).min(ACCENTS.len() - 1)].0),
+            Kind::Hotkey => store_set(sp.key, &v.hotkey(id).map(|key| key.store()).unwrap_or_else(|| "off".into())),
             Kind::Action => return,
         },
     }
@@ -704,6 +748,7 @@ enum Ctl {
     Slider(Id),
     Seg(Id),
     Drop(Id),
+    Hotkey(Id),
     Accent(Id),
     Button(Id, &'static str, Tone),
     Link(Id, &'static str),
@@ -713,7 +758,7 @@ enum Ctl {
 impl Ctl {
     fn id(&self) -> Option<Id> {
         match *self {
-            Ctl::Toggle(i) | Ctl::Slider(i) | Ctl::Seg(i) | Ctl::Drop(i) | Ctl::Accent(i) | Ctl::Button(i, ..) | Ctl::Link(i, _) => Some(i),
+            Ctl::Toggle(i) | Ctl::Slider(i) | Ctl::Seg(i) | Ctl::Drop(i) | Ctl::Hotkey(i) | Ctl::Accent(i) | Ctl::Button(i, ..) | Ctl::Link(i, _) => Some(i),
             Ctl::Value(_) => None,
         }
     }
@@ -784,14 +829,20 @@ fn layout(section: usize) -> Lay {
     match section {
         SECTION_NOTCH => {
             b.card(None);
+            b.row("Вид", None, Ctl::Drop(NotchStyle));
             b.row("Размер", None, Ctl::Slider(NotchSize));
+            b.row("Ширина", Some("Свёрнутой чёлки"), Ctl::Slider(NotchWidth));
             b.row("Задержка раскрытия", Some("Сколько держать курсор над чёлкой"), Ctl::Slider(NotchHover));
             b.end();
             b.card(Some("Содержимое"));
             b.row("Показывать громкость", None, Ctl::Toggle(NotchVolume));
             b.row("Время показа громкости", None, Ctl::Slider(NotchVolumeMs));
             b.row("Музыка в свёрнутой чёлке", Some("Обложка и полоски по бокам"), Ctl::Toggle(NotchWings));
+            b.row("Звонки Discord и Telegram", Some("Кружок сбоку, микрофон и звук в один клик"), Ctl::Toggle(NotchCalls));
+            b.row("Сочетание Discord: микрофон", Some("Не задано"), Ctl::Hotkey(NotchMic));
+            b.row("Сочетание Discord: покинуть звонок", Some("Не задано"), Ctl::Hotkey(NotchLeave));
             b.end();
+            b.note("Назначьте такие же сочетания в Discord в разделе «Горячие клавиши»");
             b.card(Some("Экраны и мышь"));
             b.row("Чёлка на всех экранах", None, Ctl::Toggle(NotchAllScreens));
             b.row("Пропускать клики к окнам под чёлкой", Some("Свёрнутая чёлка не мешает нажимать на окна"), Ctl::Toggle(NotchClick));
@@ -802,9 +853,9 @@ fn layout(section: usize) -> Lay {
         }
         SECTION_DOCK => {
             b.card(None);
-            b.row("Размер значков", None, Ctl::Slider(DockSize));
+            b.row("Размер значков в доке", None, Ctl::Slider(DockSize));
             b.row("Увеличение под курсором", None, Ctl::Toggle(MagOn));
-            b.row("Размер увеличения", None, Ctl::Slider(DockMag));
+            b.row("Увеличение при наведении", None, Ctl::Slider(DockMag));
             b.end();
             b.card(Some("Расположение"));
             b.row("На каких экранах", None, Ctl::Drop(DockMode));
@@ -835,6 +886,7 @@ fn layout(section: usize) -> Lay {
             b.end();
             b.card(Some("Окна и система"));
             b.row("Окна не заходят под док", Some("Как с панелью задач"), Ctl::Toggle(DockReserve));
+            b.row("Место под док", Some("Сколько пикселей снизу не занимают окна"), Ctl::Slider(DockReservePx));
             b.row("Прятать панель задач Windows", None, Ctl::Toggle(DockHideTaskbar));
             b.row("Видно на скриншотах", Some("Стекло берёт обои, зато док виден на снимках экрана"), Ctl::Toggle(DockVisible));
             b.row("Жидкое стекло при наведении", None, Ctl::Toggle(DockLiquid));
@@ -859,6 +911,12 @@ fn layout(section: usize) -> Lay {
             b.row("Версия", None, Ctl::Value(VERSION));
             b.row("Файл настроек", Some("%LOCALAPPDATA%\\AquaShell"), Ctl::Link(OpenFolder, "Открыть папку"));
             b.end();
+            b.card(Some("Блокировка и вход"));
+            b.row("Экран блокировки в стиле macOS", None, Ctl::Toggle(Lockscreen));
+            b.row("Звуки блокировки и входа", None, Ctl::Toggle(LockSounds));
+            b.row("Звук при входе в систему", None, Ctl::Toggle(StartupSound));
+            b.row("", None, Ctl::Button(LockscreenPreview, LOCKSCREEN_PREVIEW, Tone::Plain));
+            b.end();
             b.card(Some("Управление"));
             b.row("Перезапустить AquaShell", Some("Применить все изменения"), Ctl::Button(Restart, "Перезапустить", Tone::Plain));
             b.row("Завершить AquaShell", Some("Закрыть чёлку и док"), Ctl::Button(Exit, "Выход", Tone::Danger));
@@ -874,6 +932,7 @@ fn default_bw() -> [f32; N_ID] {
     b[Id::DockHideAnim.idx()] = 190.0;
     b[Id::DockMode.idx()] = 150.0;
     b[Id::DockHideMode.idx()] = 190.0;
+    b[Id::LockscreenPreview.idx()] = 230.0;
     b
 }
 
@@ -886,11 +945,19 @@ fn ctl_rect(row: &Row, bw: &[f32; N_ID]) -> D2D_RECT_F {
         Ctl::Slider(_) => rect(r - VAL_W - SL_W, cy - 2.0, r - VAL_W, cy + 2.0),
         Ctl::Seg(id) => rect(r - bw[id.idx()], cy - 13.0, r, cy + 13.0),
         Ctl::Drop(id) => rect(r - bw[id.idx()], cy - DROP_H / 2.0, r, cy + DROP_H / 2.0),
+        Ctl::Hotkey(_) => rect(r - 154.0, cy - 13.0, r, cy + 13.0),
         Ctl::Accent(_) => rect(r - ACC_STEP * ACCENTS.len() as f32, cy - ACC_STEP / 2.0, r, cy + ACC_STEP / 2.0),
         Ctl::Button(id, ..) => rect(r - bw[id.idx()], cy - 13.0, r, cy + 13.0),
         Ctl::Link(id, _) => rect(r - bw[id.idx()], cy - 10.0, r, cy + 10.0),
         Ctl::Value(_) => rect(r - 120.0, cy - 10.0, r, cy + 10.0),
     }
+}
+
+fn hotkey_buttons(rc: D2D_RECT_F) -> (D2D_RECT_F, D2D_RECT_F) {
+    (
+        rect(rc.left, rc.top, rc.right - 86.0, rc.bottom),
+        rect(rc.right - 80.0, rc.top, rc.right, rc.bottom),
+    )
 }
 
 fn inside(rc: D2D_RECT_F, x: f32, y: f32) -> bool {
@@ -906,6 +973,7 @@ enum Hit {
     Light(usize),
     Side(usize),
     Ctl(Id),
+    HotkeyReset(Id),
     /// пункт открытого меню выпадающего списка (None: отступ меню)
     Pop(Option<usize>),
     /// мимо открытого меню
@@ -962,6 +1030,16 @@ fn hit_test(lay: &Lay, x: f32, y: f32, scroll: f32, bw: &[f32; N_ID], banner: Op
     for row in &lay.rows {
         let Some(id) = row.ctl.id() else { continue };
         let rc = ctl_rect(row, bw);
+        if matches!(row.ctl, Ctl::Hotkey(_)) {
+            let (set, reset) = hotkey_buttons(rc);
+            if inside(reset, x, cy) {
+                return Some(Hit::HotkeyReset(id));
+            }
+            if inside(set, x, cy) {
+                return Some(Hit::Ctl(id));
+            }
+            continue;
+        }
         let zone = match row.ctl {
             // переключатель: вся строка
             Ctl::Toggle(_) => rect(CL, row.y, CR, row.y + row.h),
@@ -1285,6 +1363,7 @@ impl Res {
         bw[Id::Exit.idx()] = (measure(dw, &f.btn, "Выход") + 30.0).max(bw[Id::Restart.idx()]);
         bw[Id::BannerRestart.idx()] = measure(dw, &f.btn, "Перезапустить") + 26.0;
         bw[Id::OpenFolder.idx()] = measure(dw, &f.text, "Открыть папку") + 2.0;
+        bw[Id::LockscreenPreview.idx()] = measure(dw, &f.btn, LOCKSCREEN_PREVIEW) + 30.0;
         let mut pop_w = [200.0f32; N_ID];
         for id in ALL {
             if let Kind::Choice(opts, _) = spec(id).kind {
@@ -1480,6 +1559,7 @@ struct Post {
     center: bool,
     rebuild: bool,
     open_folder: bool,
+    preview_lockscreen: bool,
     start_backdrop: bool,
     destroy: bool,
 }
@@ -1527,6 +1607,8 @@ struct St {
     mouse: Option<(f32, f32)>,
     hover: Option<Hit>,
     pressed: Option<Hit>,
+    recording_hotkey: Option<Id>,
+    recorded_vk: Option<u16>,
     drag: Option<Id>,
     /// перетаскивание бегунка прокрутки: (y мыши в начале, прокрутка в начале)
     sb_drag: Option<(f32, f32)>,
@@ -1596,6 +1678,8 @@ impl St {
             mouse: None,
             hover: None,
             pressed: None,
+            recording_hotkey: None,
+            recorded_vk: None,
             drag: None,
             sb_drag: None,
             sbar_timer: false,
@@ -1674,7 +1758,7 @@ impl St {
                     set(&mut self.slide[i], t);
                 }
                 Kind::Choice(..) | Kind::Accent => set(&mut self.knob[i], self.vals.choice(id) as f32),
-                Kind::Action => {}
+                Kind::Action | Kind::Hotkey => {}
             }
             set(&mut self.en[i], if self.vals.enabled(id) { 1.0 } else { 0.0 });
         }
@@ -1698,6 +1782,7 @@ impl St {
         self.popup = None;
         self.pop.snap(0.0);
         self.section = i;
+        self.recording_hotkey = None;
         self.lay = layout(i);
         self.side_y.set(side_item(side_pos(i)).top);
         self.content_a.snap(0.0);
@@ -1914,6 +1999,7 @@ impl St {
     }
 
     fn activate(&mut self, h: Hit, x: f32, post: &mut Post) {
+        let recording = self.recording_hotkey.take();
         match h {
             Hit::Light(0) => self.close(After::Nothing, post),
             Hit::Light(1) => post.minimize = true,
@@ -1927,10 +2013,20 @@ impl St {
             Hit::Side(i) => self.set_section(i),
             Hit::Pop(Some(i)) => self.choose(i),
             Hit::Pop(None) | Hit::PopOut | Hit::Scrollbar => {}
+            Hit::HotkeyReset(id) => {
+                self.vals.set_hotkey(id, None);
+                persist(id, &self.vals);
+            }
             Hit::Ctl(id) => match id {
                 Id::Restart | Id::BannerRestart => self.close(After::Restart, post),
                 Id::Exit => self.close(After::Quit, post),
                 Id::OpenFolder => post.open_folder = true,
+                Id::LockscreenPreview => post.preview_lockscreen = true,
+                Id::NotchMic | Id::NotchLeave => {
+                    if recording != Some(id) {
+                        self.recording_hotkey = Some(id);
+                    }
+                }
                 _ => {
                     let bw = self.bw();
                     let rc = self.row_of(id).map(|r| ctl_rect(r, &bw));
@@ -2257,8 +2353,14 @@ impl St {
                 Ctl::Slider(_) => crc.left - 16.0,
                 _ => crc.left - 12.0,
             };
+            let hotkey_text;
             let caption = match row.ctl {
                 Ctl::Accent(id) => Some(ACCENTS[self.vals.choice(id).min(ACCENTS.len() - 1)].1),
+                Ctl::Hotkey(id) if self.recording_hotkey == Some(id) => Some("Нажмите сочетание или Esc для отмены"),
+                Ctl::Hotkey(id) => {
+                    hotkey_text = self.vals.hotkey(id).map(|key| key.label());
+                    hotkey_text.as_deref().or(row.caption)
+                }
                 _ => row.caption,
             };
             if let Some(cap) = caption {
@@ -2272,6 +2374,15 @@ impl St {
                 Ctl::Slider(id) => self.draw_slider(res, crc, id, am, lw),
                 Ctl::Seg(id) => self.draw_seg(res, crc, id, am, lw),
                 Ctl::Drop(id) => self.draw_drop(res, crc, id, am, lw),
+                Ctl::Hotkey(id) => {
+                    let (set, reset) = hotkey_buttons(crc);
+                    let label = if self.recording_hotkey == Some(id) { "Отмена" } else { "Задать" };
+                    self.draw_button(res, set, id, label, Tone::Plain, lw);
+                    let hot = self.hover == Some(Hit::HotkeyReset(id));
+                    res.fill_rr(reset, 13.0, white(if hot { 0.18 } else { 0.11 }));
+                    res.rim_rr(reset, 13.0, 0.7, lw);
+                    res.text("Сбросить", &res.f.btn, reset, white(0.92));
+                }
                 Ctl::Accent(id) => self.draw_accent(res, crc, id, lw),
                 Ctl::Button(id, label, tone) => self.draw_button(res, crc, id, label, tone, lw),
                 Ctl::Link(id, label) => {
@@ -2683,6 +2794,29 @@ impl St {
                 }
                 Some(LRESULT(0))
             }
+            WM_KEYDOWN | WM_SYSKEYDOWN if self.recording_hotkey.is_some() || self.recorded_vk == Some(wp.0 as u16) => {
+                let vk = wp.0 as u16;
+                if lp.0 & (1 << 30) == 0 {
+                    let key = Hotkey::capture(vk);
+                    if vk == VK_ESCAPE.0 && key.is_none() {
+                        self.recording_hotkey = None;
+                        self.recorded_vk = Some(vk);
+                    } else if let Some((id, key)) = self.recording_hotkey.zip(key) {
+                        self.vals.set_hotkey(id, Some(key));
+                        persist(id, &self.vals);
+                        self.recording_hotkey = None;
+                        self.recorded_vk = Some(vk);
+                    }
+                }
+                self.need_frame = true;
+                Some(LRESULT(0))
+            }
+            WM_KEYUP | WM_SYSKEYUP if self.recorded_vk == Some(wp.0 as u16) => {
+                self.recorded_vk = None;
+                Some(LRESULT(0))
+            }
+            WM_SYSKEYUP if self.recording_hotkey.is_some() => Some(LRESULT(0)),
+            WM_SYSCHAR if self.recording_hotkey.is_some() || self.recorded_vk.is_some() => Some(LRESULT(0)),
             WM_KEYDOWN => {
                 let vk = wp.0 as u16;
                 let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
@@ -2751,6 +2885,8 @@ impl St {
             WM_ACTIVATE => {
                 self.active = (wp.0 & 0xFFFF) as u32 != WA_INACTIVE;
                 if !self.active {
+                    self.recording_hotkey = None;
+                    self.recorded_vk = None;
                     self.close_popup();
                 }
                 self.need_frame = true;
@@ -3205,6 +3341,9 @@ fn apply(hwnd: HWND, post: Post) {
         if post.open_folder {
             open_folder();
         }
+        if post.preview_lockscreen {
+            crate::lockscreen::preview();
+        }
         if post.minimize {
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
         }
@@ -3340,6 +3479,7 @@ mod tests {
         assert_eq!(v.get(DockPreviewDelay), 350.0);
         // оформление
         assert_eq!(ACCENTS[v.choice(Accent)].0, "blue");
+        assert!(v.on(Lockscreen) && v.on(LockSounds) && v.on(StartupSound));
         // подписи значений
         assert_eq!(v.slider_text(NotchVolumeMs), "1,8 с");
         assert_eq!(v.slider_text(NotchHover), "250 мс");
@@ -3353,7 +3493,7 @@ mod tests {
         keys.sort();
         keys.dedup();
         assert_eq!(keys.len(), n, "ключи повторяются");
-        assert_eq!(n, 34);
+        assert_eq!(n, 43);
     }
 
     #[test]
@@ -3364,7 +3504,8 @@ mod tests {
         let mut v2 = v;
         use Id::*;
         // размер значков 56: увеличение следует за ним, но не пишется, пока его не трогали
-        assert!(v2.set_slider_t(DockSize, (56.0 - 28.0) / 52.0));
+        let (lo, hi, _) = v2.range(DockSize);
+        assert!(v2.set_slider_t(DockSize, (56.0 - lo) / (hi - lo)));
         persist(DockSize, &v2);
         assert_eq!(store_get("dock_size").as_deref(), Some("56"));
         assert_eq!(store_get("dock_mag"), None);
@@ -3389,6 +3530,18 @@ mod tests {
         assert!(v2.set_slider_t(NotchVolumeMs, 1.0));
         persist(NotchVolumeMs, &v2);
         assert_eq!(store_get("notch_volume_ms").as_deref(), Some("4000"));
+        let mic = Hotkey::parse("ctrl+shift+m");
+        let leave = Hotkey::parse("alt+shift+f12");
+        v2.set_hotkey(NotchMic, mic);
+        v2.set_hotkey(NotchLeave, leave);
+        persist(NotchMic, &v2);
+        persist(NotchLeave, &v2);
+        let saved = Values::load(&store_get, false);
+        assert_eq!(saved.hotkey(NotchMic), mic);
+        assert_eq!(saved.hotkey(NotchLeave), leave);
+        v2.set_hotkey(NotchMic, None);
+        persist(NotchMic, &v2);
+        assert_eq!(store_get(DISCORD_MIC_KEY).as_deref(), Some("off"));
         assert!(v2.set_slider_t(DockPreviewSize, 0.5));
         persist(DockPreviewSize, &v2);
         assert_eq!(store_get("dock_preview_size").as_deref(), Some("240"));
@@ -3420,7 +3573,7 @@ mod tests {
         v2.set_toggle(Autostart, true);
         persist(Autostart, &v2);
         // каждая запись в файл сообщила модулям (автозапуск живёт в реестре: без сообщения)
-        assert_eq!(notified() - n0, 15);
+        assert_eq!(notified() - n0, 18);
 
         // перечитываем файл: всё сохранилось
         let r = Values::load(&store_get, autostart_get_test());
@@ -3514,7 +3667,7 @@ mod tests {
         assert_eq!(hit_test(&lay, CL + 30.0, y, 0.0, &bw, None), None);
         let mut v = Values::load(&|_| None, false);
         v.set_slider_t(Id::DockSize, 0.0);
-        assert_eq!(v.get(Id::DockSize), 28.0);
+        assert_eq!(v.get(Id::DockSize), 20.0);
         v.set_slider_t(Id::DockSize, 1.0);
         assert_eq!(v.get(Id::DockSize), 80.0);
 

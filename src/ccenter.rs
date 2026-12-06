@@ -27,6 +27,7 @@ use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Variant::*;
 use windows::Win32::System::Wmi::*;
@@ -59,17 +60,19 @@ const WM_CC_REFRESH: u32 = 0x8000 + 0x41;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 /// запас окна вокруг панели (под пружину масштаба)
-const MARGIN: f32 = 6.0;
-const RADIUS: f32 = 14.0;
-const LIQUID: f32 = 0.30;
+pub(crate) const MARGIN: f32 = 6.0;
+pub(crate) const RADIUS: f32 = 14.0;
+pub(crate) const LIQUID: f32 = 0.30;
 /// кадров захвата фона в секунду, пока панель открыта
-const IDLE_FPS: u32 = 4;
+pub(crate) const IDLE_FPS: u32 = 4;
 /// отступ панели от низа строки меню и от края монитора
 const GAP: f32 = 6.0;
 /// повторный open того же вида сразу после закрытия потерей фокуса: это тот же клик по значку
-const TOGGLE_GUARD: Duration = Duration::from_millis(350);
+pub(crate) const TOGGLE_GUARD: Duration = Duration::from_millis(350);
+pub(crate) const SOUND_SETTINGS_URI: &str = "ms-settings:sound";
+const T_DEACTIVATE: usize = 1;
 
-const BLUE: (f32, f32, f32) = (0.039, 0.518, 1.0);
+pub(crate) const BLUE: (f32, f32, f32) = (0.039, 0.518, 1.0);
 
 // ---------------- раскладка (логические пиксели) ----------------
 
@@ -83,23 +86,11 @@ const V_DEV_TOP: f32 = 102.0;
 const V_DEV_H: f32 = 34.0;
 const MAX_DEV: usize = 12;
 
-// Центр управления
+// Центр управления: раскладка зависит от того, есть ли Wi-Fi и Bluetooth и сколько дисплеев (см. ctrl_layout)
 const CW: f32 = 300.0;
-const C_NET: D2D_RECT_F = D2D_RECT_F { left: 10.0, top: 10.0, right: 138.0, bottom: 114.0 };
-const C_WIFI: D2D_RECT_F = D2D_RECT_F { left: 10.0, top: 10.0, right: 138.0, bottom: 62.0 };
-const C_BT: D2D_RECT_F = D2D_RECT_F { left: 10.0, top: 62.0, right: 138.0, bottom: 114.0 };
-const C_FOCUS: D2D_RECT_F = D2D_RECT_F { left: 146.0, top: 10.0, right: 290.0, bottom: 58.0 };
-const C_NIGHT: D2D_RECT_F = D2D_RECT_F { left: 146.0, top: 66.0, right: 290.0, bottom: 114.0 };
-const C_DISP: D2D_RECT_F = D2D_RECT_F { left: 10.0, top: 122.0, right: 290.0, bottom: 184.0 };
-const C_SND: D2D_RECT_F = D2D_RECT_F { left: 10.0, top: 192.0, right: 290.0, bottom: 254.0 };
-const C_MEDIA: D2D_RECT_F = D2D_RECT_F { left: 10.0, top: 262.0, right: 290.0, bottom: 330.0 };
-const C_DISP_SL: (f32, f32, f32) = (26.0, 274.0, 164.0);
-const C_SND_SL: (f32, f32, f32) = (26.0, 236.0, 234.0);
-const C_MUTE: (f32, f32) = (264.0, 234.0);
-const C_COVER: D2D_RECT_F = D2D_RECT_F { left: 22.0, top: 274.0, right: 66.0, bottom: 318.0 };
-const C_BTN_Y: f32 = 296.0;
 const C_BTN_X: [f32; 3] = [208.0, 238.0, 268.0];
-const CH: f32 = 340.0;
+/// дисплеев с отдельным ползунком яркости
+const MAX_DISP: usize = 4;
 
 // Календарь
 const KW: f32 = 284.0;
@@ -121,7 +112,7 @@ const WD_SHORT: [&str; 7] = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "В
 // значки Segoe Fluent Icons / MDL2
 const G_MUTE: u16 = 0xE74F;
 const G_VOL: [u16; 4] = [0xE992, 0xE993, 0xE994, 0xE995];
-const G_SPEAKER: u16 = 0xE7F5;
+pub(crate) const G_SPEAKER: u16 = 0xE7F5;
 const G_HEADPHONE: u16 = 0xE7F6;
 const G_TV: u16 = 0xE7F4;
 const G_DEVICES: u16 = 0xE772;
@@ -136,7 +127,10 @@ const G_PREV: u16 = 0xE892;
 const G_NEXT: u16 = 0xE893;
 const G_LEFT: u16 = 0xE76B;
 const G_RIGHT: u16 = 0xE76C;
-const G_SETTINGS: u16 = 0xE713;
+pub(crate) const G_SETTINGS: u16 = 0xE713;
+/// эквалайзер: значок микшера
+pub(crate) const G_MIXER: u16 = 0xE9E9;
+pub(crate) const G_CHEVRON: u16 = 0xE76C;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Hit {
@@ -147,17 +141,20 @@ enum Hit {
     Bluetooth,
     Focus,
     Night,
-    Bright,
     Prev,
     Toggle,
     Next,
     MonthPrev,
     MonthNext,
     Today,
+    /// строка «Громкость приложений»: открывает микшер
+    Mixer,
+    /// ползунок яркости дисплея i (по порядку в списке)
+    Bright(usize),
     Device(usize),
 }
 
-const N_HIT: usize = 14 + MAX_DEV;
+const N_HIT: usize = 14 + MAX_DISP + MAX_DEV;
 
 impl Hit {
     fn idx(self) -> usize {
@@ -169,19 +166,20 @@ impl Hit {
             Hit::Bluetooth => 4,
             Hit::Focus => 5,
             Hit::Night => 6,
-            Hit::Bright => 7,
-            Hit::Prev => 8,
-            Hit::Toggle => 9,
-            Hit::Next => 10,
-            Hit::MonthPrev => 11,
-            Hit::MonthNext => 12,
-            Hit::Today => 13,
-            Hit::Device(i) => 14 + i.min(MAX_DEV - 1),
+            Hit::Prev => 7,
+            Hit::Toggle => 8,
+            Hit::Next => 9,
+            Hit::MonthPrev => 10,
+            Hit::MonthNext => 11,
+            Hit::Today => 12,
+            Hit::Mixer => 13,
+            Hit::Bright(i) => 14 + i.min(MAX_DISP - 1),
+            Hit::Device(i) => 14 + MAX_DISP + i.min(MAX_DEV - 1),
         }
     }
 
     fn is_slider(self) -> bool {
-        matches!(self, Hit::VolSlider | Hit::Bright)
+        matches!(self, Hit::VolSlider | Hit::Bright(_))
     }
 }
 
@@ -190,8 +188,6 @@ thread_local! {
     static CLASS_OK: Cell<bool> = const { Cell::new(false) };
     /// сообщения, пришедшие, пока состояние было занято: 1 фон, 2 звук, 4 фоновые проверки, 8 медиа
     static LOST: Cell<u8> = const { Cell::new(0) };
-    /// последнее закрытие потерей фокуса: (вид, когда)
-    static LAST_DEACT: Cell<Option<(Kind, Instant)>> = const { Cell::new(None) };
     /// режим «видно на скриншотах» (dock_visible=1): фон из обоев
     static VISIBLE: Cell<Option<bool>> = const { Cell::new(None) };
     static AUDIO: RefCell<Option<AudioCtl>> = const { RefCell::new(None) };
@@ -234,6 +230,16 @@ fn decode_level(x: u32) -> (f32, bool) {
     ((x & 0x7fff_ffff) as f32 / 1000.0, x & (1 << 31) != 0)
 }
 
+/// Контекст наших собственных изменений громкости (SetMasterVolumeLevelScalar, SetMute, громкость
+/// приложений в микшере). Уведомление с этим контекстом это эхо нашего же вызова: оно приходит
+/// с задержкой и, если его применить, откатывает ползунок к старому значению.
+pub(crate) const AQUA_CTX: GUID = GUID::from_u128(0x6b1f3a52_7c1e_4d8a_9a3e_a9a5c0de5e11);
+
+/// Применять ли уведомление о громкости: своё эхо пропускаем, чужие изменения (клавиши, Параметры) берём.
+fn accept_notify(ctx: &GUID) -> bool {
+    *ctx != AQUA_CTX
+}
+
 #[implement(IAudioEndpointVolumeCallback)]
 struct VolCb;
 
@@ -241,11 +247,44 @@ impl IAudioEndpointVolumeCallback_Impl for VolCb_Impl {
     fn OnNotify(&self, pnotify: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> Result<()> {
         unsafe {
             if let Some(d) = pnotify.as_ref() {
-                LEVEL.store(encode_level(d.fMasterVolume, d.bMuted.as_bool()), Ordering::Release);
-                post_panel(WM_CC_AUDIO);
+                if accept_notify(&d.guidEventContext) {
+                    LEVEL.store(encode_level(d.fMasterVolume, d.bMuted.as_bool()), Ordering::Release);
+                    post_panel(WM_CC_AUDIO);
+                    crate::mixer::post_audio();
+                }
             }
         }
         Ok(())
+    }
+}
+
+/// Колесо мыши: копит дельту (обычное колесо 120 за щелчок, точные колёса и тачпады шлют мелкие
+/// дельты) и отдаёт целые шаги. Смена направления или пауза больше 400 мс сбрасывают остаток.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WheelAcc {
+    acc: i32,
+    last: Option<Instant>,
+}
+
+impl WheelAcc {
+    pub(crate) const fn new() -> WheelAcc {
+        WheelAcc { acc: 0, last: None }
+    }
+
+    /// Сколько шагов дала прокрутка: щелчок (WHEEL_DELTA = 120) = per_notch шагов.
+    pub(crate) fn feed(&mut self, delta: i32, per_notch: i32, now: Instant) -> i32 {
+        if delta == 0 {
+            return 0;
+        }
+        let stale = self.last.map(|t| now.saturating_duration_since(t) > Duration::from_millis(400)).unwrap_or(true);
+        if stale || (self.acc != 0 && self.acc.signum() != delta.signum()) {
+            self.acc = 0;
+        }
+        self.last = Some(now);
+        self.acc += delta * per_notch;
+        let steps = self.acc / WHEEL_DELTA as i32;
+        self.acc -= steps * WHEEL_DELTA as i32;
+        steps
     }
 }
 
@@ -460,14 +499,34 @@ pub fn volume() -> (f32, bool) {
     decode_level(LEVEL.load(Ordering::Acquire))
 }
 
-fn set_volume(v: f32, unmute: bool) {
+/// Пока человек крутит или тянет, новая громкость считается от нашего последнего значения,
+/// а не от того, что успело прийти из службы звука.
+const HOLD: Duration = Duration::from_millis(600);
+
+thread_local! {
+    /// последнее значение, которое мы сами поставили, и когда
+    static TARGET: Cell<Option<(f32, Instant)>> = const { Cell::new(None) };
+    static MASTER_WHEEL: Cell<WheelAcc> = const { Cell::new(WheelAcc::new()) };
+}
+
+/// Громкость для показа и для следующего шага: во время взаимодействия наше целевое значение.
+pub(crate) fn local_volume() -> (f32, bool) {
+    let (v, m) = volume();
+    match TARGET.with(|t| t.get()) {
+        Some((t, at)) if at.elapsed() < HOLD && HAS_OUTPUT.load(Ordering::Acquire) => (t, m),
+        _ => (v, m),
+    }
+}
+
+pub(crate) fn set_volume(v: f32, unmute: bool) {
+    let v = v.clamp(0.0, 1.0);
+    TARGET.with(|t| t.set(Some((v, Instant::now()))));
     with_audio(|a| unsafe {
         if let Some(ep) = &a.ep {
-            let v = v.clamp(0.0, 1.0);
-            let _ = ep.SetMasterVolumeLevelScalar(v, std::ptr::null());
+            let _ = ep.SetMasterVolumeLevelScalar(v, &AQUA_CTX);
             let (_, m) = decode_level(LEVEL.load(Ordering::Acquire));
             let mute = if unmute && m && v > 0.0 {
-                let _ = ep.SetMute(false, std::ptr::null());
+                let _ = ep.SetMute(false, &AQUA_CTX);
                 false
             } else {
                 m
@@ -477,10 +536,10 @@ fn set_volume(v: f32, unmute: bool) {
     });
 }
 
-fn set_mute(m: bool) {
+pub(crate) fn set_mute(m: bool) {
     with_audio(|a| unsafe {
         if let Some(ep) = &a.ep {
-            let _ = ep.SetMute(m, std::ptr::null());
+            let _ = ep.SetMute(m, &AQUA_CTX);
             let (v, _) = decode_level(LEVEL.load(Ordering::Acquire));
             LEVEL.store(encode_level(v, m), Ordering::Release);
         }
@@ -489,9 +548,23 @@ fn set_mute(m: bool) {
 
 /// Изменить громкость на delta процентов (громче: снимает mute).
 pub fn volume_nudge(delta: i32) {
-    let (v, _) = volume();
+    let (v, _) = local_volume();
     let nv = ((v * 100.0).round() + delta as f32).clamp(0.0, 100.0) / 100.0;
     set_volume(nv, delta > 0);
+    crate::mixer::post_audio();
+}
+
+/// Колесо над значком звука или ползунком: delta из WM_MOUSEWHEEL как есть (120 за щелчок = 2%).
+pub fn volume_wheel(delta: i32) {
+    let steps = MASTER_WHEEL.with(|c| {
+        let mut w = c.get();
+        let n = w.feed(delta, 2, Instant::now());
+        c.set(w);
+        n
+    });
+    if steps != 0 {
+        volume_nudge(steps);
+    }
 }
 
 fn output_devices() -> Vec<Device> {
@@ -545,7 +618,7 @@ fn device_glyph(name: &str) -> u16 {
     }
 }
 
-fn volume_glyph(v: f32, muted: bool) -> u16 {
+pub(crate) fn volume_glyph(v: f32, muted: bool) -> u16 {
     if muted {
         G_MUTE
     } else if v < 0.01 {
@@ -561,6 +634,7 @@ fn volume_glyph(v: f32, muted: bool) -> u16 {
 
 // ---------------- радио: Wi-Fi и Bluetooth (только состояние) ----------------
 
+#[allow(dead_code)]
 const R_UNKNOWN: u32 = 0;
 const R_NONE: u32 = 1;
 const R_OFF: u32 = 2;
@@ -617,24 +691,44 @@ fn start_radio_probe() {
     }
 }
 
-// ---------------- яркость: DDC/CI для мониторов, WMI для ноутбука ----------------
+// ---------------- яркость: DDC/CI для мониторов, WMI для ноутбука, у каждого дисплея свой ползунок ----------------
 
 const B_PROBING: u32 = 0;
 const B_NONE: u32 = 1;
 const B_OK: u32 = 2;
 
-/// (состояние << 8) | яркость 0..100
+/// Дисплей с регулируемой яркостью: номер среди всех мониторов (1, 2, ...) и яркость 0..100.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Disp {
+    num: u32,
+    value: u32,
+}
+
+/// состояние проверки (B_*) и сколько мониторов всего (для подписей «Дисплей 1», «Дисплей 2»)
 static BRIGHT: AtomicU32 = AtomicU32::new(0);
+static MON_COUNT: AtomicU32 = AtomicU32::new(1);
+static DISPS: Mutex<Vec<Disp>> = Mutex::new(Vec::new());
 static BRIGHT_TX: Mutex<Option<Sender<BCmd>>> = Mutex::new(None);
 
 enum BCmd {
     Probe,
-    Set(u32),
+    /// (индекс в списке дисплеев, яркость 0..100)
+    Set(usize, u32),
 }
 
-fn bright() -> (u32, f32) {
-    let b = BRIGHT.load(Ordering::Acquire);
-    (b >> 8, (b & 0xff) as f32 / 100.0)
+/// (состояние, дисплеи) из последней проверки.
+fn bright() -> (u32, Vec<Disp>) {
+    let list = DISPS.lock().map(|g| g.clone()).unwrap_or_default();
+    (BRIGHT.load(Ordering::Acquire), list)
+}
+
+/// Подпись дисплея: при одном мониторе просто «Дисплей», иначе с номером.
+fn disp_label(num: u32, monitors: u32) -> String {
+    if monitors <= 1 {
+        "Дисплей".to_string()
+    } else {
+        format!("Дисплей {num}")
+    }
 }
 
 fn bright_send(c: BCmd) {
@@ -643,7 +737,7 @@ fn bright_send(c: BCmd) {
         let (tx, rx) = channel::<BCmd>();
         let ok = std::thread::Builder::new().name("cc-brightness".into()).spawn(move || bright_thread(rx)).is_ok();
         if !ok {
-            BRIGHT.store(B_NONE << 8, Ordering::Release);
+            BRIGHT.store(B_NONE, Ordering::Release);
             return;
         }
         *g = Some(tx);
@@ -664,46 +758,114 @@ struct Wmi {
     path: BSTR,
 }
 
+/// Чем регулируется дисплей.
+enum Target {
+    /// физические мониторы одного HMONITOR (обычно один)
+    Ddc(Vec<Ddc>),
+    Wmi(Wmi),
+}
+
 unsafe extern "system" fn enum_mon(h: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
     let v = &mut *(l.0 as *mut Vec<HMONITOR>);
     v.push(h);
     BOOL(1)
 }
 
-/// Мониторы с яркостью по DDC/CI. Возвращает поддерживающие и текущую яркость первого (0..100).
-fn probe_ddc() -> (Vec<Ddc>, Option<u32>) {
+/// Номер из имени устройства вида \\.\DISPLAY2 (2); без номера 0.
+fn display_number(dev: &str) -> u32 {
+    let tail: Vec<char> = dev.chars().rev().take_while(|c| c.is_ascii_digit()).collect();
+    let digits: String = tail.into_iter().rev().collect();
+    digits.parse().unwrap_or(0)
+}
+
+/// Мониторы по порядку номеров Windows (DISPLAY1, DISPLAY2, ...).
+fn monitors_in_order() -> Vec<HMONITOR> {
+    let mut mons: Vec<HMONITOR> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(enum_mon), LPARAM(&mut mons as *mut _ as isize));
+    }
+    let mut keyed: Vec<(u32, bool, i32, HMONITOR)> = mons
+        .into_iter()
+        .map(|h| unsafe {
+            let mut mi = MONITORINFOEXW::default();
+            mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            let ok = GetMonitorInfoW(h, &mut mi.monitorInfo).as_bool();
+            let len = mi.szDevice.iter().position(|&c| c == 0).unwrap_or(mi.szDevice.len());
+            let num = if ok { display_number(&String::from_utf16_lossy(&mi.szDevice[..len])) } else { 0 };
+            let primary = ok && mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0;
+            (if num == 0 { u32::MAX } else { num }, !primary, mi.monitorInfo.rcMonitor.left, h)
+        })
+        .collect();
+    keyed.sort_by_key(|k| (k.0, k.1, k.2));
+    keyed.into_iter().map(|k| k.3).collect()
+}
+
+/// Яркость одного монитора по DDC/CI: поддерживающие физические мониторы и текущая яркость 0..100.
+fn probe_ddc_one(h: HMONITOR) -> (Vec<Ddc>, Option<u32>) {
     let mut found = Vec::new();
     let mut first = None;
     unsafe {
-        let mut mons: Vec<HMONITOR> = Vec::new();
-        let _ = EnumDisplayMonitors(None, None, Some(enum_mon), LPARAM(&mut mons as *mut _ as isize));
-        for h in mons {
-            let mut n = 0u32;
-            if GetNumberOfPhysicalMonitorsFromHMONITOR(h, &mut n).is_err() || n == 0 {
-                continue;
-            }
-            let mut arr = vec![PHYSICAL_MONITOR::default(); n as usize];
-            if GetPhysicalMonitorsFromHMONITOR(h, &mut arr).is_err() {
-                continue;
-            }
-            let mut unused = Vec::new();
-            for pm in arr {
-                let (mut mn, mut cur, mut mx) = (0u32, 0u32, 0u32);
-                if GetMonitorBrightness(pm.hPhysicalMonitor, &mut mn, &mut cur, &mut mx) != 0 && mx > mn {
-                    if first.is_none() {
-                        first = Some(((cur.clamp(mn, mx) - mn) * 100 + (mx - mn) / 2) / (mx - mn));
-                    }
-                    found.push(Ddc { mon: pm, min: mn, max: mx });
-                } else {
-                    unused.push(pm);
+        let mut n = 0u32;
+        if GetNumberOfPhysicalMonitorsFromHMONITOR(h, &mut n).is_err() || n == 0 {
+            return (found, None);
+        }
+        let mut arr = vec![PHYSICAL_MONITOR::default(); n as usize];
+        if GetPhysicalMonitorsFromHMONITOR(h, &mut arr).is_err() {
+            return (found, None);
+        }
+        let mut unused = Vec::new();
+        for pm in arr {
+            let (mut mn, mut cur, mut mx) = (0u32, 0u32, 0u32);
+            if GetMonitorBrightness(pm.hPhysicalMonitor, &mut mn, &mut cur, &mut mx) != 0 && mx > mn {
+                if first.is_none() {
+                    first = Some(((cur.clamp(mn, mx) - mn) * 100 + (mx - mn) / 2) / (mx - mn));
                 }
+                found.push(Ddc { mon: pm, min: mn, max: mx });
+            } else {
+                unused.push(pm);
             }
-            if !unused.is_empty() {
-                let _ = DestroyPhysicalMonitors(&unused);
-            }
+        }
+        if !unused.is_empty() {
+            let _ = DestroyPhysicalMonitors(&unused);
         }
     }
     (found, first)
+}
+
+/// Все дисплеи с регулируемой яркостью: DDC/CI у мониторов, WMI у встроенного экрана ноутбука
+/// (он достаётся первому монитору без DDC/CI). Цели, их номера и яркость, число мониторов.
+fn probe_displays() -> (Vec<Target>, Vec<Disp>, u32) {
+    let mons = monitors_in_order();
+    let total = mons.len().max(1) as u32;
+    let mut wmi = wmi_connect();
+    let mut targets = Vec::new();
+    let mut disps = Vec::new();
+    for (i, h) in mons.into_iter().enumerate() {
+        if targets.len() >= MAX_DISP {
+            break;
+        }
+        let num = i as u32 + 1;
+        let (ddc, cur) = probe_ddc_one(h);
+        if !ddc.is_empty() {
+            targets.push(Target::Ddc(ddc));
+            disps.push(Disp { num, value: cur.unwrap_or(50).min(100) });
+        } else if let Some((w, c)) = wmi.take() {
+            targets.push(Target::Wmi(w));
+            disps.push(Disp { num, value: c.min(100) });
+        }
+    }
+    (targets, disps, total)
+}
+
+fn free_targets(t: &mut Vec<Target>) {
+    for x in t.drain(..) {
+        if let Target::Ddc(d) = x {
+            let arr: Vec<PHYSICAL_MONITOR> = d.iter().map(|x| x.mon).collect();
+            unsafe {
+                let _ = DestroyPhysicalMonitors(&arr);
+            }
+        }
+    }
 }
 
 fn var_i4(x: i32) -> VARIANT {
@@ -782,22 +944,23 @@ fn wmi_set(w: &Wmi, p: u32) -> bool {
     }
 }
 
+fn absorb_bcmd(c: BCmd, probe: &mut bool, sets: &mut [Option<u32>; MAX_DISP]) {
+    match c {
+        BCmd::Probe => *probe = true,
+        BCmd::Set(i, v) => {
+            if i < MAX_DISP {
+                sets[i] = Some(v);
+            }
+        }
+    }
+}
+
 fn bright_thread(rx: Receiver<BCmd>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    let mut ddc: Vec<Ddc> = Vec::new();
-    let mut wmi: Option<Wmi> = None;
+    let mut targets: Vec<Target> = Vec::new();
     let mut last_write: Option<Instant> = None;
-    let free = |d: &mut Vec<Ddc>| {
-        if !d.is_empty() {
-            let arr: Vec<PHYSICAL_MONITOR> = d.iter().map(|x| x.mon).collect();
-            unsafe {
-                let _ = DestroyPhysicalMonitors(&arr);
-            }
-            d.clear();
-        }
-    };
     // Probe, пришедший во время ожидания перед записью: выполним на следующем круге, не дожидаясь recv
     let mut pending_probe = false;
     loop {
@@ -809,35 +972,28 @@ fn bright_thread(rx: Receiver<BCmd>) {
                 Err(_) => break,
             }
         };
-        // склеиваем очередь: важен только последний Set
+        // склеиваем очередь: для каждого дисплея важен только последний Set
         let mut probe = std::mem::take(&mut pending_probe);
-        let mut set = None;
-        let mut absorb = |c: BCmd| match c {
-            BCmd::Probe => probe = true,
-            BCmd::Set(v) => set = Some(v),
-        };
+        let mut sets: [Option<u32>; MAX_DISP] = [None; MAX_DISP];
         if let Some(c) = first {
-            absorb(c);
+            absorb_bcmd(c, &mut probe, &mut sets);
         }
         while let Ok(c) = rx.try_recv() {
-            absorb(c);
+            absorb_bcmd(c, &mut probe, &mut sets);
         }
         if probe {
-            free(&mut ddc);
-            let (found, cur) = probe_ddc();
-            ddc = found;
-            wmi = None;
-            let mut value = cur;
-            if let Some((w, c)) = wmi_connect() {
-                value = value.or(Some(c));
-                wmi = Some(w);
+            free_targets(&mut targets);
+            let (t, disps, total) = probe_displays();
+            targets = t;
+            MON_COUNT.store(total, Ordering::Release);
+            let state = if disps.is_empty() { B_NONE } else { B_OK };
+            if let Ok(mut g) = DISPS.lock() {
+                *g = disps;
             }
-            let state = if ddc.is_empty() && wmi.is_none() { B_NONE } else { B_OK };
-            let old = BRIGHT.load(Ordering::Acquire) & 0xff;
-            BRIGHT.store((state << 8) | value.unwrap_or(old).min(100), Ordering::Release);
+            BRIGHT.store(state, Ordering::Release);
             post_panel(WM_CC_REFRESH);
         }
-        if let Some(mut p) = set {
+        if sets.iter().any(|s| s.is_some()) {
             // не чаще 10 раз в секунду: ждём, а за это время могло прийти новое значение
             if let Some(t) = last_write {
                 let el = t.elapsed();
@@ -845,31 +1001,235 @@ fn bright_thread(rx: Receiver<BCmd>) {
                     std::thread::sleep(Duration::from_millis(100) - el);
                 }
             }
+            let mut probe_later = false;
             while let Ok(c) = rx.try_recv() {
-                match c {
-                    BCmd::Set(v) => p = v,
-                    BCmd::Probe => pending_probe = true,
-                }
+                absorb_bcmd(c, &mut probe_later, &mut sets);
             }
-            let p = p.min(100);
-            for d in &ddc {
-                let v = d.min + (d.max - d.min) * p / 100;
-                unsafe {
-                    let _ = SetMonitorBrightness(d.mon.hPhysicalMonitor, v);
+            pending_probe |= probe_later;
+            for (i, p) in sets.iter().enumerate() {
+                let Some(p) = p.map(|p| p.min(100)) else { continue };
+                match targets.get(i) {
+                    Some(Target::Ddc(list)) => {
+                        for d in list {
+                            let v = d.min + (d.max - d.min) * p / 100;
+                            unsafe {
+                                let _ = SetMonitorBrightness(d.mon.hPhysicalMonitor, v);
+                            }
+                        }
+                    }
+                    Some(Target::Wmi(w)) => {
+                        if !wmi_set(w, p) {
+                            crate::log("ccenter: WMI яркость не записалась");
+                        }
+                    }
+                    None => {}
                 }
-            }
-            if let Some(w) = &wmi {
-                if !wmi_set(w, p) {
-                    crate::log("ccenter: WMI яркость не записалась");
+                if let Ok(mut g) = DISPS.lock() {
+                    if let Some(d) = g.get_mut(i) {
+                        d.value = p;
+                    }
                 }
             }
             last_write = Some(Instant::now());
-            if BRIGHT.load(Ordering::Acquire) >> 8 == B_OK {
-                BRIGHT.store((B_OK << 8) | p, Ordering::Release);
-            }
         }
     }
-    free(&mut ddc);
+    free_targets(&mut targets);
+}
+
+// ---------------- ночной свет: блоб CloudStore bluelightreductionstate ----------------
+
+/// Где Windows хранит состояние ночного света (значение Data, REG_BINARY).
+const NL_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\CloudStore\\Store\\DefaultAccount\\Current\\default$windows.data.bluelightreduction.bluelightreductionstate\\windows.data.bluelightreduction.bluelightreductionstate");
+/// заголовок блоба CloudStore
+const CB_HEAD: [u8; 4] = [0x43, 0x42, 0x01, 0x00];
+/// поле «включено» внутри вложенного блоба
+const NL_ON_FIELD: [u8; 2] = [0x10, 0x00];
+
+fn read_varint(b: &[u8], i: &mut usize) -> Option<u64> {
+    let mut v = 0u64;
+    for shift in (0..64).step_by(7) {
+        let x = *b.get(*i)?;
+        *i += 1;
+        v |= ((x & 0x7f) as u64) << shift;
+        if x & 0x80 == 0 {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let x = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(x);
+            return;
+        }
+        out.push(x | 0x80);
+    }
+}
+
+/// Разобранный блоб: что до отметки времени, сама отметка (секунды Unix), вложенный блоб и хвост.
+/// Формат: «CB» 01 00, поля ..., 2A 06 <varint время>, 2A 2B 0E <varint длина> <вложенный «CB» блоб>, хвост.
+/// Во вложенном блобе сразу после заголовка стоит 10 00, если ночной свет включён.
+struct NlBlob<'a> {
+    pre: &'a [u8],
+    stamp: u64,
+    inner: &'a [u8],
+    tail: &'a [u8],
+}
+
+fn nl_parse(b: &[u8]) -> Option<NlBlob<'_>> {
+    if b.len() < 16 || b[..4] != CB_HEAD {
+        return None;
+    }
+    // отметка времени: первое поле 2A 06 после заголовка
+    let ts = (4..b.len() - 1).find(|&i| b[i] == 0x2A && b[i + 1] == 0x06)?;
+    let mut i = ts + 2;
+    let stamp = read_varint(b, &mut i)?;
+    if b.get(i..i + 3)? != [0x2A, 0x2B, 0x0E] {
+        return None;
+    }
+    i += 3;
+    let len = read_varint(b, &mut i)? as usize;
+    let inner = b.get(i..i + len)?;
+    if inner.len() < 4 || inner[..4] != CB_HEAD {
+        return None;
+    }
+    Some(NlBlob { pre: &b[..ts], stamp, inner, tail: &b[i + len..] })
+}
+
+/// Включён ли ночной свет по блобу (None: формат незнакомый).
+fn nl_is_on(b: &[u8]) -> Option<bool> {
+    let p = nl_parse(b)?;
+    Some(p.inner.get(4..6) == Some(&NL_ON_FIELD[..]))
+}
+
+/// Новый блоб с нужным состоянием. Отметка времени растёт (не меньше now_unix), иначе Windows
+/// посчитает запись старой и не применит её.
+fn nl_set_blob(b: &[u8], on: bool, now_unix: u64) -> Option<Vec<u8>> {
+    let p = nl_parse(b)?;
+    let was_on = p.inner.get(4..6) == Some(&NL_ON_FIELD[..]);
+    let mut inner: Vec<u8> = Vec::with_capacity(p.inner.len() + 2);
+    inner.extend_from_slice(&p.inner[..4]);
+    if on {
+        inner.extend_from_slice(&NL_ON_FIELD);
+    }
+    inner.extend_from_slice(&p.inner[if was_on { 6 } else { 4 }..]);
+    let mut out = Vec::with_capacity(b.len() + 4);
+    out.extend_from_slice(p.pre);
+    out.extend_from_slice(&[0x2A, 0x06]);
+    put_varint(&mut out, now_unix.max(p.stamp + 1));
+    out.extend_from_slice(&[0x2A, 0x2B, 0x0E]);
+    put_varint(&mut out, inner.len() as u64);
+    out.extend_from_slice(&inner);
+    out.extend_from_slice(p.tail);
+    Some(out)
+}
+
+fn night_read() -> Option<Vec<u8>> {
+    unsafe {
+        let mut size = 0u32;
+        let r = RegGetValueW(HKEY_CURRENT_USER, NL_KEY, w!("Data"), RRF_RT_REG_BINARY, None, None, Some(&mut size));
+        if r.is_err() || size == 0 || size > 4096 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let r = RegGetValueW(HKEY_CURRENT_USER, NL_KEY, w!("Data"), RRF_RT_REG_BINARY, None, Some(buf.as_mut_ptr() as *mut c_void), Some(&mut size));
+        if r.is_err() {
+            return None;
+        }
+        buf.truncate(size as usize);
+        Some(buf)
+    }
+}
+
+/// Состояние ночного света: Some(вкл) или None (ключа нет, формат незнакомый).
+fn night_state() -> Option<bool> {
+    night_read().as_deref().and_then(nl_is_on)
+}
+
+/// Переключить ночной свет записью блоба. false: не вышло (тогда откроем Параметры).
+fn night_set(on: bool) -> bool {
+    let Some(old) = night_read() else { return false };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let Some(new) = nl_set_blob(&old, on, now) else {
+        crate::log("ccenter: блоб ночного света незнакомого формата");
+        return false;
+    };
+    let r = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, NL_KEY, w!("Data"), REG_BINARY.0, Some(new.as_ptr() as *const c_void), new.len() as u32) };
+    if r.is_err() {
+        crate::log(&format!("ccenter: ночной свет не записался: {r:?}"));
+        return false;
+    }
+    true
+}
+
+// ---------------- фокусирование: Windows.UI.Shell.FocusSessionManager ----------------
+
+const F_UNKNOWN: u32 = 0;
+const F_UNSUPPORTED: u32 = 1;
+const F_OFF: u32 = 2;
+const F_ON: u32 = 3;
+
+static FOCUS: AtomicU32 = AtomicU32::new(F_UNKNOWN);
+static FOCUS_BUSY: AtomicBool = AtomicBool::new(false);
+/// просьба переключить, пришедшая, пока поток ещё читал состояние: выполнит тот же поток
+static FOCUS_TOGGLE: AtomicBool = AtomicBool::new(false);
+
+fn focus_manager() -> Option<windows::UI::Shell::FocusSessionManager> {
+    use windows::UI::Shell::FocusSessionManager;
+    if !FocusSessionManager::IsSupported().unwrap_or(false) {
+        return None;
+    }
+    FocusSessionManager::GetDefault().ok()
+}
+
+/// Прочитать (и при toggle переключить) фокусирование. Блокирует: только в фоновом потоке или в тесте.
+fn focus_probe(toggle: bool) -> u32 {
+    let Some(m) = focus_manager() else { return F_UNSUPPORTED };
+    let Ok(active) = m.IsFocusActive() else { return F_UNSUPPORTED };
+    if toggle {
+        let r = if active { m.DeactivateFocus() } else { m.TryStartFocusSession().map(|_| ()) };
+        if let Err(e) = r {
+            crate::log(&format!("ccenter: фокусирование не переключилось: {e}"));
+        }
+        return if m.IsFocusActive().unwrap_or(active) { F_ON } else { F_OFF };
+    }
+    if active {
+        F_ON
+    } else {
+        F_OFF
+    }
+}
+
+fn start_focus(toggle: bool) {
+    if toggle {
+        FOCUS_TOGGLE.store(true, Ordering::Release);
+    }
+    if FOCUS_BUSY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("cc-focus".into()).spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        loop {
+            let t = FOCUS_TOGGLE.swap(false, Ordering::AcqRel);
+            let st = focus_probe(t);
+            FOCUS.store(st, Ordering::Release);
+            if !FOCUS_TOGGLE.load(Ordering::Acquire) {
+                break;
+            }
+        }
+        FOCUS_BUSY.store(false, Ordering::Release);
+        post_panel(WM_CC_REFRESH);
+        unsafe { CoUninitialize() };
+    });
+    if spawned.is_err() {
+        FOCUS_BUSY.store(false, Ordering::Release);
+    }
 }
 
 // ---------------- календарь ----------------
@@ -933,13 +1293,101 @@ fn today() -> (i32, i32, i32) {
 
 // ---------------- раскладка и попадания ----------------
 
-fn panel_size(kind: Kind, ndev: usize) -> (f32, f32) {
+/// Раскладка центра управления. Плитки Wi-Fi и Bluetooth есть, только если есть адаптер;
+/// у дисплея по ползунку на каждый монитор с регулируемой яркостью.
+#[derive(Clone, Debug, PartialEq)]
+struct CtrlLayout {
+    /// общая плитка сети (если есть хоть один адаптер)
+    net: Option<D2D_RECT_F>,
+    wifi: Option<D2D_RECT_F>,
+    bt: Option<D2D_RECT_F>,
+    focus: D2D_RECT_F,
+    night: D2D_RECT_F,
+    disp: D2D_RECT_F,
+    /// по дисплею: (верх строки подписи, дорожка ползунка x0, x1, cy)
+    disp_rows: Vec<(f32, (f32, f32, f32))>,
+    snd: D2D_RECT_F,
+    snd_sl: (f32, f32, f32),
+    mute: (f32, f32),
+    mixer: D2D_RECT_F,
+    media: D2D_RECT_F,
+    cover: D2D_RECT_F,
+    btn_y: f32,
+    h: f32,
+}
+
+/// Есть ли адаптер (состояние радио известно и это не «нет адаптера»).
+fn radio_present(state: u32) -> bool {
+    state == R_OFF || state == R_ON
+}
+
+fn ctrl_layout(wifi: bool, bt: bool, ndisp: usize) -> CtrlLayout {
+    let (net, wifi_rc, bt_rc, focus, night, top_end);
+    if wifi || bt {
+        let n = rect(10.0, 10.0, 138.0, 114.0);
+        net = Some(n);
+        if wifi && bt {
+            wifi_rc = Some(rect(10.0, 10.0, 138.0, 62.0));
+            bt_rc = Some(rect(10.0, 62.0, 138.0, 114.0));
+        } else if wifi {
+            wifi_rc = Some(n);
+            bt_rc = None;
+        } else {
+            wifi_rc = None;
+            bt_rc = Some(n);
+        }
+        focus = rect(146.0, 10.0, 290.0, 58.0);
+        night = rect(146.0, 66.0, 290.0, 114.0);
+        top_end = 114.0;
+    } else {
+        // адаптеров нет: фокусирование и ночной свет в один ряд на всю ширину
+        net = None;
+        wifi_rc = None;
+        bt_rc = None;
+        focus = rect(10.0, 10.0, 146.0, 62.0);
+        night = rect(154.0, 10.0, 290.0, 62.0);
+        top_end = 62.0;
+    }
+    let n = ndisp.clamp(1, MAX_DISP);
+    let dt = top_end + 8.0;
+    let disp = rect(10.0, dt, 290.0, dt + 62.0 + 46.0 * (n - 1) as f32);
+    let disp_rows = (0..n).map(|i| (dt + 6.0 + 46.0 * i as f32, (26.0, 274.0, dt + 42.0 + 46.0 * i as f32))).collect();
+    let st = disp.bottom + 8.0;
+    let snd = rect(10.0, st, 290.0, st + 62.0);
+    let mixer = rect(10.0, snd.bottom + 8.0, 290.0, snd.bottom + 8.0 + 34.0);
+    let mt = mixer.bottom + 8.0;
+    let media = rect(10.0, mt, 290.0, mt + 68.0);
+    CtrlLayout {
+        net,
+        wifi: wifi_rc,
+        bt: bt_rc,
+        focus,
+        night,
+        disp,
+        disp_rows,
+        snd,
+        snd_sl: (26.0, 236.0, st + 42.0),
+        mute: (264.0, st + 42.0),
+        mixer,
+        media,
+        cover: rect(22.0, mt + 12.0, 66.0, mt + 56.0),
+        btn_y: mt + 34.0,
+        h: media.bottom + 10.0,
+    }
+}
+
+/// Раскладка по текущим данным: радио и число дисплеев.
+fn ctrl_layout_for(radios: (u32, u32), ndisp: usize) -> CtrlLayout {
+    ctrl_layout(radio_present(radios.0), radio_present(radios.1), ndisp)
+}
+
+fn panel_size(kind: Kind, ndev: usize, lay: &CtrlLayout) -> (f32, f32) {
     match kind {
         Kind::Volume => {
             let rows = ndev.clamp(1, MAX_DEV) as f32;
-            (VW, V_DEV_TOP + rows * V_DEV_H + 10.0 + 32.0 + 6.0)
+            (VW, V_DEV_TOP + rows * V_DEV_H + 10.0 + 32.0 + 32.0 + 6.0)
         }
-        Kind::Control => (CW, CH),
+        Kind::Control => (CW, lay.h),
         Kind::Calendar => (KW, KH),
     }
 }
@@ -953,21 +1401,26 @@ fn v_dev_rect(i: usize) -> D2D_RECT_F {
     rect(6.0, y, VW - 6.0, y + V_DEV_H)
 }
 
-fn v_settings_rect(ndev: usize) -> D2D_RECT_F {
+fn v_mixer_rect(ndev: usize) -> D2D_RECT_F {
     let y = v_sep2(ndev) + 5.0;
     rect(6.0, y, VW - 6.0, y + 32.0)
 }
 
-fn circle_rect(c: (f32, f32), r: f32) -> D2D_RECT_F {
+fn v_settings_rect(ndev: usize) -> D2D_RECT_F {
+    let y = v_sep2(ndev) + 5.0 + 32.0;
+    rect(6.0, y, VW - 6.0, y + 32.0)
+}
+
+pub(crate) fn circle_rect(c: (f32, f32), r: f32) -> D2D_RECT_F {
     rect(c.0 - r, c.1 - r, c.0 + r, c.1 + r)
 }
 
-fn slider_zone(x0: f32, x1: f32, cy: f32) -> D2D_RECT_F {
+pub(crate) fn slider_zone(x0: f32, x1: f32, cy: f32) -> D2D_RECT_F {
     rect(x0 - 10.0, cy - 13.0, x1 + 10.0, cy + 13.0)
 }
 
 /// Зоны попадания панели (логические координаты), сверху вниз.
-fn zones(kind: Kind, ndev: usize) -> Vec<(Hit, D2D_RECT_F)> {
+fn zones(kind: Kind, ndev: usize, lay: &CtrlLayout) -> Vec<(Hit, D2D_RECT_F)> {
     let mut z = Vec::new();
     match kind {
         Kind::Volume => {
@@ -976,18 +1429,26 @@ fn zones(kind: Kind, ndev: usize) -> Vec<(Hit, D2D_RECT_F)> {
             for i in 0..ndev.min(MAX_DEV) {
                 z.push((Hit::Device(i), v_dev_rect(i)));
             }
+            z.push((Hit::Mixer, v_mixer_rect(ndev)));
             z.push((Hit::SoundSettings, v_settings_rect(ndev)));
         }
         Kind::Control => {
-            z.push((Hit::Wifi, C_WIFI));
-            z.push((Hit::Bluetooth, C_BT));
-            z.push((Hit::Focus, C_FOCUS));
-            z.push((Hit::Night, C_NIGHT));
-            z.push((Hit::Bright, slider_zone(C_DISP_SL.0, C_DISP_SL.1, C_DISP_SL.2)));
-            z.push((Hit::Mute, circle_rect(C_MUTE, 15.0)));
-            z.push((Hit::VolSlider, slider_zone(C_SND_SL.0, C_SND_SL.1, C_SND_SL.2)));
+            if let Some(rc) = lay.wifi {
+                z.push((Hit::Wifi, rc));
+            }
+            if let Some(rc) = lay.bt {
+                z.push((Hit::Bluetooth, rc));
+            }
+            z.push((Hit::Focus, lay.focus));
+            z.push((Hit::Night, lay.night));
+            for (i, (_, (x0, x1, cy))) in lay.disp_rows.iter().enumerate() {
+                z.push((Hit::Bright(i), slider_zone(*x0, *x1, *cy)));
+            }
+            z.push((Hit::Mute, circle_rect(lay.mute, 15.0)));
+            z.push((Hit::VolSlider, slider_zone(lay.snd_sl.0, lay.snd_sl.1, lay.snd_sl.2)));
+            z.push((Hit::Mixer, lay.mixer));
             for (i, h) in [Hit::Prev, Hit::Toggle, Hit::Next].into_iter().enumerate() {
-                z.push((h, rect(C_BTN_X[i] - 14.0, C_BTN_Y - 16.0, C_BTN_X[i] + 14.0, C_BTN_Y + 16.0)));
+                z.push((h, rect(C_BTN_X[i] - 14.0, lay.btn_y - 16.0, C_BTN_X[i] + 14.0, lay.btn_y + 16.0)));
             }
         }
         Kind::Calendar => {
@@ -999,30 +1460,30 @@ fn zones(kind: Kind, ndev: usize) -> Vec<(Hit, D2D_RECT_F)> {
     z
 }
 
-fn inside(rc: D2D_RECT_F, x: f32, y: f32) -> bool {
+pub(crate) fn inside(rc: D2D_RECT_F, x: f32, y: f32) -> bool {
     x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
 }
 
-fn inflate(rc: D2D_RECT_F, dx: f32, dy: f32) -> D2D_RECT_F {
+pub(crate) fn inflate(rc: D2D_RECT_F, dx: f32, dy: f32) -> D2D_RECT_F {
     rect(rc.left - dx, rc.top - dy, rc.right + dx, rc.bottom + dy)
 }
 
-fn hit_test(kind: Kind, ndev: usize, x: f32, y: f32) -> Option<Hit> {
-    zones(kind, ndev).into_iter().find(|(_, rc)| inside(*rc, x, y)).map(|(h, _)| h)
+fn hit_test(kind: Kind, ndev: usize, lay: &CtrlLayout, x: f32, y: f32) -> Option<Hit> {
+    zones(kind, ndev, lay).into_iter().find(|(_, rc)| inside(*rc, x, y)).map(|(h, _)| h)
 }
 
 /// (x0, x1, cy) дорожки ползунка в этой панели.
-fn slider_track(kind: Kind, h: Hit) -> (f32, f32, f32) {
+fn slider_track(kind: Kind, lay: &CtrlLayout, h: Hit) -> (f32, f32, f32) {
     match (kind, h) {
         (Kind::Volume, _) => (V_SL_X0, V_SL_X1, V_SL_Y),
-        (_, Hit::Bright) => C_DISP_SL,
-        _ => C_SND_SL,
+        (_, Hit::Bright(i)) => lay.disp_rows.get(i).map(|r| r.1).unwrap_or(lay.snd_sl),
+        _ => lay.snd_sl,
     }
 }
 
 /// Рамка окна для панели: правый край у anchor_right_x (не за краем монитора), верх под строкой меню.
 /// Возвращает (левый, верхний угол окна, ширина, высота окна, якорь появления x в координатах окна).
-fn place(anchor_right_x: i32, top_y: i32, mon: RECT, s: f32, pw: f32, ph: f32) -> (i32, i32, i32, i32, f32) {
+pub(crate) fn place(anchor_right_x: i32, top_y: i32, mon: RECT, s: f32, pw: f32, ph: f32) -> (i32, i32, i32, i32, f32) {
     let m = (MARGIN * s).round() as i32;
     let pwp = (pw * s).round() as i32;
     let php = (ph * s).round() as i32;
@@ -1039,36 +1500,36 @@ fn place(anchor_right_x: i32, top_y: i32, mon: RECT, s: f32, pw: f32, ph: f32) -
 
 // ---------------- ресурсы отрисовки ----------------
 
-struct Fonts {
-    title: IDWriteTextFormat,
-    text: IDWriteTextFormat,
-    text_b: IDWriteTextFormat,
-    small: IDWriteTextFormat,
-    small_r: IDWriteTextFormat,
-    label: IDWriteTextFormat,
-    big: IDWriteTextFormat,
-    cal: IDWriteTextFormat,
-    cal_b: IDWriteTextFormat,
-    wd: IDWriteTextFormat,
-    icon: IDWriteTextFormat,
-    icon_l: IDWriteTextFormat,
-    icon_s: IDWriteTextFormat,
+pub(crate) struct Fonts {
+    pub(crate) title: IDWriteTextFormat,
+    pub(crate) text: IDWriteTextFormat,
+    pub(crate) text_b: IDWriteTextFormat,
+    pub(crate) small: IDWriteTextFormat,
+    pub(crate) small_r: IDWriteTextFormat,
+    pub(crate) label: IDWriteTextFormat,
+    pub(crate) big: IDWriteTextFormat,
+    pub(crate) cal: IDWriteTextFormat,
+    pub(crate) cal_b: IDWriteTextFormat,
+    pub(crate) wd: IDWriteTextFormat,
+    pub(crate) icon: IDWriteTextFormat,
+    pub(crate) icon_l: IDWriteTextFormat,
+    pub(crate) icon_s: IDWriteTextFormat,
 }
 
-struct Res {
-    g: Gfx,
-    glass: Option<DockGlass>,
-    backdrop: Option<Backdrop>,
-    brush: ID2D1SolidColorBrush,
-    rim: ID2D1LinearGradientBrush,
-    panel: ID2D1PathGeometry1,
-    f: Fonts,
+pub(crate) struct Res {
+    pub(crate) g: Gfx,
+    pub(crate) glass: Option<DockGlass>,
+    pub(crate) backdrop: Option<Backdrop>,
+    pub(crate) brush: ID2D1SolidColorBrush,
+    pub(crate) rim: ID2D1LinearGradientBrush,
+    pub(crate) panel: ID2D1PathGeometry1,
+    pub(crate) f: Fonts,
     /// обложка трека: (поколение, кисть с картинкой 112x112)
-    cover: Option<(u64, ID2D1BitmapBrush1, u32)>,
+    pub(crate) cover: Option<(u64, ID2D1BitmapBrush1, u32)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Bg {
+pub(crate) enum Bg {
     /// снимок экрана до показа окна, живой захват позже
     Screen,
     /// обои (режим «видно на скриншотах», тесты)
@@ -1077,7 +1538,7 @@ enum Bg {
     Live,
 }
 
-fn icon_family() -> PCWSTR {
+pub(crate) fn icon_family() -> PCWSTR {
     let path = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()) + "\\Fonts\\SegoeIcons.ttf";
     if std::path::Path::new(&path).exists() {
         w!("Segoe Fluent Icons")
@@ -1086,7 +1547,7 @@ fn icon_family() -> PCWSTR {
     }
 }
 
-fn text_format(dw: &IDWriteFactory, family: PCWSTR, weight: DWRITE_FONT_WEIGHT, size: f32, align: DWRITE_TEXT_ALIGNMENT) -> Result<IDWriteTextFormat> {
+pub(crate) fn text_format(dw: &IDWriteFactory, family: PCWSTR, weight: DWRITE_FONT_WEIGHT, size: f32, align: DWRITE_TEXT_ALIGNMENT) -> Result<IDWriteTextFormat> {
     unsafe {
         let f = dw.CreateTextFormat(family, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("ru-ru"))?;
         f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
@@ -1100,7 +1561,7 @@ fn text_format(dw: &IDWriteFactory, family: PCWSTR, weight: DWRITE_FONT_WEIGHT, 
 }
 
 /// Контур панели как в шейдере: суперэллипс степени 4.
-fn squircle(factory: &ID2D1Factory1, rc: D2D_RECT_F, r: f32) -> Result<ID2D1PathGeometry1> {
+pub(crate) fn squircle(factory: &ID2D1Factory1, rc: D2D_RECT_F, r: f32) -> Result<ID2D1PathGeometry1> {
     unsafe {
         let geo = factory.CreatePathGeometry()?;
         let sink = geo.Open()?;
@@ -1127,7 +1588,7 @@ fn squircle(factory: &ID2D1Factory1, rc: D2D_RECT_F, r: f32) -> Result<ID2D1Path
     }
 }
 
-fn window_rect(hwnd: HWND) -> RECT {
+pub(crate) fn window_rect(hwnd: HWND) -> RECT {
     let mut wr = RECT::default();
     unsafe {
         let _ = GetWindowRect(hwnd, &mut wr);
@@ -1137,7 +1598,7 @@ fn window_rect(hwnd: HWND) -> RECT {
 
 impl Res {
     #[allow(clippy::too_many_arguments)]
-    fn new(hwnd: HWND, w: i32, h: i32, pw: f32, ph: f32, hmon: HMONITOR, mon: RECT, bg: Bg) -> Result<Res> {
+    pub(crate) fn new(hwnd: HWND, w: i32, h: i32, pw: f32, ph: f32, hmon: HMONITOR, mon: RECT, bg: Bg) -> Result<Res> {
         let g = Gfx::new(hwnd, w as u32, h as u32)?;
         let glass = match DockGlass::new(&g) {
             Ok(gl) => Some(gl),
@@ -1207,18 +1668,18 @@ impl Res {
         Ok(Res { g, glass, backdrop, brush, rim, panel, f, cover: None })
     }
 
-    fn color(&self, c: D2D1_COLOR_F) -> &ID2D1SolidColorBrush {
+    pub(crate) fn color(&self, c: D2D1_COLOR_F) -> &ID2D1SolidColorBrush {
         unsafe { self.brush.SetColor(&c) };
         &self.brush
     }
 
-    fn fill_rr(&self, rc: D2D_RECT_F, r: f32, c: D2D1_COLOR_F) {
+    pub(crate) fn fill_rr(&self, rc: D2D_RECT_F, r: f32, c: D2D1_COLOR_F) {
         let rr = D2D1_ROUNDED_RECT { rect: rc, radiusX: r, radiusY: r };
         unsafe { self.g.d2d.FillRoundedRectangle(&rr, self.color(c)) };
     }
 
     /// Кромка стекла: светлее сверху. lw: 1 физический пиксель в логических.
-    fn rim_rr(&self, rc: D2D_RECT_F, r: f32, alpha: f32, lw: f32) {
+    pub(crate) fn rim_rr(&self, rc: D2D_RECT_F, r: f32, alpha: f32, lw: f32) {
         if alpha <= 0.003 {
             return;
         }
@@ -1232,7 +1693,7 @@ impl Res {
         }
     }
 
-    fn sheen_rr(&self, rc: D2D_RECT_F, r: f32, alpha: f32) {
+    pub(crate) fn sheen_rr(&self, rc: D2D_RECT_F, r: f32, alpha: f32) {
         if alpha <= 0.003 {
             return;
         }
@@ -1245,22 +1706,30 @@ impl Res {
         }
     }
 
-    fn circle(&self, cx: f32, cy: f32, r: f32, c: D2D1_COLOR_F) {
+    pub(crate) fn circle(&self, cx: f32, cy: f32, r: f32, c: D2D1_COLOR_F) {
         let e = D2D1_ELLIPSE { point: Vector2 { x: cx, y: cy }, radiusX: r, radiusY: r };
         unsafe { self.g.d2d.FillEllipse(&e, self.color(c)) };
     }
 
-    fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, c: D2D1_COLOR_F, w: f32) {
+    pub(crate) fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, c: D2D1_COLOR_F, w: f32) {
         unsafe { self.g.d2d.DrawLine(Vector2 { x: x0, y: y0 }, Vector2 { x: x1, y: y1 }, self.color(c), w, None) };
     }
 
-    fn text(&self, s: &str, f: &IDWriteTextFormat, rc: D2D_RECT_F, c: D2D1_COLOR_F) {
+    pub(crate) fn text(&self, s: &str, f: &IDWriteTextFormat, rc: D2D_RECT_F, c: D2D1_COLOR_F) {
         let t: Vec<u16> = s.encode_utf16().collect();
         unsafe { self.g.d2d.DrawText(&t, f, &rc, self.color(c), D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL) };
     }
 
-    fn glyph(&self, g: u16, f: &IDWriteTextFormat, rc: D2D_RECT_F, c: D2D1_COLOR_F) {
+    pub(crate) fn glyph(&self, g: u16, f: &IDWriteTextFormat, rc: D2D_RECT_F, c: D2D1_COLOR_F) {
         unsafe { self.g.d2d.DrawText(&[g], f, &rc, self.color(c), D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL) };
+    }
+
+    /// Стеклянная поверхность внутри панели (плитка, строка): полупрозрачная заливка,
+    /// блик сверху и светлая кромка. hv: наведение 0..1.
+    pub(crate) fn glass_tile(&self, rc: D2D_RECT_F, r: f32, hv: f32, lw: f32) {
+        self.fill_rr(rc, r, white(0.075 + 0.045 * hv));
+        self.sheen_rr(rc, r, 0.32 + 0.18 * hv);
+        self.rim_rr(rc, r, 0.60, lw);
     }
 
     /// Обложка из состояния медиа (premultiplied BGRA). Пересоздаётся только при смене поколения.
@@ -1291,28 +1760,174 @@ impl Res {
     }
 }
 
-fn white(a: f32) -> D2D1_COLOR_F {
+pub(crate) fn white(a: f32) -> D2D1_COLOR_F {
     color(1.0, 1.0, 1.0, a)
 }
 
-fn rgb(c: (f32, f32, f32), a: f32) -> D2D1_COLOR_F {
+pub(crate) fn rgb(c: (f32, f32, f32), a: f32) -> D2D1_COLOR_F {
     color(c.0, c.1, c.2, a)
 }
 
-fn mix(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
+pub(crate) fn mix(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
     let t = t.clamp(0.0, 1.0);
     color(lerp(a.r, b.r, t), lerp(a.g, b.g, t), lerp(a.b, b.b, t), lerp(a.a, b.a, t))
 }
 
-fn retune(sp: &Spring, response: f32, damping: f32, target: f32) -> Spring {
+pub(crate) fn retune(sp: &Spring, response: f32, damping: f32, target: f32) -> Spring {
     let mut n = Spring::unit(sp.value, response, damping);
     n.velocity = sp.velocity;
     n.target = target;
     n
 }
 
-fn pct(v: f32) -> String {
+pub(crate) fn pct(v: f32) -> String {
     format!("{}%", (v.clamp(0.0, 1.0) * 100.0).round() as i32)
+}
+
+/// Что нужно общему рисованию панели: масштаб, пружины появления, размер и курсор.
+pub(crate) struct PanelView {
+    pub(crate) s: f32,
+    /// масштаб появления (пружина)
+    pub(crate) k: f32,
+    pub(crate) op: f32,
+    /// точка, из которой растёт панель (физические пиксели окна)
+    pub(crate) anchor: (f32, f32),
+    pub(crate) pw: f32,
+    pub(crate) ph: f32,
+    pub(crate) mouse: Option<(f32, f32)>,
+}
+
+impl PanelView {
+    /// Логические координаты панели из клиентских (физических) пикселей окна.
+    pub(crate) fn to_logical(&self, x: i32, y: i32) -> (f32, f32) {
+        let k = self.k.max(0.5);
+        let sk = self.s * k;
+        let (ax, ay) = self.anchor;
+        ((x as f32 - ax * (1.0 - k)) / sk - MARGIN, (y as f32 - ay * (1.0 - k)) / sk - MARGIN)
+    }
+}
+
+/// Кадр стеклянной панели: стекло DockGlass, тонировка и кромка, потом содержимое body(res, lw)
+/// в логических координатах (lw: один физический пиксель). false: отрисовка сломалась.
+pub(crate) fn render_panel(res: &Res, v: &PanelView, present: bool, body: impl FnOnce(&Res, f32)) -> bool {
+    let s = v.s;
+    let k = v.k;
+    let op = v.op.clamp(0.0, 1.0);
+    let sk = s * k;
+    let (ax, ay) = v.anchor;
+    let ox = ax * (1.0 - k) + sk * MARGIN;
+    let oy = ay * (1.0 - k) + sk * MARGIN;
+    res.g.clear();
+    if let (Some(gl), true) = (&res.glass, op > 0.003) {
+        let mouse = v.mouse.map(|(x, y)| [ox + x * sk, oy + y * sk]).unwrap_or([-1.0, -1.0]);
+        let p = DockParams {
+            view_size: [res.g.w as f32, res.g.h as f32],
+            panel_center: [ox + v.pw / 2.0 * sk, oy + v.ph / 2.0 * sk],
+            panel_half: [v.pw / 2.0 * sk, v.ph / 2.0 * sk],
+            radius: RADIUS * sk,
+            liquid: LIQUID,
+            time: 0.0,
+            dpi: s,
+            mouse,
+            opacity: op,
+            ..Default::default()
+        };
+        gl.draw(&res.g, &p);
+    }
+    let d = &res.g.d2d;
+    let r = unsafe {
+        d.BeginDraw();
+        d.SetTransform(&Matrix3x2::identity());
+        if op > 0.003 {
+            d.SetTransform(&Matrix3x2 { m11: sk, m12: 0.0, m21: 0.0, m22: sk, m31: ox, m32: oy });
+            let layered = op < 0.999;
+            if layered {
+                let lp = D2D1_LAYER_PARAMETERS1 {
+                    contentBounds: rect(-1e6, -1e6, 1e6, 1e6),
+                    geometricMask: ManuallyDrop::new(None),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: Matrix3x2::identity(),
+                    opacity: op,
+                    opacityBrush: ManuallyDrop::new(None),
+                    layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                };
+                d.PushLayer(&lp, None);
+            }
+            let lw = 1.0 / sk.max(0.1);
+            if res.glass.is_some() {
+                // тёмная тонировка: белый текст читается и на светлом фоне
+                d.FillGeometry(&res.panel, res.color(color(0.0, 0.0, 0.0, 0.26)), None);
+            } else {
+                d.FillGeometry(&res.panel, res.color(color(0.08, 0.08, 0.10, 0.95)), None);
+            }
+            d.DrawGeometry(&res.panel, res.color(white(0.12)), lw, None);
+            body(res, lw);
+            if layered {
+                d.PopLayer();
+            }
+        }
+        d.EndDraw(None, None)
+    };
+    if let Err(e) = r {
+        crate::log(&format!("ccenter: EndDraw: {e}"));
+        return false;
+    }
+    if present {
+        res.g.present();
+    }
+    true
+}
+
+/// Ползунок как в настройках: синяя заливка, белая ручка; при перетаскивании ручка становится линзой.
+/// hv: наведение 0..1, p: нажатие 0..1.2.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_slider_raw(res: &Res, x0: f32, x1: f32, cy: f32, t: f32, hv: f32, p: f32, enabled: bool, lw: f32) {
+    let am = if enabled { 1.0 } else { 0.35 };
+    let t = if enabled { t.clamp(0.0, 1.0) } else { 0.0 };
+    let hv = hv * am;
+    let p = if enabled { p } else { 0.0 };
+    let track = rect(x0, cy - 2.0, x1, cy + 2.0);
+    let x = lerp(x0, x1, t);
+    res.fill_rr(track, 2.0, white((0.18 + 0.05 * hv) * am));
+    if x > x0 + 0.5 {
+        res.fill_rr(rect(x0, track.top, x, track.bottom), 2.0, rgb(BLUE, am));
+    }
+    let kw = 20.0 + 10.0 * p;
+    let kh = 20.0 + 2.0 * p - 2.0 * (1.0 - hv) * (1.0 - p.min(1.0));
+    let knob = rect(x - kw / 2.0, cy - kh / 2.0, x + kw / 2.0, cy + kh / 2.0);
+    let r = kh / 2.0;
+    res.fill_rr(rect(knob.left - 0.5, knob.top + 0.4, knob.right + 0.5, knob.bottom + 1.6), r + 0.5, color(0.0, 0.0, 0.0, 0.20 * am));
+    let pa = p.min(1.0);
+    res.fill_rr(knob, r, white(lerp(1.0, 0.30, pa) * lerp(0.55, 1.0, am)));
+    if pa > 0.01 {
+        res.sheen_rr(knob, r, 0.9 * pa);
+        res.rim_rr(knob, r, pa, lw * 1.5);
+    }
+}
+
+/// Круглая стеклянная кнопка со значком: синяя, если включено.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_round_raw(res: &Res, c: (f32, f32), r: f32, on: f32, hv: f32, p: f32, glyph: u16, f: &IDWriteTextFormat, lw: f32, enabled: bool) {
+    let r = r - 1.2 * p.min(1.0);
+    let am = if enabled { 1.0 } else { 0.4 };
+    let off = white((0.14 + 0.07 * hv) * am);
+    let onc = rgb((BLUE.0 + 0.06 * hv, BLUE.1 + 0.06 * hv, BLUE.2), am);
+    let fill = mix(off, onc, on);
+    res.circle(c.0, c.1, r, fill);
+    // блик сверху: кнопка тоже из стекла
+    res.sheen_rr(circle_rect(c, r), r, 0.35 + 0.2 * hv);
+    res.rim_rr(circle_rect(c, r), r, 0.45 * (1.0 - on.clamp(0.0, 1.0)) + 0.2, lw);
+    res.glyph(glyph, f, circle_rect(c, r), white(0.95 * am));
+}
+
+/// Кнопка mute: нейтральная, при выключенном звуке (mk) светлее.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_mute_raw(res: &Res, c: (f32, f32), mk: f32, hv: f32, p: f32, glyph: u16, f: &IDWriteTextFormat, lw: f32, enabled: bool) {
+    draw_round_raw(res, c, 14.0, 0.0, hv, p, glyph, f, lw, enabled);
+    if mk > 0.003 {
+        let r = 14.0 - 1.2 * p.min(1.0);
+        res.circle(c.0, c.1, r, white(0.16 * mk));
+    }
 }
 
 // ---------------- состояние окна ----------------
@@ -1321,11 +1936,14 @@ fn pct(v: f32) -> String {
 #[derive(Default)]
 struct Post {
     capture: Option<bool>,
+    bar_click: bool,
     destroy: bool,
     rebuild: bool,
     uri: Option<&'static str>,
     restore_fg: Option<HWND>,
     set_default: Option<String>,
+    /// открыть микшер на месте панели: (правый край, низ строки меню, окно до панели)
+    mixer: Option<(i32, i32, HWND)>,
 }
 
 struct St {
@@ -1352,10 +1970,12 @@ struct St {
     hov: [Spring; N_HIT],
     press: [Spring; N_HIT],
     vol_t: Spring,
-    bright_t: Spring,
+    bright_t: [Spring; MAX_DISP],
     mute_k: Spring,
     month_dx: Spring,
     month_a: Spring,
+    focus_k: Spring,
+    night_k: Spring,
     // ввод
     mouse: Option<(f32, f32)>,
     hover: Option<Hit>,
@@ -1372,16 +1992,33 @@ struct St {
     has_output: bool,
     media: Option<MediaState>,
     radios: (u32, u32),
-    bright: (u32, f32),
+    bright: (u32, Vec<Disp>),
+    mon_count: u32,
+    focus: u32,
+    night: Option<bool>,
     cal: (i32, i32),
+    /// раскладка центра управления (для других видов не используется)
+    lay: CtrlLayout,
+    /// где открыли: (правый край, низ строки меню), туда же откроется микшер
+    open_at: (i32, i32),
+    /// колесо над яркостью и календарём (общая громкость копит своё)
+    wheel: WheelAcc,
 }
 
 impl St {
     #[allow(clippy::too_many_arguments)]
     fn new(hwnd: HWND, kind: Kind, s: f32, hmon: HMONITOR, mon: RECT, win: (i32, i32), anchor_x: f32, visible: bool, bg: Bg, devices: Vec<Device>) -> Result<St> {
-        let (pw, ph) = panel_size(kind, devices.len());
+        let br = bright();
+        let lay = ctrl_layout_for(radios(), br.1.len());
+        let (pw, ph) = panel_size(kind, devices.len(), &lay);
         let res = Res::new(hwnd, win.0, win.1, pw, ph, hmon, mon, bg)?;
-        let vol = volume();
+        let vol = local_volume();
+        let night = if kind == Kind::Control { night_state() } else { None };
+        let focus = FOCUS.load(Ordering::Acquire);
+        let mut bright_t = [Spring::unit(0.0, 0.16, 0.95); MAX_DISP];
+        for (i, d) in br.1.iter().enumerate().take(MAX_DISP) {
+            bright_t[i].snap(d.value as f32 / 100.0);
+        }
         let (y, m, _) = today();
         let mut st = St {
             hwnd,
@@ -1403,10 +2040,12 @@ impl St {
             hov: [Spring::unit(0.0, 0.18, 1.0); N_HIT],
             press: [Spring::unit(0.0, 0.14, 0.72); N_HIT],
             vol_t: Spring::unit(vol.0, 0.16, 0.95),
-            bright_t: Spring::unit(bright().1, 0.16, 0.95),
+            bright_t,
             mute_k: Spring::unit(if vol.1 { 1.0 } else { 0.0 }, 0.22, 0.9),
             month_dx: Spring::apple(0.0, 0.32, 0.88),
             month_a: Spring::unit(1.0, 0.26, 1.0),
+            focus_k: Spring::unit(if focus == F_ON { 1.0 } else { 0.0 }, 0.22, 0.9),
+            night_k: Spring::unit(if night == Some(true) { 1.0 } else { 0.0 }, 0.22, 0.9),
             mouse: None,
             hover: None,
             pressed: None,
@@ -1421,8 +2060,14 @@ impl St {
             has_output: HAS_OUTPUT.load(Ordering::Acquire),
             media: None,
             radios: radios(),
-            bright: bright(),
+            bright: br,
+            mon_count: MON_COUNT.load(Ordering::Acquire),
+            focus,
+            night,
             cal: (y, m),
+            lay,
+            open_at: (0, 0),
+            wheel: WheelAcc::new(),
         };
         st.op.set(1.0);
         st.sc.set(1.0);
@@ -1476,12 +2121,17 @@ impl St {
     }
 
     fn springs(&self) -> impl Iterator<Item = &Spring> {
-        [&self.op, &self.sc, &self.vol_t, &self.bright_t, &self.mute_k, &self.month_dx, &self.month_a].into_iter().chain(self.hov.iter()).chain(self.press.iter())
+        [&self.op, &self.sc, &self.vol_t, &self.mute_k, &self.month_dx, &self.month_a, &self.focus_k, &self.night_k]
+            .into_iter()
+            .chain(self.bright_t.iter())
+            .chain(self.hov.iter())
+            .chain(self.press.iter())
     }
 
     fn springs_mut(&mut self) -> impl Iterator<Item = &mut Spring> {
-        [&mut self.op, &mut self.sc, &mut self.vol_t, &mut self.bright_t, &mut self.mute_k, &mut self.month_dx, &mut self.month_a]
+        [&mut self.op, &mut self.sc, &mut self.vol_t, &mut self.mute_k, &mut self.month_dx, &mut self.month_a, &mut self.focus_k, &mut self.night_k]
             .into_iter()
+            .chain(self.bright_t.iter_mut())
             .chain(self.hov.iter_mut())
             .chain(self.press.iter_mut())
     }
@@ -1492,10 +2142,7 @@ impl St {
 
     /// Логические координаты панели из клиентских (физических) пикселей окна.
     fn to_logical(&self, x: i32, y: i32) -> (f32, f32) {
-        let k = self.sc.value.max(0.5);
-        let sk = self.s * k;
-        let (ax, ay) = self.anchor;
-        ((x as f32 - ax * (1.0 - k)) / sk - MARGIN, (y as f32 - ay * (1.0 - k)) / sk - MARGIN)
+        self.view().to_logical(x, y)
     }
 
     fn inside_panel(&self, x: f32, y: f32) -> bool {
@@ -1503,10 +2150,10 @@ impl St {
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
-        let h = hit_test(self.kind, self.ndev(), x, y)?;
+        let h = hit_test(self.kind, self.ndev(), &self.lay, x, y)?;
         // без устройства вывода и без поддержки яркости ползунки неактивны
         match h {
-            Hit::Bright if self.bright.0 != B_OK => None,
+            Hit::Bright(i) if self.bright.0 != B_OK || i >= self.bright.1.len() => None,
             Hit::VolSlider | Hit::Mute if !self.has_output => None,
             _ => Some(h),
         }
@@ -1524,22 +2171,25 @@ impl St {
     }
 
     fn drag_to(&mut self, h: Hit, x: f32) {
-        let (x0, x1, _) = slider_track(self.kind, h);
+        let (x0, x1, _) = slider_track(self.kind, &self.lay, h);
         let t = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
         match h {
             Hit::VolSlider => {
                 set_volume(t, true);
-                self.vol = volume();
+                self.vol = local_volume();
                 self.vol_t.set(t);
+                crate::mixer::post_audio();
                 self.mute_k.set(if self.vol.1 { 1.0 } else { 0.0 });
             }
-            Hit::Bright => {
+            Hit::Bright(i) => {
                 let p = (t * 100.0).round() as u32;
-                if (self.bright.1 * 100.0).round() as u32 != p {
-                    self.bright.1 = p as f32 / 100.0;
-                    bright_send(BCmd::Set(p));
+                if let Some(d) = self.bright.1.get_mut(i) {
+                    if d.value != p {
+                        d.value = p;
+                        bright_send(BCmd::Set(i, p));
+                    }
+                    self.bright_t[i.min(MAX_DISP - 1)].set(t);
                 }
-                self.bright_t.set(t);
             }
             _ => {}
         }
@@ -1560,8 +2210,14 @@ impl St {
             Hit::Mute => {
                 let m = !self.vol.1;
                 set_mute(m);
-                self.vol = volume();
+                self.vol = local_volume();
                 self.mute_k.set(if self.vol.1 { 1.0 } else { 0.0 });
+                crate::mixer::post_audio();
+            }
+            Hit::Mixer => {
+                // панель уходит сразу (её не должно быть в снимке фона микшера), микшер встаёт на её место
+                post.mixer = Some((self.open_at.0, self.open_at.1, self.prev_fg));
+                post.destroy = true;
             }
             Hit::Device(i) => {
                 if let Some(d) = self.devices.get(i) {
@@ -1574,7 +2230,7 @@ impl St {
                 }
             }
             Hit::SoundSettings => {
-                post.uri = Some("ms-settings:sound");
+                post.uri = Some(SOUND_SETTINGS_URI);
                 self.close_quiet(post);
             }
             Hit::Wifi => {
@@ -1586,20 +2242,29 @@ impl St {
                 self.close_quiet(post);
             }
             Hit::Focus => {
-                post.uri = Some("ms-settings:quiethours");
-                self.close_quiet(post);
-            }
-            Hit::Night => {
-                post.uri = Some("ms-settings:nightlight");
-                self.close_quiet(post);
-            }
-            Hit::Prev => crate::media::command(Cmd::Prev),
-            Hit::Next => crate::media::command(Cmd::Next),
-            Hit::Toggle => {
-                crate::media::command(Cmd::Toggle);
-                if let Some(m) = self.media.as_mut() {
-                    m.playing = !m.playing;
+                if self.focus == F_UNSUPPORTED {
+                    post.uri = Some("ms-settings:quiethours");
+                    self.close_quiet(post);
+                } else {
+                    // переключаем сразу на вид, настоящее состояние придёт из потока
+                    self.focus = if self.focus == F_ON { F_OFF } else { F_ON };
+                    self.focus_k.set(if self.focus == F_ON { 1.0 } else { 0.0 });
+                    start_focus(true);
                 }
+            }
+            Hit::Night => match self.night {
+                Some(on) if night_set(!on) => {
+                    self.night = night_state().or(Some(!on));
+                    self.night_k.set(if self.night == Some(true) { 1.0 } else { 0.0 });
+                }
+                _ => {
+                    post.uri = Some("ms-settings:nightlight");
+                    self.close_quiet(post);
+                }
+            },
+            Hit::Prev | Hit::Next | Hit::Toggle => {
+                let cmd = match h { Hit::Prev => Cmd::Prev, Hit::Next => Cmd::Next, _ => Cmd::Toggle };
+                crate::media::command(self.media.as_ref().and_then(|m| m.session.as_ref()), cmd);
             }
             Hit::MonthPrev => self.page(-1),
             Hit::MonthNext => self.page(1),
@@ -1611,7 +2276,7 @@ impl St {
                     self.cal = (y, m);
                 }
             }
-            Hit::VolSlider | Hit::Bright => {}
+            Hit::VolSlider | Hit::Bright(_) => {}
         }
         self.need_frame = true;
     }
@@ -1627,7 +2292,8 @@ impl St {
     fn refresh_audio(&mut self) -> bool {
         // список устройств перечитываем только после смены устройств, а не на каждый шаг громкости
         let devices_changed = DEVICES_DIRTY.swap(false, Ordering::AcqRel);
-        self.vol = volume();
+        // во время прокрутки и перетаскивания здесь наше целевое значение, а не запоздавшее из службы
+        self.vol = local_volume();
         self.has_output = HAS_OUTPUT.load(Ordering::Acquire);
         if self.drag != Some(Hit::VolSlider) {
             self.vol_t.set(self.vol.0);
@@ -1643,19 +2309,41 @@ impl St {
         false
     }
 
-    fn refresh_bg_probes(&mut self) {
+    /// Перечитать фоновые проверки (радио, яркость, фокусирование). true: раскладка центра управления
+    /// поменялась (появилась или пропала плитка, другое число дисплеев) и окно надо пересобрать.
+    fn refresh_bg_probes(&mut self) -> bool {
         self.radios = radios();
-        let b = bright();
+        let (bs, list) = bright();
         let was = self.bright.0;
-        self.bright = b;
-        if self.drag != Some(Hit::Bright) {
+        for (i, d) in list.iter().enumerate().take(MAX_DISP) {
+            if self.drag == Some(Hit::Bright(i)) {
+                continue;
+            }
+            let t = d.value as f32 / 100.0;
             if was != B_OK {
-                self.bright_t.snap(b.1);
+                self.bright_t[i].snap(t);
             } else {
-                self.bright_t.set(b.1);
+                self.bright_t[i].set(t);
             }
         }
+        self.bright = (bs, list);
+        self.mon_count = MON_COUNT.load(Ordering::Acquire);
+        let f = FOCUS.load(Ordering::Acquire);
+        if f != F_UNKNOWN && !FOCUS_BUSY.load(Ordering::Acquire) {
+            self.focus = f;
+            self.focus_k.set(if f == F_ON { 1.0 } else { 0.0 });
+        }
         self.need_frame = true;
+        if self.kind != Kind::Control {
+            return false;
+        }
+        let lay = ctrl_layout_for(self.radios, self.bright.1.len());
+        if lay != self.lay {
+            let resize = lay.h != self.lay.h;
+            self.lay = lay;
+            return resize;
+        }
+        false
     }
 
     fn refresh_media(&mut self) {
@@ -1717,83 +2405,15 @@ impl St {
     /// Нарисовать кадр. present=false: только в буфер (превью в тестах). false: отрисовка сломалась.
     fn render(&self, present: bool) -> bool {
         let Some(res) = self.res.as_ref() else { return true };
-        let s = self.s;
-        let k = self.sc.value;
-        let op = self.op.value.clamp(0.0, 1.0);
-        let sk = s * k;
-        let (ax, ay) = self.anchor;
-        let ox = ax * (1.0 - k) + sk * MARGIN;
-        let oy = ay * (1.0 - k) + sk * MARGIN;
-        res.g.clear();
-        if let (Some(gl), true) = (&res.glass, op > 0.003) {
-            let mouse = self.mouse.map(|(x, y)| [ox + x * sk, oy + y * sk]).unwrap_or([-1.0, -1.0]);
-            let p = DockParams {
-                view_size: [res.g.w as f32, res.g.h as f32],
-                panel_center: [ox + self.pw / 2.0 * sk, oy + self.ph / 2.0 * sk],
-                panel_half: [self.pw / 2.0 * sk, self.ph / 2.0 * sk],
-                radius: RADIUS * sk,
-                liquid: LIQUID,
-                time: 0.0,
-                dpi: s,
-                mouse,
-                opacity: op,
-                ..Default::default()
-            };
-            gl.draw(&res.g, &p);
-        }
-        let d = &res.g.d2d;
-        let r = unsafe {
-            d.BeginDraw();
-            d.SetTransform(&Matrix3x2::identity());
-            if op > 0.003 {
-                d.SetTransform(&Matrix3x2 { m11: sk, m12: 0.0, m21: 0.0, m22: sk, m31: ox, m32: oy });
-                let layered = op < 0.999;
-                if layered {
-                    let lp = D2D1_LAYER_PARAMETERS1 {
-                        contentBounds: rect(-1e6, -1e6, 1e6, 1e6),
-                        geometricMask: ManuallyDrop::new(None),
-                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                        maskTransform: Matrix3x2::identity(),
-                        opacity: op,
-                        opacityBrush: ManuallyDrop::new(None),
-                        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-                    };
-                    d.PushLayer(&lp, None);
-                }
-                self.draw_body(res, sk);
-                if layered {
-                    d.PopLayer();
-                }
-            }
-            d.EndDraw(None, None)
-        };
-        if let Err(e) = r {
-            crate::log(&format!("ccenter: EndDraw: {e}"));
-            return false;
-        }
-        if present {
-            res.g.present();
-        }
-        true
-    }
-
-    fn draw_body(&self, res: &Res, sk: f32) {
-        let d = &res.g.d2d;
-        let lw = 1.0 / sk.max(0.1);
-        unsafe {
-            if res.glass.is_some() {
-                // тёмная тонировка: белый текст читается и на светлом фоне
-                d.FillGeometry(&res.panel, res.color(color(0.0, 0.0, 0.0, 0.26)), None);
-            } else {
-                d.FillGeometry(&res.panel, res.color(color(0.08, 0.08, 0.10, 0.95)), None);
-            }
-            d.DrawGeometry(&res.panel, res.color(white(0.12)), lw, None);
-        }
-        match self.kind {
+        render_panel(res, &self.view(), present, |res, lw| match self.kind {
             Kind::Volume => self.draw_volume(res, lw),
             Kind::Control => self.draw_control(res, lw),
             Kind::Calendar => self.draw_calendar(res, lw),
-        }
+        })
+    }
+
+    fn view(&self) -> PanelView {
+        PanelView { s: self.s, k: self.sc.value, op: self.op.value, anchor: self.anchor, pw: self.pw, ph: self.ph, mouse: self.mouse }
     }
 
     fn hv(&self, h: Hit) -> f32 {
@@ -1804,60 +2424,27 @@ impl St {
         self.press[h.idx()].value.clamp(0.0, 1.2)
     }
 
-    /// Ползунок как в настройках: синяя заливка, белая ручка; при перетаскивании ручка становится линзой.
     #[allow(clippy::too_many_arguments)]
     fn draw_slider(&self, res: &Res, x0: f32, x1: f32, cy: f32, t: f32, h: Hit, enabled: bool, lw: f32) {
-        let am = if enabled { 1.0 } else { 0.35 };
-        let t = if enabled { t.clamp(0.0, 1.0) } else { 0.0 };
-        let hv = self.hv(h) * am;
-        let p = if enabled { self.pr(h) } else { 0.0 };
-        let track = rect(x0, cy - 2.0, x1, cy + 2.0);
-        let x = lerp(x0, x1, t);
-        res.fill_rr(track, 2.0, white((0.18 + 0.05 * hv) * am));
-        if x > x0 + 0.5 {
-            res.fill_rr(rect(x0, track.top, x, track.bottom), 2.0, rgb(BLUE, am));
-        }
-        let kw = 20.0 + 10.0 * p;
-        let kh = 20.0 + 2.0 * p - 2.0 * (1.0 - hv) * (1.0 - p.min(1.0));
-        let knob = rect(x - kw / 2.0, cy - kh / 2.0, x + kw / 2.0, cy + kh / 2.0);
-        let r = kh / 2.0;
-        res.fill_rr(rect(knob.left - 0.5, knob.top + 0.4, knob.right + 0.5, knob.bottom + 1.6), r + 0.5, color(0.0, 0.0, 0.0, 0.20 * am));
-        let pa = p.min(1.0);
-        res.fill_rr(knob, r, white(lerp(1.0, 0.30, pa) * lerp(0.55, 1.0, am)));
-        if pa > 0.01 {
-            res.sheen_rr(knob, r, 0.9 * pa);
-            res.rim_rr(knob, r, pa, lw * 1.5);
-        }
+        draw_slider_raw(res, x0, x1, cy, t, self.hv(h), self.pr(h), enabled, lw);
     }
 
-    /// Круглая кнопка со значком: синяя, если включено.
     #[allow(clippy::too_many_arguments)]
     fn draw_round(&self, res: &Res, c: (f32, f32), r: f32, on: f32, h: Option<Hit>, glyph: u16, f: &IDWriteTextFormat, lw: f32, enabled: bool) {
         let (hv, p) = h.map(|h| (self.hv(h), self.pr(h))).unwrap_or((0.0, 0.0));
-        let r = r - 1.2 * p.min(1.0);
-        let am = if enabled { 1.0 } else { 0.4 };
-        let off = white((0.14 + 0.07 * hv) * am);
-        let onc = rgb((BLUE.0 + 0.06 * hv, BLUE.1 + 0.06 * hv, BLUE.2), am);
-        let fill = mix(off, onc, on);
-        res.circle(c.0, c.1, r, fill);
-        res.rim_rr(circle_rect(c, r), r, 0.45 * (1.0 - on.clamp(0.0, 1.0)) + 0.2, lw);
-        res.glyph(glyph, f, circle_rect(c, r), white(0.95 * am));
+        draw_round_raw(res, c, r, on, hv, p, glyph, f, lw, enabled);
     }
 
     /// Кнопка mute: нейтральная, при выключенном звуке светлее и со значком без звука.
     fn draw_mute(&self, res: &Res, c: (f32, f32), mk: f32, glyph: u16, f: &IDWriteTextFormat, lw: f32) {
-        self.draw_round(res, c, 14.0, 0.0, Some(Hit::Mute), glyph, f, lw, self.has_output);
-        if mk > 0.003 {
-            let r = 14.0 - 1.2 * self.pr(Hit::Mute).min(1.0);
-            res.circle(c.0, c.1, r, white(0.16 * mk));
-        }
+        draw_mute_raw(res, c, mk, self.hv(Hit::Mute), self.pr(Hit::Mute), glyph, f, lw, self.has_output);
     }
 
+    /// Стеклянная плитка; при нажатии чуть проседает. Возвращает её прямоугольник.
     fn tile(&self, res: &Res, rc: D2D_RECT_F, h: Option<Hit>, lw: f32) -> D2D_RECT_F {
         let (hv, p) = h.map(|h| (self.hv(h), self.pr(h))).unwrap_or((0.0, 0.0));
         let rc = inflate(rc, -1.4 * p.min(1.0), -1.0 * p.min(1.0));
-        res.fill_rr(rc, 12.0, white(0.075 + 0.045 * hv));
-        res.rim_rr(rc, 12.0, 0.55, lw);
+        res.glass_tile(rc, 12.0, hv, lw);
         rc
     }
 
@@ -1865,12 +2452,24 @@ impl St {
         res.line(14.0, y, self.pw - 14.0, y, white(0.12), lw);
     }
 
+    /// Строка-ссылка со значком справа (микшер, настройки звука): подсветка при наведении.
+    fn link_row(&self, res: &Res, rc: D2D_RECT_F, h: Hit, label: &str, glyph: u16, lw: f32) {
+        let f = &res.f;
+        let hv = self.hv(h);
+        if hv > 0.003 {
+            res.fill_rr(inflate(rc, 0.0, -1.0), 8.0, white(0.08 * hv + 0.05 * self.pr(h).min(1.0)));
+            res.rim_rr(inflate(rc, 0.0, -1.0), 8.0, 0.35 * hv, lw);
+        }
+        res.text(label, &f.text, rect(rc.left + 10.0, rc.top, rc.right - 36.0, rc.bottom), white(0.88));
+        res.glyph(glyph, &f.icon_s, rect(rc.right - 34.0, rc.top, rc.right - 8.0, rc.bottom), white(0.55 + 0.35 * hv));
+    }
+
     fn draw_volume(&self, res: &Res, lw: f32) {
         let f = &res.f;
         res.text("Звук", &f.title, rect(16.0, 10.0, VW - 16.0, 32.0), white(0.95));
         let (v, muted) = self.vol;
         if self.has_output {
-            let note = if muted { "Без звука".to_string() } else { pct(v) };
+            let note = if muted { "Без звука".to_string() } else { pct(self.vol_t.value) };
             res.text(&note, &f.small_r, rect(VW - 110.0, 10.0, VW - 16.0, 32.0), white(0.5));
         }
         let mk = self.mute_k.value.clamp(0.0, 1.0);
@@ -1897,73 +2496,99 @@ impl St {
         }
         let y2 = v_sep2(self.ndev());
         self.separator(res, y2, lw);
-        let src = v_settings_rect(self.ndev());
-        let h = Hit::SoundSettings;
-        let hv = self.hv(h);
-        if hv > 0.003 {
-            res.fill_rr(inflate(src, 0.0, -1.0), 8.0, white(0.08 * hv + 0.05 * self.pr(h).min(1.0)));
+        self.link_row(res, v_mixer_rect(self.ndev()), Hit::Mixer, "Громкость приложений", G_MIXER, lw);
+        self.link_row(res, v_settings_rect(self.ndev()), Hit::SoundSettings, "Настройки звука", G_SETTINGS, lw);
+    }
+
+    /// Плитка-переключатель (фокусирование, ночной свет): круглая кнопка синеет, когда включено.
+    #[allow(clippy::too_many_arguments)]
+    fn toggle_tile(&self, res: &Res, rc: D2D_RECT_F, h: Hit, g: u16, name: &str, status: &str, on: f32, lw: f32) {
+        let f = &res.f;
+        let rc = self.tile(res, rc, Some(h), lw);
+        let cy = (rc.top + rc.bottom) / 2.0;
+        self.draw_round(res, (rc.left + 22.0, cy), 13.0, on, None, g, &f.icon, lw, true);
+        if status.is_empty() {
+            res.text(name, &f.label, rect(rc.left + 41.0, rc.top, rc.right - 5.0, rc.bottom), white(0.95));
+        } else {
+            res.text(name, &f.label, rect(rc.left + 41.0, cy - 16.0, rc.right - 5.0, cy + 1.0), white(0.95));
+            res.text(status, &f.small, rect(rc.left + 41.0, cy + 1.0, rc.right - 5.0, cy + 15.0), white(0.55));
         }
-        res.text("Настройки звука", &f.text, rect(src.left + 10.0, src.top, src.right - 36.0, src.bottom), white(0.88));
-        res.glyph(G_SETTINGS, &f.icon_s, rect(src.right - 34.0, src.top, src.right - 8.0, src.bottom), white(0.55 + 0.35 * hv));
     }
 
     fn draw_control(&self, res: &Res, lw: f32) {
         let f = &res.f;
-        // сеть: Wi-Fi и Bluetooth в одной плитке
-        self.tile(res, C_NET, None, lw);
-        let net = [(Hit::Wifi, C_WIFI, G_WIFI, "Wi-Fi", self.radios.0), (Hit::Bluetooth, C_BT, G_BT, "Bluetooth", self.radios.1)];
-        for (h, rc, g, name, state) in net {
-            let hv = self.hv(h);
-            if hv > 0.003 {
-                res.fill_rr(inflate(rc, -4.0, -4.0), 9.0, white(0.06 * hv));
+        let lay = &self.lay;
+        // сеть: только те адаптеры, что есть (на ПК без Wi-Fi и Bluetooth плитки нет вовсе)
+        if let Some(net) = lay.net {
+            self.tile(res, net, None, lw);
+            let net = [(Hit::Wifi, lay.wifi, G_WIFI, "Wi-Fi", self.radios.0), (Hit::Bluetooth, lay.bt, G_BT, "Bluetooth", self.radios.1)];
+            for (h, rc, g, name, state) in net {
+                let Some(rc) = rc else { continue };
+                let hv = self.hv(h);
+                if hv > 0.003 {
+                    res.fill_rr(inflate(rc, -4.0, -4.0), 9.0, white(0.06 * hv));
+                }
+                let cy = (rc.top + rc.bottom) / 2.0;
+                let on = if state == R_ON { 1.0 } else { 0.0 };
+                self.draw_round(res, (rc.left + 26.0, cy), 15.0, on, Some(h), g, &f.icon, lw, true);
+                let status = if state == R_ON { "Вкл." } else { "Выкл." };
+                res.text(name, &f.text_b, rect(rc.left + 48.0, cy - 17.0, rc.right - 6.0, cy + 1.0), white(0.95));
+                res.text(status, &f.small, rect(rc.left + 48.0, cy + 1.0, rc.right - 6.0, cy + 16.0), white(0.55));
             }
-            let cy = (rc.top + rc.bottom) / 2.0;
-            let on = if state == R_ON { 1.0 } else { 0.0 };
-            self.draw_round(res, (rc.left + 26.0, cy), 15.0, on, Some(h), g, &f.icon, lw, state != R_NONE);
-            let status = match state {
-                R_UNKNOWN => "…",
-                R_NONE => "Нет адаптера",
-                R_OFF => "Выкл.",
-                _ => "Вкл.",
-            };
-            res.text(name, &f.text_b, rect(rc.left + 48.0, cy - 17.0, rc.right - 6.0, cy + 1.0), white(0.95));
-            res.text(status, &f.small, rect(rc.left + 48.0, cy + 1.0, rc.right - 6.0, cy + 16.0), white(0.55));
         }
-        // фокусирование и ночной свет
-        for (h, rc, g, name) in [(Hit::Focus, C_FOCUS, G_MOON, "Фокусирование"), (Hit::Night, C_NIGHT, G_NIGHT, "Ночной свет")] {
-            let rc = self.tile(res, rc, Some(h), lw);
-            let cy = (rc.top + rc.bottom) / 2.0;
-            self.draw_round(res, (rc.left + 22.0, cy), 13.0, 0.0, None, g, &f.icon, lw, true);
-            res.text(name, &f.label, rect(rc.left + 41.0, rc.top, rc.right - 5.0, rc.bottom), white(0.95));
-        }
-        // дисплей
-        self.tile(res, C_DISP, None, lw);
-        res.text("Дисплей", &f.label, rect(C_DISP.left + 14.0, C_DISP.top + 6.0, C_DISP.right - 14.0, C_DISP.top + 26.0), white(0.92));
-        let (bs, _) = self.bright;
-        let note = match bs {
-            B_PROBING => "…".to_string(),
-            B_NONE => "Недоступно".to_string(),
-            _ => pct(self.bright_t.value),
+        // фокусирование и ночной свет: переключаются прямо здесь
+        let fs = match self.focus {
+            F_ON => "Вкл.",
+            F_OFF => "Выкл.",
+            _ => "",
         };
-        res.text(&note, &f.small_r, rect(C_DISP.right - 120.0, C_DISP.top + 6.0, C_DISP.right - 14.0, C_DISP.top + 26.0), white(0.5));
-        let (x0, x1, cy) = C_DISP_SL;
-        self.draw_slider(res, x0, x1, cy, self.bright_t.value, Hit::Bright, bs == B_OK, lw);
+        self.toggle_tile(res, lay.focus, Hit::Focus, G_MOON, "Фокусирование", fs, self.focus_k.value.clamp(0.0, 1.0), lw);
+        let ns = match self.night {
+            Some(true) => "Вкл.",
+            Some(false) => "Выкл.",
+            None => "",
+        };
+        self.toggle_tile(res, lay.night, Hit::Night, G_NIGHT, "Ночной свет", ns, self.night_k.value.clamp(0.0, 1.0), lw);
+        // дисплеи: у каждого свой ползунок и подпись «Дисплей 1», «Дисплей 2»
+        self.tile(res, lay.disp, None, lw);
+        let (bs, list) = (&self.bright.0, &self.bright.1);
+        if *bs != B_OK || list.is_empty() {
+            let (top, (x0, x1, cy)) = lay.disp_rows[0];
+            res.text("Дисплей", &f.label, rect(lay.disp.left + 14.0, top, lay.disp.right - 14.0, top + 20.0), white(0.92));
+            let note = if *bs == B_PROBING { "…" } else { "Недоступно" };
+            res.text(note, &f.small_r, rect(lay.disp.right - 120.0, top, lay.disp.right - 14.0, top + 20.0), white(0.5));
+            self.draw_slider(res, x0, x1, cy, 0.0, Hit::Bright(0), false, lw);
+        } else {
+            for (i, (d, (top, (x0, x1, cy)))) in list.iter().zip(lay.disp_rows.iter()).enumerate() {
+                let t = self.bright_t[i.min(MAX_DISP - 1)].value;
+                res.text(&disp_label(d.num, self.mon_count), &f.label, rect(lay.disp.left + 14.0, *top, lay.disp.right - 14.0, top + 20.0), white(0.92));
+                res.text(&pct(t), &f.small_r, rect(lay.disp.right - 120.0, *top, lay.disp.right - 14.0, top + 20.0), white(0.5));
+                self.draw_slider(res, *x0, *x1, *cy, t, Hit::Bright(i), true, lw);
+            }
+        }
         // звук
-        self.tile(res, C_SND, None, lw);
-        res.text("Звук", &f.label, rect(C_SND.left + 14.0, C_SND.top + 6.0, C_SND.right - 14.0, C_SND.top + 26.0), white(0.92));
+        let snd = lay.snd;
+        self.tile(res, snd, None, lw);
+        res.text("Звук", &f.label, rect(snd.left + 14.0, snd.top + 6.0, snd.right - 14.0, snd.top + 26.0), white(0.92));
         let (v, muted) = self.vol;
         if self.has_output {
-            let note = if muted { "Без звука".to_string() } else { pct(v) };
-            res.text(&note, &f.small_r, rect(C_SND.right - 120.0, C_SND.top + 6.0, C_SND.right - 14.0, C_SND.top + 26.0), white(0.5));
+            let note = if muted { "Без звука".to_string() } else { pct(self.vol_t.value) };
+            res.text(&note, &f.small_r, rect(snd.right - 120.0, snd.top + 6.0, snd.right - 14.0, snd.top + 26.0), white(0.5));
         }
         let mk = self.mute_k.value.clamp(0.0, 1.0);
-        let (x0, x1, cy) = C_SND_SL;
+        let (x0, x1, cy) = lay.snd_sl;
         self.draw_slider(res, x0, x1, cy, self.vol_t.value * (1.0 - mk), Hit::VolSlider, self.has_output, lw);
-        self.draw_mute(res, C_MUTE, mk, volume_glyph(v, muted), &f.icon_s, lw);
+        self.draw_mute(res, lay.mute, mk, volume_glyph(v, muted), &f.icon_s, lw);
+        // строка микшера под громкостью
+        let mx = self.tile(res, lay.mixer, Some(Hit::Mixer), lw);
+        let hv = self.hv(Hit::Mixer);
+        res.glyph(G_MIXER, &f.icon_s, rect(mx.left + 8.0, mx.top, mx.left + 34.0, mx.bottom), white(0.85));
+        res.text("Громкость приложений", &f.text, rect(mx.left + 38.0, mx.top, mx.right - 34.0, mx.bottom), white(0.9));
+        res.glyph(G_CHEVRON, &f.icon_s, rect(mx.right - 30.0, mx.top, mx.right - 8.0, mx.bottom), white(0.5 + 0.4 * hv));
         // мини-плеер
-        self.tile(res, C_MEDIA, None, lw);
+        self.tile(res, lay.media, None, lw);
         let m = self.media.as_ref().filter(|m| m.has_session && !(m.title.is_empty() && m.artist.is_empty()));
-        let cv = C_COVER;
+        let cv = lay.cover;
         match (&res.cover, m) {
             (Some((_, brush, side)), Some(_)) => unsafe {
                 let k = (cv.right - cv.left) / *side as f32;
@@ -1973,32 +2598,35 @@ impl St {
                 res.rim_rr(cv, 8.0, 0.4, lw);
             },
             _ => {
-                res.fill_rr(cv, 8.0, white(0.10));
+                res.glass_tile(cv, 8.0, 0.0, lw);
                 res.glyph(G_NOTE, &f.icon_l, cv, white(0.55));
             }
         }
         let tl = cv.right + 10.0;
         let tr = C_BTN_X[0] - 18.0;
+        let by = lay.btn_y;
         match m {
             Some(m) => {
                 let title = if m.title.is_empty() { "Без названия" } else { m.title.as_str() };
-                res.text(title, &f.text_b, rect(tl, C_BTN_Y - 19.0, tr, C_BTN_Y), white(0.95));
-                res.text(&m.artist, &f.small, rect(tl, C_BTN_Y + 1.0, tr, C_BTN_Y + 18.0), white(0.58));
+                res.text(title, &f.text_b, rect(tl, by - 19.0, tr, by), white(0.95));
+                res.text(&m.artist, &f.small, rect(tl, by + 1.0, tr, by + 18.0), white(0.58));
             }
             None => {
-                res.text("Не воспроизводится", &f.text, rect(tl, C_BTN_Y - 10.0, tr, C_BTN_Y + 10.0), white(0.55));
+                res.text("Не воспроизводится", &f.text, rect(tl, by - 10.0, tr, by + 10.0), white(0.55));
             }
         }
         let playing = m.map(|m| m.playing).unwrap_or(false);
+        let can_control = m.is_some_and(|m| !m.fallback);
         let btns = [(Hit::Prev, G_PREV), (Hit::Toggle, if playing { G_PAUSE } else { G_PLAY }), (Hit::Next, G_NEXT)];
         for (i, (h, g)) in btns.into_iter().enumerate() {
-            let c = (C_BTN_X[i], C_BTN_Y);
+            let c = (C_BTN_X[i], by);
             let hv = self.hv(h);
             let p = self.pr(h).min(1.0);
-            if hv > 0.003 {
+            if can_control && hv > 0.003 {
                 res.circle(c.0, c.1, 14.0 - 1.5 * p, white(0.10 * hv));
+                res.rim_rr(circle_rect(c, 14.0 - 1.5 * p), 14.0 - 1.5 * p, 0.4 * hv, lw);
             }
-            let a = if m.is_some() { 0.92 } else { 0.4 };
+            let a = if can_control { 0.92 } else { 0.4 };
             let fnt = if h == Hit::Toggle { &f.icon_l } else { &f.icon };
             res.glyph(g, fnt, circle_rect(c, 14.0), white(a));
         }
@@ -2103,6 +2731,7 @@ impl St {
                 let (x, y) = client();
                 let (lx, ly) = self.to_logical(x, y);
                 if !self.inside_panel(lx, ly) {
+                    post.bar_click = msg != WM_RBUTTONDOWN;
                     self.close(post);
                     return Some(LRESULT(0));
                 }
@@ -2157,28 +2786,49 @@ impl St {
                     return Some(LRESULT(0));
                 }
                 let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
-                let steps = if delta > 0 { 1 } else if delta < 0 { -1 } else { 0 };
                 let mut pt = POINT { x: client().0, y: client().1 };
                 unsafe {
                     let _ = ScreenToClient(self.hwnd, &mut pt);
                 }
                 let (lx, ly) = self.to_logical(pt.x, pt.y);
+                let now = Instant::now();
                 match self.kind {
-                    Kind::Calendar => self.page(-steps),
+                    Kind::Calendar => {
+                        let steps = self.wheel.feed(delta, 1, now);
+                        for _ in 0..steps.abs() {
+                            self.page(-steps.signum());
+                        }
+                    }
                     Kind::Volume => {
                         if self.has_output {
-                            volume_nudge(2 * steps);
+                            volume_wheel(delta);
                             let _ = self.refresh_audio();
                         }
                     }
                     Kind::Control => {
-                        if inside(C_DISP, lx, ly) && self.bright.0 == B_OK {
-                            let p = ((self.bright.1 * 100.0).round() as i32 + 5 * steps).clamp(0, 100) as u32;
-                            self.bright.1 = p as f32 / 100.0;
-                            self.bright_t.set(self.bright.1);
-                            bright_send(BCmd::Set(p));
-                        } else if inside(C_SND, lx, ly) && self.has_output {
-                            volume_nudge(2 * steps);
+                        if inside(self.lay.disp, lx, ly) && self.bright.0 == B_OK && !self.bright.1.is_empty() {
+                            // ближайший к курсору ползунок яркости
+                            let i = self
+                                .lay
+                                .disp_rows
+                                .iter()
+                                .take(self.bright.1.len())
+                                .enumerate()
+                                .min_by(|a, b| ((a.1).1 .2 - ly).abs().total_cmp(&((b.1).1 .2 - ly).abs()))
+                                .map(|(i, _)| i)
+                                .unwrap_or(0);
+                            let steps = self.wheel.feed(delta, 5, now);
+                            if steps != 0 {
+                                let d = &mut self.bright.1[i];
+                                let p = (d.value as i32 + steps).clamp(0, 100) as u32;
+                                if p != d.value {
+                                    d.value = p;
+                                    self.bright_t[i].set(p as f32 / 100.0);
+                                    bright_send(BCmd::Set(i, p));
+                                }
+                            }
+                        } else if (inside(self.lay.snd, lx, ly) || inside(self.lay.mixer, lx, ly)) && self.has_output {
+                            volume_wheel(delta);
                             let _ = self.refresh_audio();
                         }
                     }
@@ -2199,15 +2849,28 @@ impl St {
                 } else if self.kind != Kind::Calendar && (vk == VK_UP.0 || vk == VK_DOWN.0) && self.has_output {
                     volume_nudge(if vk == VK_UP.0 { 5 } else { -5 });
                     let _ = self.refresh_audio();
+                } else if vk == VK_RETURN.0 && self.kind != Kind::Calendar {
+                    self.activate(Hit::Mixer, post);
                 }
                 Some(LRESULT(0))
             }
             WM_ACTIVATE => {
                 if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE && !self.closing {
-                    LAST_DEACT.with(|c| c.set(Some((self.kind, Instant::now()))));
-                    self.close_quiet(post);
+                    // WM_TIMER обрабатывается после ожидающего ввода, включая нажатие на строку меню.
+                    if unsafe { SetTimer(Some(self.hwnd), T_DEACTIVATE, USER_TIMER_MINIMUM, None) } == 0 {
+                        self.close_quiet(post);
+                    }
                 }
                 None
+            }
+            WM_TIMER if wp.0 == T_DEACTIVATE => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), T_DEACTIVATE);
+                    if GetForegroundWindow() != self.hwnd {
+                        self.close_quiet(post);
+                    }
+                }
+                Some(LRESULT(0))
             }
             WM_CANCELMODE => {
                 self.close_quiet(post);
@@ -2224,7 +2887,9 @@ impl St {
                 Some(LRESULT(0))
             }
             WM_CC_REFRESH => {
-                self.refresh_bg_probes();
+                if self.refresh_bg_probes() {
+                    post.rebuild = true;
+                }
                 Some(LRESULT(0))
             }
             WM_APP_MEDIA => {
@@ -2241,7 +2906,7 @@ impl St {
             }
             WM_SETCURSOR => {
                 if (lp.0 & 0xFFFF) as u32 == HTCLIENT {
-                    let link = matches!(self.hover, Some(Hit::SoundSettings | Hit::Device(_) | Hit::Wifi | Hit::Bluetooth | Hit::Focus | Hit::Night));
+                    let link = matches!(self.hover, Some(Hit::SoundSettings | Hit::Mixer | Hit::Device(_) | Hit::Wifi | Hit::Bluetooth | Hit::Focus | Hit::Night));
                     unsafe {
                         if let Ok(c) = LoadCursorW(None, if link { IDC_HAND } else { IDC_ARROW }) {
                             let _ = SetCursor(Some(c));
@@ -2294,7 +2959,7 @@ fn register_class(hinst: HINSTANCE) -> bool {
     true
 }
 
-fn monitor_info(hmon: HMONITOR) -> (RECT, f32) {
+pub(crate) fn monitor_info(hmon: HMONITOR) -> (RECT, f32) {
     unsafe {
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let ok = GetMonitorInfoW(hmon, &mut mi).as_bool();
@@ -2309,7 +2974,7 @@ fn monitor_info(hmon: HMONITOR) -> (RECT, f32) {
     }
 }
 
-fn visible_mode() -> bool {
+pub(crate) fn visible_mode() -> bool {
     VISIBLE.with(|v| {
         if let Some(b) = v.get() {
             return b;
@@ -2320,7 +2985,7 @@ fn visible_mode() -> bool {
     })
 }
 
-fn open_uri(uri: &'static str) {
+pub(crate) fn open_uri(uri: &'static str) {
     let _ = std::thread::Builder::new().name("cc-open".into()).spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         let wide: Vec<u16> = uri.encode_utf16().chain(std::iter::once(0)).collect();
@@ -2333,7 +2998,7 @@ fn open_uri(uri: &'static str) {
 }
 
 /// Открыть панель: правый край у anchor_right_x (не за краем монитора), верх на 6 логических px ниже top_y.
-/// Повторный open того же вида закрывает панель, другой вид заменяет открытую.
+/// Панель другого вида или на другом экране заменяет открытую.
 pub fn open(kind: Kind, anchor_right_x: i32, top_y: i32) {
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open_inner(kind, anchor_right_x, top_y)));
     match r {
@@ -2347,33 +3012,30 @@ pub fn open(kind: Kind, anchor_right_x: i32, top_y: i32) {
 }
 
 fn open_inner(kind: Kind, anchor_right_x: i32, top_y: i32) -> Result<()> {
-    let cur = STATE.with(|c| c.try_borrow().ok().map(|g| g.as_ref().map(|st| (st.kind, st.closing, st.hwnd, st.prev_fg))));
+    let cur = STATE.with(|c| c.try_borrow().ok().map(|g| g.as_ref().map(|st| (st.kind, st.open_at, st.hwnd, st.prev_fg))));
     let mut prev_fg = unsafe { GetForegroundWindow() };
-    let guard = LAST_DEACT.with(|c| c.take()).map(|(k, t)| k == kind && t.elapsed() < TOGGLE_GUARD).unwrap_or(false);
+    // открытый микшер уступает место панели (и не попадает в снимок фона)
+    if let Some(old) = crate::mixer::close_now() {
+        if prev_fg == old.0 {
+            prev_fg = old.1;
+        }
+        unsafe {
+            let _ = DwmFlush();
+        }
+    }
     match cur {
         None => {
             crate::log("ccenter: open вызван изнутри обработчика панели, пропускаю");
             return Ok(());
         }
-        Some(Some((k, closing, h, _))) if k == kind => {
-            // тот же значок: открытая закрывается, закрывающаяся открывается снова (если это не тот же клик)
-            let mut post = Post::default();
+        Some(Some((k, at, h, _))) if k == kind && at == (anchor_right_x, top_y) => {
             STATE.with(|c| {
-                if let Ok(mut g) = c.try_borrow_mut() {
-                    if let Some(st) = g.as_mut() {
-                        if !closing {
-                            st.close(&mut post);
-                        } else if !guard {
-                            st.reopen();
-                        }
-                    }
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    st.reopen();
                 }
             });
-            apply(h, post);
-            if closing && !guard {
-                unsafe {
-                    let _ = SetForegroundWindow(h);
-                }
+            unsafe {
+                let _ = SetForegroundWindow(h);
             }
             return Ok(());
         }
@@ -2387,11 +3049,7 @@ fn open_inner(kind: Kind, anchor_right_x: i32, top_y: i32) -> Result<()> {
                 let _ = DwmFlush();
             }
         }
-        Some(None) => {
-            if guard {
-                return Ok(());
-            }
-        }
+        Some(None) => {}
     }
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -2403,7 +3061,8 @@ fn open_inner(kind: Kind, anchor_right_x: i32, top_y: i32) -> Result<()> {
         // список читаем заново, старые пометки «устройства поменялись» больше не нужны
         DEVICES_DIRTY.store(false, Ordering::Release);
         let devices = if kind == Kind::Volume { output_devices() } else { Vec::new() };
-        let (pw, ph) = panel_size(kind, devices.len());
+        let lay = ctrl_layout_for(radios(), bright().1.len());
+        let (pw, ph) = panel_size(kind, devices.len(), &lay);
         let (wx, wy, ww, wh, ax) = place(anchor_right_x, top_y, mon, s, pw, ph);
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
@@ -2426,6 +3085,7 @@ fn open_inner(kind: Kind, anchor_right_x: i32, top_y: i32) -> Result<()> {
         let st = match St::new(hwnd, kind, s, hmon, mon, (ww, wh), ax, visible, bg, devices) {
             Ok(mut st) => {
                 st.prev_fg = prev_fg;
+                st.open_at = (anchor_right_x, top_y);
                 st
             }
             Err(e) => {
@@ -2449,12 +3109,48 @@ fn open_inner(kind: Kind, anchor_right_x: i32, top_y: i32) -> Result<()> {
             crate::media::set_listener(Some(hwnd));
             start_radio_probe();
             bright_send(BCmd::Probe);
+            start_focus(false);
         }
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(hwnd));
+        crate::island::raise_over_popup();
     }
     Ok(())
+}
+
+/// Заранее (при старте оболочки) узнать, есть ли Wi-Fi и Bluetooth, какие дисплеи и включено ли
+/// фокусирование: первая же панель откроется с правильной раскладкой. Всё в фоновых потоках.
+pub fn prewarm() {
+    start_radio_probe();
+    bright_send(BCmd::Probe);
+    start_focus(false);
+}
+
+/// Закрыть панель сразу (её место занимает микшер). Возвращает (окно панели, окно до панели).
+pub(crate) fn close_now() -> Option<(HWND, HWND)> {
+    let info = STATE.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|st| (st.hwnd, st.prev_fg))));
+    if info.is_some() {
+        kill_now();
+    }
+    info
+}
+
+pub(crate) fn dismiss() {
+    let mut post = Post::default();
+    let hwnd = STATE.with(|c| {
+        let mut g = c.try_borrow_mut().ok()?;
+        let st = g.as_mut()?;
+        if unsafe { GetForegroundWindow() } == st.hwnd {
+            st.close(&mut post);
+        } else {
+            st.close_quiet(&mut post);
+        }
+        Some(st.hwnd)
+    });
+    if let Some(h) = hwnd {
+        apply(h, post);
+    }
 }
 
 /// Открыта ли панель (закрывающаяся не считается).
@@ -2484,8 +3180,8 @@ pub fn frame() {
             if lost & 2 != 0 && st.refresh_audio() {
                 post.rebuild = true;
             }
-            if lost & 4 != 0 {
-                st.refresh_bg_probes();
+            if lost & 4 != 0 && st.refresh_bg_probes() {
+                post.rebuild = true;
             }
             if lost & 8 != 0 {
                 st.refresh_media();
@@ -2570,7 +3266,7 @@ fn rebuild(hwnd: HWND) {
         return;
     };
     st.res = None;
-    let (pw, ph) = panel_size(st.kind, st.ndev());
+    let (pw, ph) = panel_size(st.kind, st.ndev(), &st.lay);
     let s = st.s;
     let wr = window_rect(hwnd);
     let m = (MARGIN * s).round() as i32;
@@ -2611,6 +3307,9 @@ fn rebuild(hwnd: HWND) {
 }
 
 fn apply(hwnd: HWND, post: Post) {
+    if post.bar_click {
+        crate::menubar::popup_closed_by_click(None);
+    }
     unsafe {
         match post.capture {
             Some(true) => {
@@ -2647,6 +3346,10 @@ fn apply(hwnd: HWND, post: Post) {
             }
             let _ = DestroyWindow(hwnd);
             drop(st);
+        }
+        if let Some((x, y, prev)) = post.mixer {
+            let _ = DwmFlush();
+            crate::mixer::open_from(x, y, prev);
         }
     }
 }
@@ -2733,32 +3436,72 @@ mod tests {
     #[test]
     fn ccenter_layout_and_place() {
         let center = |rc: D2D_RECT_F| ((rc.left + rc.right) / 2.0, (rc.top + rc.bottom) / 2.0);
-        // Звук: устройства, кнопка mute, ссылка на настройки
+        let full = ctrl_layout(true, true, 1);
+        // Звук: устройства, кнопка mute, микшер, ссылка на настройки
         let (x, y) = center(v_dev_rect(2));
-        assert_eq!(hit_test(Kind::Volume, 4, x, y), Some(Hit::Device(2)));
+        assert_eq!(hit_test(Kind::Volume, 4, &full, x, y), Some(Hit::Device(2)));
         let (x, y) = center(v_settings_rect(4));
-        assert_eq!(hit_test(Kind::Volume, 4, x, y), Some(Hit::SoundSettings));
-        assert_eq!(hit_test(Kind::Volume, 4, V_MUTE.0, V_MUTE.1), Some(Hit::Mute));
-        assert_eq!(hit_test(Kind::Volume, 4, V_SL_X0 + 5.0, V_SL_Y + 8.0), Some(Hit::VolSlider));
-        let (_, h4) = panel_size(Kind::Volume, 4);
+        assert_eq!(hit_test(Kind::Volume, 4, &full, x, y), Some(Hit::SoundSettings));
+        let (x, y) = center(v_mixer_rect(4));
+        assert_eq!(hit_test(Kind::Volume, 4, &full, x, y), Some(Hit::Mixer));
+        assert_eq!(hit_test(Kind::Volume, 4, &full, V_MUTE.0, V_MUTE.1), Some(Hit::Mute));
+        assert_eq!(hit_test(Kind::Volume, 4, &full, V_SL_X0 + 5.0, V_SL_Y + 8.0), Some(Hit::VolSlider));
+        let (_, h4) = panel_size(Kind::Volume, 4, &full);
         assert!(v_settings_rect(4).bottom < h4);
         // пустой список: высота как у одного устройства
-        assert_eq!(panel_size(Kind::Volume, 0), panel_size(Kind::Volume, 1));
-        // Центр управления
-        assert_eq!(hit_test(Kind::Control, 0, 40.0, 30.0), Some(Hit::Wifi));
-        assert_eq!(hit_test(Kind::Control, 0, 40.0, 90.0), Some(Hit::Bluetooth));
-        assert_eq!(hit_test(Kind::Control, 0, 200.0, 30.0), Some(Hit::Focus));
-        assert_eq!(hit_test(Kind::Control, 0, 100.0, C_DISP_SL.2), Some(Hit::Bright));
-        assert_eq!(hit_test(Kind::Control, 0, 100.0, C_SND_SL.2), Some(Hit::VolSlider));
-        assert_eq!(hit_test(Kind::Control, 0, C_MUTE.0, C_MUTE.1), Some(Hit::Mute));
-        assert_eq!(hit_test(Kind::Control, 0, C_BTN_X[1], C_BTN_Y), Some(Hit::Toggle));
-        for (_, rc) in zones(Kind::Control, 0) {
-            assert!(rc.right <= CW && rc.bottom <= CH, "зона за краем панели");
+        assert_eq!(panel_size(Kind::Volume, 0, &full), panel_size(Kind::Volume, 1, &full));
+        // Центр управления с обоими адаптерами: прежняя раскладка
+        assert_eq!(full.h, 340.0 + 42.0, "высота с микшером");
+        assert_eq!(hit_test(Kind::Control, 0, &full, 40.0, 30.0), Some(Hit::Wifi));
+        assert_eq!(hit_test(Kind::Control, 0, &full, 40.0, 90.0), Some(Hit::Bluetooth));
+        assert_eq!(hit_test(Kind::Control, 0, &full, 200.0, 30.0), Some(Hit::Focus));
+        assert_eq!(hit_test(Kind::Control, 0, &full, 100.0, full.disp_rows[0].1 .2), Some(Hit::Bright(0)));
+        assert_eq!(hit_test(Kind::Control, 0, &full, 100.0, full.snd_sl.2), Some(Hit::VolSlider));
+        assert_eq!(hit_test(Kind::Control, 0, &full, full.mute.0, full.mute.1), Some(Hit::Mute));
+        let (x, y) = center(full.mixer);
+        assert_eq!(hit_test(Kind::Control, 0, &full, x, y), Some(Hit::Mixer));
+        assert_eq!(hit_test(Kind::Control, 0, &full, C_BTN_X[1], full.btn_y), Some(Hit::Toggle));
+        // без адаптеров: плиток Wi-Fi и Bluetooth нет, панель ниже, фокус и ночной свет в одном ряду
+        let bare = ctrl_layout(false, false, 1);
+        assert!(bare.net.is_none() && bare.wifi.is_none() && bare.bt.is_none());
+        assert_eq!(bare.h, full.h - 52.0);
+        assert_eq!(bare.focus.top, bare.night.top);
+        assert!(zones(Kind::Control, 0, &bare).iter().all(|(h, _)| !matches!(h, Hit::Wifi | Hit::Bluetooth)));
+        assert_eq!(hit_test(Kind::Control, 0, &bare, 40.0, 30.0), Some(Hit::Focus));
+        assert_eq!(hit_test(Kind::Control, 0, &bare, 250.0, 30.0), Some(Hit::Night));
+        // только Wi-Fi: одна плитка на всю высоту левой колонки
+        let wifi = ctrl_layout(true, false, 1);
+        assert_eq!(wifi.wifi, wifi.net);
+        assert!(wifi.bt.is_none());
+        assert_eq!(hit_test(Kind::Control, 0, &wifi, 40.0, 90.0), Some(Hit::Wifi));
+        // неизвестное состояние радио считается «нет адаптера» (плитка не мигает пустой)
+        assert_eq!(ctrl_layout_for((R_UNKNOWN, R_NONE), 1), bare);
+        assert_eq!(ctrl_layout_for((R_OFF, R_ON), 1), full);
+        // два дисплея: два ползунка, панель выше на строку
+        let two = ctrl_layout(false, false, 2);
+        assert_eq!(two.disp_rows.len(), 2);
+        assert_eq!(two.h, bare.h + 46.0);
+        assert_eq!(hit_test(Kind::Control, 0, &two, 100.0, two.disp_rows[1].1 .2), Some(Hit::Bright(1)));
+        for lay in [&full, &bare, &wifi, &two] {
+            for (_, rc) in zones(Kind::Control, 0, lay) {
+                assert!(rc.right <= CW && rc.bottom <= lay.h, "зона за краем панели");
+            }
         }
+        // подписи дисплеев
+        assert_eq!(disp_label(1, 1), "Дисплей");
+        assert_eq!(disp_label(2, 2), "Дисплей 2");
+        assert_eq!(display_number("\\\\.\\DISPLAY12"), 12);
+        assert_eq!(display_number("WinDisc"), 0);
         // Календарь
-        assert_eq!(hit_test(Kind::Calendar, 0, center(K_NEXT).0, center(K_NEXT).1), Some(Hit::MonthNext));
-        assert_eq!(hit_test(Kind::Calendar, 0, 40.0, 30.0), Some(Hit::Today));
+        assert_eq!(hit_test(Kind::Calendar, 0, &full, center(K_NEXT).0, center(K_NEXT).1), Some(Hit::MonthNext));
+        assert_eq!(hit_test(Kind::Calendar, 0, &full, 40.0, 30.0), Some(Hit::Today));
         assert!(KH > K_GRID_Y + 6.0 * K_CELL_H);
+        // индексы попаданий не пересекаются
+        let mut seen = std::collections::HashSet::new();
+        let all = [Hit::Mute, Hit::VolSlider, Hit::SoundSettings, Hit::Wifi, Hit::Bluetooth, Hit::Focus, Hit::Night, Hit::Prev, Hit::Toggle, Hit::Next, Hit::MonthPrev, Hit::MonthNext, Hit::Today, Hit::Mixer];
+        for h in all.into_iter().chain((0..MAX_DISP).map(Hit::Bright)).chain((0..MAX_DEV).map(Hit::Device)) {
+            assert!(h.idx() < N_HIT && seen.insert(h.idx()), "индекс {h:?}");
+        }
 
         // место: правый край у якоря, верх на 6 px ниже строки, не за краем монитора
         let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
@@ -2768,10 +3511,123 @@ mod tests {
         assert!(ax > 6.0 && ax < (ww - 6) as f32);
         let (wx, _, ww, _, _) = place(1919, 30, mon, 1.5, 300.0, 200.0);
         assert_eq!(wx + ww - 9, 1920 - 9);
+        // второй монитор человека: справа и выше (Y отрицательный)
+        let mon2 = RECT { left: 1360, top: -105, right: 2640, bottom: 919 };
+        let (wx, wy, ww, _, _) = place(2600, -105 + 32, mon2, 1.0, 300.0, 200.0);
+        assert_eq!((wx + ww - 6, wy + 6), (2600, -105 + 32 + 6));
         // второй монитор слева
-        let mon2 = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
-        let (wx, _, _, _, _) = place(-1900, 30, mon2, 1.0, 300.0, 200.0);
+        let mon3 = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        let (wx, _, _, _, _) = place(-1900, 30, mon3, 1.0, 300.0, 200.0);
         assert_eq!(wx + 6, -1920 + 6);
+    }
+
+    #[test]
+    fn ccenter_wheel_accumulates() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        // обычное колесо: щелчок = 2 шага
+        let mut w = WheelAcc::new();
+        assert_eq!(w.feed(120, 2, ms(0)), 2);
+        assert_eq!(w.feed(-120, 2, ms(10)), -2);
+        // точное колесо: четыре дельты по 30 дают те же 2 шага, без потерь и без лишнего
+        let mut w = WheelAcc::new();
+        let sum: i32 = (0..4).map(|i| w.feed(30, 2, ms(i * 8))).sum();
+        assert_eq!(sum, 2);
+        // мелочь копится: 15 x 8 = 120 = 2 шага
+        let mut w = WheelAcc::new();
+        let sum: i32 = (0..8).map(|i| w.feed(15, 2, ms(i * 8))).sum();
+        assert_eq!(sum, 2);
+        // смена направления сбрасывает остаток
+        let mut w = WheelAcc::new();
+        assert_eq!(w.feed(50, 2, ms(0)), 0);
+        assert_eq!(w.feed(-50, 2, ms(5)), 0);
+        assert_eq!(w.feed(-10, 2, ms(10)), -1);
+        // пауза больше 400 мс тоже
+        let mut w = WheelAcc::new();
+        assert_eq!(w.feed(50, 2, ms(0)), 0);
+        assert_eq!(w.feed(20, 2, ms(1000)), 0);
+        // быстрая прокрутка: 20 щелчков подряд = 40 шагов (ничего не откатывается)
+        let mut w = WheelAcc::new();
+        let sum: i32 = (0..20).map(|i| w.feed(120, 2, ms(i * 5))).sum();
+        assert_eq!(sum, 40);
+        assert_eq!(w.feed(0, 2, ms(200)), 0);
+        // яркость: 5 шагов (процентов) на щелчок
+        let mut w = WheelAcc::new();
+        assert_eq!(w.feed(240, 5, ms(0)), 10);
+    }
+
+    #[test]
+    fn ccenter_volume_echo_filter() {
+        // своё эхо (наш контекст) пропускается, чужие изменения применяются
+        assert!(!accept_notify(&AQUA_CTX));
+        assert!(accept_notify(&GUID::zeroed()));
+        assert!(accept_notify(&GUID::from_u128(0x1234)));
+        assert_eq!(decode_level(encode_level(0.37, true)), (0.37, true));
+        assert_eq!(decode_level(encode_level(1.5, false)), (1.0, false));
+    }
+
+    /// Блобы как в реестре Windows 11 (из живого ПК), только преобразование, реестр не трогаем.
+    #[test]
+    fn ccenter_night_light_blob() {
+        let hex = |s: &str| (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect::<Vec<u8>>();
+        let on = hex("434201000A0201002A06A2DBFBD6062A2B0E15434201001000D00A02C614E7DECDE4FFA1D9EE0100000000");
+        assert_eq!(nl_is_on(&on), Some(true));
+        let p = nl_parse(&on).unwrap();
+        assert_eq!(p.inner.len(), 0x15);
+        let stamp = p.stamp;
+        assert!(stamp > 1_700_000_000 && stamp < 2_000_000_000, "время {stamp}");
+        // выключить: убрали 10 00, длина 0x13, время выросло
+        let off = nl_set_blob(&on, false, 0).unwrap();
+        assert_eq!(nl_is_on(&off), Some(false));
+        assert_eq!(off.len(), on.len() - 2);
+        assert_eq!(off[18], 0x13);
+        assert_eq!(&off[19..25], &[0x43, 0x42, 0x01, 0x00, 0xD0, 0x0A]);
+        assert_eq!(nl_parse(&off).unwrap().stamp, stamp + 1);
+        // хвост и прочие поля не тронуты
+        assert_eq!(&off[off.len() - 5..], &on[on.len() - 5..]);
+        assert_eq!(&off[..10], &on[..10]);
+        // включить обратно: тот же блоб, кроме времени
+        let back = nl_set_blob(&off, true, 0).unwrap();
+        assert_eq!(nl_is_on(&back), Some(true));
+        assert_eq!(back.len(), on.len());
+        assert_eq!(&back[15..], &on[15..]);
+        assert_eq!(nl_parse(&back).unwrap().stamp, stamp + 2);
+        // время «сейчас» больше старого: берём его (тут varint может стать длиннее)
+        let now = 4_000_000_000u64;
+        let late = nl_set_blob(&off, true, now).unwrap();
+        assert_eq!(nl_parse(&late).unwrap().stamp, now);
+        assert_eq!(nl_is_on(&late), Some(true));
+        // повторное выключение выключенного ничего не ломает
+        let off2 = nl_set_blob(&off, false, 0).unwrap();
+        assert_eq!(nl_is_on(&off2), Some(false));
+        assert_eq!(off2.len(), off.len());
+        // чужой или битый блоб не трогаем
+        assert!(nl_is_on(&[1, 2, 3]).is_none());
+        assert!(nl_set_blob(&on[..20], true, 0).is_none());
+        let mut bad = on.clone();
+        bad[19] = 0x00;
+        assert!(nl_is_on(&bad).is_none());
+        // varint туда и обратно
+        for v in [0u64, 1, 127, 128, 300, 1_793_000_000, u32::MAX as u64 * 3] {
+            let mut b = Vec::new();
+            put_varint(&mut b, v);
+            let mut i = 0;
+            assert_eq!(read_varint(&b, &mut i), Some(v));
+            assert_eq!(i, b.len());
+        }
+    }
+
+    /// Только чтение: поддерживается ли FocusSessionManager на этом ПК, ночной свет из реестра.
+    #[test]
+    fn ccenter_focus_and_night_probe() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let sup = windows::UI::Shell::FocusSessionManager::IsSupported();
+        let st = focus_probe(false);
+        crate::log(&format!("ccenter тест: FocusSessionManager.IsSupported={sup:?}, состояние {st}, ночной свет {:?}", night_state()));
+        println!("FocusSessionManager.IsSupported={sup:?} state={st} night={:?}", night_state());
+        assert!(st != F_UNKNOWN);
     }
 
     #[test]
@@ -2853,7 +3709,8 @@ mod tests {
         crate::media::Cover { gen: 7, w: side, h: side, pixels: px }
     }
 
-    /// Три панели в скрытое окно, PNG в папку проекта. Громкость и устройства только читаются.
+    /// Панели в скрытое окно, PNG в папку проекта. Громкость, устройства, радио, яркость, ночной свет
+    /// только читаются. Второй вид центра управления: как на ноутбуке (адаптеры и два дисплея).
     #[test]
     fn ccenter_preview_png() {
         unsafe {
@@ -2864,30 +3721,51 @@ mod tests {
             let (mon, _) = monitor_info(hmon);
             let s = 1.25;
             let dir = env!("CARGO_MANIFEST_DIR");
-            // фон и состояние радио/яркости как есть на этом ПК (только чтение)
+            // состояние радио/яркости/фокусирования как есть на этом ПК (только чтение)
             let (wifi, bt) = probe_radios();
-            RADIOS.store(wifi | (bt << 8), Ordering::Release);
-            let (ddc, cur) = probe_ddc();
-            let ddc_n = ddc.len();
-            if !ddc.is_empty() {
-                let arr: Vec<PHYSICAL_MONITOR> = ddc.iter().map(|d| d.mon).collect();
-                let _ = DestroyPhysicalMonitors(&arr);
-            }
-            let wmi = wmi_connect().map(|(_, c)| c);
-            let bstate = if ddc_n > 0 || wmi.is_some() { B_OK } else { B_NONE };
-            BRIGHT.store((bstate << 8) | cur.or(wmi).unwrap_or(0).min(100), Ordering::Release);
-            crate::log(&format!("ccenter тест: радио wifi={wifi} bt={bt}, DDC мониторов {ddc_n}, WMI {:?}", wmi));
+            let (mut targets, disps, total) = probe_displays();
+            let ndisp = disps.len();
+            free_targets(&mut targets);
+            let focus = focus_probe(false);
+            crate::log(&format!("ccenter тест: радио wifi={wifi} bt={bt}, дисплеев с яркостью {ndisp} {disps:?} из {total}, фокус {focus}, ночной свет {:?}", night_state()));
             let devices = output_devices();
             let vol = volume();
             crate::log(&format!("ccenter тест: устройств вывода {}, громкость {:?}", devices.len(), vol));
 
-            for (kind, name) in [(Kind::Volume, "preview_cc_volume.png"), (Kind::Control, "preview_cc_control.png"), (Kind::Calendar, "preview_cc_calendar.png")] {
+            let real = || {
+                RADIOS.store(wifi | (bt << 8), Ordering::Release);
+                BRIGHT.store(if ndisp > 0 { B_OK } else { B_NONE }, Ordering::Release);
+                *DISPS.lock().unwrap() = disps.clone();
+                MON_COUNT.store(total, Ordering::Release);
+                FOCUS.store(focus, Ordering::Release);
+            };
+            let laptop = || {
+                RADIOS.store(R_ON | (R_OFF << 8), Ordering::Release);
+                BRIGHT.store(B_OK, Ordering::Release);
+                *DISPS.lock().unwrap() = vec![Disp { num: 1, value: 72 }, Disp { num: 2, value: 35 }];
+                MON_COUNT.store(2, Ordering::Release);
+                FOCUS.store(F_ON, Ordering::Release);
+            };
+            let cases: [(Kind, &str, bool); 4] = [
+                (Kind::Volume, "preview_cc_volume.png", false),
+                (Kind::Control, "preview_cc_control.png", false),
+                (Kind::Control, "preview_cc_control_laptop.png", true),
+                (Kind::Calendar, "preview_cc_calendar.png", false),
+            ];
+            for (kind, name, lap) in cases {
+                if lap {
+                    laptop();
+                } else {
+                    real();
+                }
                 let devs = if kind == Kind::Volume { devices.clone() } else { Vec::new() };
-                let (pw, ph) = panel_size(kind, devs.len());
+                let lay = ctrl_layout_for(radios(), bright().1.len());
+                let (pw, ph) = panel_size(kind, devs.len(), &lay);
                 let (wx, wy, ww, wh, ax) = place(mon.right - 200, mon.top + 30, mon, s, pw, ph);
                 let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP, CLASS, w!("AquaShell CC Test"), WS_POPUP, wx, wy, ww, wh, None, None, Some(hinst), None).expect("окно");
                 assert!(!IsWindowVisible(hwnd).as_bool());
                 let mut st = St::new(hwnd, kind, s, hmon, mon, (ww, wh), ax, true, Bg::Wallpaper, devs).expect("состояние");
+                assert_eq!((st.pw, st.ph), (pw, ph));
                 st.op.snap(1.0);
                 st.sc.snap(1.0);
                 match kind {
@@ -2908,9 +3786,15 @@ mod tests {
                             ..Default::default()
                         });
                         st.sync_cover();
-                        // ручка громкости в состоянии «тянут»: видна стеклянная линза
-                        st.press[Hit::VolSlider.idx()].snap(1.0);
-                        st.hov[Hit::VolSlider.idx()].snap(1.0);
+                        if lap {
+                            st.night = Some(true);
+                            st.night_k.snap(1.0);
+                            st.hov[Hit::Mixer.idx()].snap(1.0);
+                        } else {
+                            // ручка громкости в состоянии «тянут»: видна стеклянная линза
+                            st.press[Hit::VolSlider.idx()].snap(1.0);
+                            st.hov[Hit::VolSlider.idx()].snap(1.0);
+                        }
                     }
                     Kind::Calendar => {
                         st.hov[Hit::MonthNext.idx()].snap(1.0);
@@ -2943,6 +3827,7 @@ mod tests {
                 drop(st);
                 let _ = DestroyWindow(hwnd);
             }
+            real();
         }
     }
 }

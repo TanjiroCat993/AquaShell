@@ -10,7 +10,6 @@ use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Threading::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Приложение, у которого сейчас открыт звуковой поток.
@@ -216,15 +215,6 @@ pub fn detect(last_exe: Option<&str>) -> Option<Found> {
         }
     }
     None
-}
-
-/// Медиаклавиша (плей/пауза, вперёд, назад): браузеры и плееры ловят её сами.
-pub fn media_key(vk: VIRTUAL_KEY) {
-    let down = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: KEYBD_EVENT_FLAGS(0), time: 0, dwExtraInfo: 0 } } };
-    let up = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: KEYEVENTF_KEYUP, time: 0, dwExtraInfo: 0 } } };
-    unsafe {
-        SendInput(&[down, up], std::mem::size_of::<INPUT>() as i32);
-    }
 }
 
 #[cfg(test)]

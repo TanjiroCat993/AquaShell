@@ -1,8 +1,10 @@
-//! Превью окон над значком дока (как в macOS и MyDockFinder): стеклянная панель, в ней живые миниатюры
-//! окон программы через DWM (DwmRegisterThumbnail), под каждой заголовок. Наведение: скруглённая рамка
-//! и кнопка закрытия; клик: окно на передний план; средняя кнопка или крестик: WM_CLOSE.
+//! Превью окон над значком дока (как в macOS и MyDockFinder): стеклянная панель (DockGlass, жидкая при
+//! наведении, как у дока), в ней живые миниатюры окон программы через DWM (DwmRegisterThumbnail) со
+//! скруглёнными углами, под каждой заголовок. Наведение на карточку: стеклянная плитка и кнопки справа
+//! сверху: «закрепить» (булавка, pins.rs) и «закрыть» (WM_CLOSE; у закреплённых окон её нет).
+//! Клик: окно на передний план; средняя кнопка: закрыть (кроме закреплённых).
 //!
-//! Устройство как у menu.rs: одно окно WS_POPUP + DirectComposition, состояние в thread_local,
+//! Устройство как у menu.rs: окно WS_POPUP + DirectComposition, состояние в thread_local,
 //! действия, которые синхронно шлют сообщения (показ окна, активация чужого окна), делаются после
 //! освобождения RefCell. Кадры рисует главный цикл (wants_frames / frame), в покое ноль кадров.
 //!
@@ -10,9 +12,18 @@
 //! ограничены регионом окна и WM_NCHITTEST (вне панели HTTRANSPARENT: мышь уходит доку, он в том же потоке).
 //! Окно живёт между показами (спрятано), чтобы не создавать D3D-устройство на каждое наведение.
 //!
-//! Миниатюры DWM рисуются поверх или под содержимым DirectComposition (порядок не документирован).
-//! Чтобы работало в обоих случаях, под живой миниатюрой в нашем буфере прозрачная дыра,
-//! а всё, что должно быть видно поверх (крестик, рамка, текст), лежит вне прямоугольника миниатюры.
+//! Скругление миниатюр. Проверено (тест probe_thumb_layering, WGC-снимок окна): миниатюра DWM рисуется
+//! ПОВЕРХ всего содержимого DirectComposition своего окна (и верхней, и нижней цели), поэтому срезать ей
+//! углы в том же окне нельзя. Решение: второе окно «верх» (AquaShellPreviewTop) того же размера, владелец
+//! которого основное окно (значит, всегда над ним), без ввода (HTTRANSPARENT, мышь уходит основному окну
+//! того же потока). Основное окно после отрисовки копирует свой кадр в текстуру; верхнее рисует эту
+//! текстуру только в уголках прямоугольника миниатюры (прямоугольник минус скруглённый, со сглаживанием):
+//! уголки закрыты тем же стеклом, что под ними, пиксель в пиксель. Там же, поверх миниатюр, кнопки.
+//! Под миниатюрой в основном окне больше нет прозрачной дыры (раньше была на случай «DWM под нами»):
+//! прозрачные части чужого окна (своя тень и рамка Telegram, скругления) показывают непрозрачное стекло
+//! панели, а не экран за ней, где виднелось само окно («двойное окно»). Источник миниатюры обрезается
+//! по видимой рамке DWMWA_EXTENDED_FRAME_BOUNDS (без невидимых рамок изменения размера), с учётом
+//! развёрнутых окон и программ без поддержки DPI.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -22,6 +33,7 @@ use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -37,6 +49,8 @@ use crate::dockglass::{Backdrop, DockGlass, DockParams, WM_APP_BACKDROP};
 use crate::gfx::{color, rect, Gfx};
 
 const CLASS: PCWSTR = w!("AquaShellPreview");
+/// верхнее окно: уголки миниатюр и кнопки поверх них
+const TOP_CLASS: PCWSTR = w!("AquaShellPreviewTop");
 /// внутреннее: закрыть сразу (после паники в обработчике)
 const WM_PREVIEW_KILL: u32 = 0x8000 + 0x3F2;
 const WM_MOUSELEAVE_: u32 = 0x02A3;
@@ -58,8 +72,16 @@ const TITLE_GAP: f32 = 5.0;
 const TITLE_H: f32 = 18.0;
 const TITLE_PX: f32 = 12.0;
 const RADIUS: f32 = 18.0;
-const CARD_R: f32 = 11.0;
-const CLOSE_D: f32 = 16.0;
+/// скругление карточки (плитки наведения): радиус миниатюры плюс отступ, чтобы углы шли параллельно
+const CARD_R: f32 = 15.0;
+/// скругление самой картинки окна (как окна macOS)
+const THUMB_R: f32 = 10.0;
+/// кнопки «закрыть» и «закрепить» справа сверху на миниатюре
+const BTN_D: f32 = 20.0;
+const BTN_M: f32 = 6.0;
+const BTN_GAP: f32 = 5.0;
+/// значок булавки у заголовка закреплённого окна
+const BADGE_W: f32 = 14.0;
 /// запас окна под тень стекла
 const SHADOW: f32 = 26.0;
 /// отступ панели от края монитора
@@ -81,6 +103,8 @@ pub struct Config {
     /// ширина миниатюры, логические px
     pub size: f32,
     pub delay_ms: u32,
+    /// жидкое стекло при наведении (общий ключ дока dock_liquid)
+    pub liquid: bool,
 }
 
 fn parse_config(get: &dyn Fn(&str) -> Option<String>) -> Config {
@@ -89,6 +113,7 @@ fn parse_config(get: &dyn Fn(&str) -> Option<String>) -> Config {
         enabled: get("dock_preview").map(|v| v.trim() != "0").unwrap_or(true),
         size: num("dock_preview_size", 220.0).clamp(120.0, 360.0),
         delay_ms: num("dock_preview_delay_ms", 350.0).clamp(0.0, 3000.0) as u32,
+        liquid: get("dock_liquid").map(|v| v.trim() != "0").unwrap_or(true),
     }
 }
 
@@ -107,6 +132,9 @@ thread_local! {
     static CONFIG: Cell<Option<Config>> = const { Cell::new(None) };
     static STATE: RefCell<Option<Pv>> = const { RefCell::new(None) };
     static CLASS_OK: Cell<bool> = const { Cell::new(false) };
+    static TOP_CLASS_OK: Cell<bool> = const { Cell::new(false) };
+    /// верхнее окно текущего превью (для показа и скрытия вне заимствования состояния), 0: нет
+    static TOP_HWND: Cell<isize> = const { Cell::new(0) };
     /// панель в экранных координатах, пока видна (для contains_cursor без заимствования состояния)
     static PANEL_SCREEN: Cell<Option<RECT>> = const { Cell::new(None) };
     static SHOWN: Cell<bool> = const { Cell::new(false) };
@@ -178,8 +206,27 @@ pub struct CardLay {
     pub thumb: R,
     /// строка заголовка
     pub title: R,
-    /// кнопка закрытия (правый край строки заголовка)
+    /// кнопка закрытия (справа сверху на миниатюре)
     pub close: R,
+    /// кнопка «закрепить» (слева от закрытия)
+    pub pin: R,
+}
+
+/// Часть карточки под курсором.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Body,
+    Close,
+    Pin,
+}
+
+/// Кнопки справа сверху на миниатюре: (закрыть, закрепить).
+fn buttons_for(thumb: R, s: f32) -> (R, R) {
+    let d = BTN_D * s;
+    let m = BTN_M * s;
+    let close = R::new(thumb.r - m - d, thumb.t + m, thumb.r - m, thumb.t + m + d);
+    let pin = close.offset(-(d + BTN_GAP * s), 0.0);
+    (close, pin)
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -247,10 +294,8 @@ pub fn layout(aspects: &[f32], thumb_w: f32, s: f32, max_w: f32, max_h: f32) -> 
             let ty = bt + (bh - th2) / 2.0;
             let thumb = R::new(tx, ty, tx + tw2, ty + th2);
             let title = R::new(l + cp, y + cp + box_h + tg, l + card_w - cp, y + cp + box_h + tg + th);
-            let d = CLOSE_D * s;
-            let cy = (title.t + title.b) / 2.0;
-            let close = R::new(title.r - d, cy - d / 2.0, title.r, cy + d / 2.0);
-            cards.push(CardLay { card, thumb, title, close });
+            let (close, pin) = buttons_for(thumb, s);
+            cards.push(CardLay { card, thumb, title, close, pin });
         }
         y += card_h + gap;
     }
@@ -282,6 +327,8 @@ struct Card {
     src: Option<RECT>,
     /// значок программы (для свёрнутых: виден, если у DWM нет кадра)
     icon: Option<ID2D1Bitmap1>,
+    /// закреплено (pins.rs): нет крестика, средняя кнопка не закрывает, у заголовка булавка
+    pinned: bool,
     /// раскладка карточки из последнего пересчёта, где она была живой (координаты панели)
     cl: CardLay,
     /// появление / схлопывание 0..1
@@ -329,6 +376,78 @@ struct Post {
     destroy: bool,
 }
 
+/// Верхнее окно: уголки миниатюр (копия кадра основного окна) и кнопки поверх миниатюр. Без ввода.
+struct Top {
+    hwnd: HWND,
+    g: Gfx,
+    /// копия последнего кадра основного окна (тот же D3D-девайс потока)
+    snap: ID3D11Texture2D,
+    snap_brush: ID2D1BitmapBrush1,
+    brush: ID2D1SolidColorBrush,
+    icon_fmt: IDWriteTextFormat,
+    /// в прошлом кадре что-то нарисовали (пустой кадр не повторяем)
+    drawn: bool,
+}
+
+/// Шрифт со значками Windows 11 (на Windows 10 тот же набор в Segoe MDL2 Assets).
+fn icon_font(dw: &IDWriteFactory) -> PCWSTR {
+    unsafe {
+        let mut coll = None;
+        if dw.GetSystemFontCollection(&mut coll, false).is_ok() {
+            if let Some(c) = coll {
+                let (mut idx, mut exists) = (0u32, windows::core::BOOL(0));
+                if c.FindFamilyName(w!("Segoe Fluent Icons"), &mut idx, &mut exists).is_ok() && exists.as_bool() {
+                    return w!("Segoe Fluent Icons");
+                }
+            }
+        }
+    }
+    w!("Segoe MDL2 Assets")
+}
+
+fn icon_format(dw: &IDWriteFactory, size: f32) -> Result<IDWriteTextFormat> {
+    unsafe {
+        let f = dw.CreateTextFormat(icon_font(dw), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("ru-ru"))?;
+        f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+        Ok(f)
+    }
+}
+
+/// Булавка: контур (не закреплено) и залитая (закреплено), Segoe Fluent Icons / MDL2.
+const GLYPH_PIN: &str = "\u{E718}";
+const GLYPH_PINNED: &str = "\u{E840}";
+
+impl Top {
+    fn new(hwnd: HWND, main: &Gfx, s: f32) -> Result<Top> {
+        let g = Gfx::new(hwnd, main.w, main.h)?;
+        unsafe {
+            let mut td = D3D11_TEXTURE2D_DESC::default();
+            main.backbuf.GetDesc(&mut td);
+            let sd = D3D11_TEXTURE2D_DESC { Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, CPUAccessFlags: 0, MiscFlags: 0, ..td };
+            let mut snap = None;
+            g.d3d.CreateTexture2D(&sd, None, Some(&mut snap))?;
+            let snap = snap.ok_or_else(|| windows::core::Error::from(E_POINTER))?;
+            let surface: windows::Win32::Graphics::Dxgi::IDXGISurface = windows::core::Interface::cast(&snap)?;
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let bmp = g.d2d.CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
+            // пиксель копии ложится ровно на тот же пиксель окна (окна одного размера и места)
+            let bprops = D2D1_BITMAP_BRUSH_PROPERTIES1 { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR };
+            let snap_brush: ID2D1BitmapBrush1 = g.d2d.CreateBitmapBrush(&bmp, Some(&bprops), None)?;
+            let brush = g.d2d.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 1.0), None)?;
+            let icon_fmt = icon_format(&g.dwrite, 10.5 * s)?;
+            Ok(Top { hwnd, g, snap, snap_brush, brush, icon_fmt, drawn: true })
+        }
+    }
+}
+
 struct Pv {
     hwnd: HWND,
     hmon: isize,
@@ -343,6 +462,10 @@ struct Pv {
     backdrop: Option<Backdrop>,
     brush: ID2D1SolidColorBrush,
     title_fmt: IDWriteTextFormat,
+    /// значок булавки у заголовка
+    badge_fmt: IDWriteTextFormat,
+    /// верхнее окно (уголки миниатюр, кнопки); None: не создалось, рисуем без скругления миниатюр
+    top: Option<Top>,
     cards: Vec<Card>,
     lay: Lay,
     /// панель (координаты окна): центр по x, низ, ширина, высота
@@ -354,14 +477,16 @@ struct Pv {
     dy: Spring,
     /// плавная смена содержимого при переезде на другой значок
     content: Spring,
+    /// жидкое стекло: 0 матовое (покой), 1 при наведении на панель (как у дока)
+    liquid: Spring,
     /// логически показана (между show и hide)
     shown: bool,
     /// окно на экране (до конца анимации скрытия)
     window_on: bool,
     anchor: (i32, i32),
     hover: Option<isize>,
-    hover_close: bool,
-    pressed: Option<(isize, bool)>,
+    hover_part: Part,
+    pressed: Option<(isize, Part)>,
     mouse: Option<(f32, f32)>,
     tracking: bool,
     away_since: Option<Instant>,
@@ -410,6 +535,67 @@ fn register_class(hinst: HINSTANCE) -> bool {
     }
     CLASS_OK.with(|c| c.set(true));
     true
+}
+
+/// Верхнее окно без ввода: мышь проходит к основному окну превью (тот же поток), активации нет.
+extern "system" fn top_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let r = std::panic::catch_unwind(|| match msg {
+        WM_NCHITTEST => Some(LRESULT(HTTRANSPARENT as isize)),
+        WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
+        WM_ERASEBKGND => Some(LRESULT(1)),
+        _ => None,
+    });
+    match r {
+        Ok(Some(v)) => v,
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+fn register_top_class(hinst: HINSTANCE) -> bool {
+    if TOP_CLASS_OK.with(|c| c.get()) {
+        return true;
+    }
+    unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(top_wndproc),
+            hInstance: hinst,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: TOP_CLASS,
+            ..Default::default()
+        };
+        if RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+            crate::log("превью: RegisterClassExW (верхнее окно) не удался");
+            return false;
+        }
+    }
+    TOP_CLASS_OK.with(|c| c.set(true));
+    true
+}
+
+/// Верхнее окно поверх основного: тот же прямоугольник, владелец = основное (всегда над ним).
+fn create_top(hinst: HINSTANCE, owner: HWND, win: RECT, ex_extra: WINDOW_EX_STYLE) -> Option<HWND> {
+    if !register_top_class(hinst) {
+        return None;
+    }
+    unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | ex_extra,
+            TOP_CLASS,
+            w!("AquaShell Preview Top"),
+            WS_POPUP,
+            win.left,
+            win.top,
+            win.right - win.left,
+            win.bottom - win.top,
+            Some(owner),
+            None,
+            Some(hinst),
+            None,
+        )
+        .map_err(|e| crate::log(&format!("превью: верхнее окно не создалось: {e}")))
+        .ok()
+    }
 }
 
 fn monitor_info(hmon: HMONITOR) -> (RECT, f32) {
@@ -478,15 +664,50 @@ fn visible_part(h: HWND, sz: SIZE) -> Option<RECT> {
     crop_rect(wr, fb, sz)
 }
 
-/// Чистая часть visible_part: fb внутри wr, рамки не толще 40 px, размер окна совпадает с источником DWM.
+/// Чистая часть visible_part: fb внутри wr, рамки не толще 40 px. Источник DWM бывает трёх размеров:
+/// как окно (режем невидимые рамки), как видимая рамка (развёрнутые окна: DWM уже отрезал, не трогаем),
+/// как окно в другом масштабе (программа без поддержки DPI: рамки пересчитываем в масштаб источника).
 fn crop_rect(wr: RECT, fb: RECT, sz: SIZE) -> Option<RECT> {
     let r = RECT { left: fb.left - wr.left, top: fb.top - wr.top, right: fb.right - wr.left, bottom: fb.bottom - wr.top };
     let (ww, wh) = (wr.right - wr.left, wr.bottom - wr.top);
+    let (fw, fh) = (fb.right - fb.left, fb.bottom - fb.top);
+    if ww <= 0 || wh <= 0 || sz.cx <= 0 || sz.cy <= 0 {
+        return None;
+    }
     let sane = r.left >= 0 && r.top >= 0 && r.right <= ww && r.bottom <= wh && r.left <= 40 && r.top <= 40 && ww - r.right <= 40 && wh - r.bottom <= 40;
-    let same = (ww - sz.cx).abs() <= 2 && (wh - sz.cy).abs() <= 2;
-    let real = r.right - r.left >= 32 && r.bottom - r.top >= 32;
     let changed = r.left != 0 || r.top != 0 || r.right != ww || r.bottom != wh;
-    (sane && same && real && changed).then_some(r)
+    if !sane || !changed {
+        return None;
+    }
+    // источник уже без рамок
+    if (fw - sz.cx).abs() <= 2 && (fh - sz.cy).abs() <= 2 {
+        return None;
+    }
+    let same = (ww - sz.cx).abs() <= 2 && (wh - sz.cy).abs() <= 2;
+    let out = if same {
+        r
+    } else {
+        let (kx, ky) = (sz.cx as f32 / ww as f32, sz.cy as f32 / wh as f32);
+        if !(0.4..=3.0).contains(&kx) || (kx - ky).abs() > 0.02 {
+            return None;
+        }
+        let sc = |v: i32, k: f32| (v as f32 * k).round() as i32;
+        RECT { left: sc(r.left, kx), top: sc(r.top, ky), right: sc(r.right, kx).min(sz.cx), bottom: sc(r.bottom, ky).min(sz.cy) }
+    };
+    (out.right - out.left >= 32 && out.bottom - out.top >= 32).then_some(out)
+}
+
+/// Уголки прямоугольника: сам прямоугольник минус скруглённый с радиусом rad (сглаженная дуга при заливке).
+fn corner_geometry(f: &ID2D1Factory1, r: D2D_RECT_F, rad: f32) -> Option<ID2D1PathGeometry1> {
+    unsafe {
+        let outer = f.CreateRectangleGeometry(&r).ok()?;
+        let inner = f.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect: r, radiusX: rad, radiusY: rad }).ok()?;
+        let path = f.CreatePathGeometry().ok()?;
+        let sink = path.Open().ok()?;
+        outer.CombineWithGeometry(&inner, D2D1_COMBINE_MODE_EXCLUDE, None, D2D1_DEFAULT_FLATTENING_TOLERANCE, &sink).ok()?;
+        sink.Close().ok()?;
+        Some(path)
+    }
 }
 
 fn round_rect(r: R) -> RECT {
@@ -503,9 +724,27 @@ fn retune(sp: &Spring, response: f32, damping: f32, target: f32) -> Spring {
 
 impl Pv {
     #[allow(clippy::too_many_arguments)]
-    fn new(hwnd: HWND, hmon: isize, mon: RECT, win: RECT, s: f32, cfg: Config, visible_mode: bool, test: bool) -> Result<Pv> {
+    fn new(hwnd: HWND, top_hwnd: Option<HWND>, hmon: isize, mon: RECT, win: RECT, s: f32, cfg: Config, visible_mode: bool, test: bool) -> Result<Pv> {
         let (w, h) = ((win.right - win.left) as u32, (win.bottom - win.top) as u32);
         let g = Gfx::new(hwnd, w, h)?;
+        let top = top_hwnd.and_then(|th| match Top::new(th, &g, s) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                crate::log(&format!("превью: верхнее окно без графики, миниатюры без скругления: {e}"));
+                unsafe {
+                    let _ = DestroyWindow(th);
+                }
+                None
+            }
+        });
+        if let Some(t) = &top {
+            if !visible_mode && !test {
+                // как и основное окно: не попадать в захват фона стекла (иначе уголки отразятся в стекле)
+                unsafe {
+                    let _ = SetWindowDisplayAffinity(t.hwnd, WDA_EXCLUDEFROMCAPTURE);
+                }
+            }
+        }
         let glass = match DockGlass::new(&g) {
             Ok(gl) => Some(gl),
             Err(e) => {
@@ -525,6 +764,7 @@ impl Pv {
         }
         let brush = unsafe { g.d2d.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 1.0), None)? };
         let title_fmt = text_format(&g.dwrite, TITLE_PX * s)?;
+        let badge_fmt = icon_format(&g.dwrite, 10.0 * s)?;
         let now = Instant::now();
         Ok(Pv {
             hwnd,
@@ -539,6 +779,8 @@ impl Pv {
             backdrop,
             brush,
             title_fmt,
+            badge_fmt,
+            top,
             cards: Vec::new(),
             lay: Lay::default(),
             px: Spring::apple(0.0, 0.32, 0.86),
@@ -548,11 +790,12 @@ impl Pv {
             op: Spring::unit(0.0, 0.18, 1.0),
             dy: Spring::apple(0.0, 0.30, 0.72),
             content: Spring::unit(1.0, 0.20, 1.0),
+            liquid: Spring::unit(0.0, 0.35, 1.0),
             shown: false,
             window_on: false,
             anchor: (0, 0),
             hover: None,
-            hover_close: false,
+            hover_part: Part::Body,
             pressed: None,
             mouse: None,
             tracking: false,
@@ -579,6 +822,7 @@ impl Pv {
             || !self.op.settled()
             || !self.dy.settled()
             || !self.content.settled()
+            || !self.liquid.settled()
             || self.cards.iter().any(|c| !c.settled())
     }
 
@@ -651,6 +895,7 @@ impl Pv {
             aspect,
             src,
             icon,
+            pinned: !self.test && crate::pins::is_pinned(hwnd),
             cl: CardLay::default(),
             k: Spring::unit(0.0, 0.26, 0.9),
             x: Spring::apple(0.0, 0.30, 0.88),
@@ -725,7 +970,10 @@ impl Pv {
             let r = r.offset(ox, oy);
             R::new(cx + (r.l - cx) * k, cy + (r.t - cy) * k, cx + (r.r - cx) * k, cy + (r.b - cy) * k)
         };
-        CardLay { card: card.shrink(k), thumb: sh(c.cl.thumb), title: sh(c.cl.title), close: sh(c.cl.close) }
+        let thumb = sh(c.cl.thumb);
+        // кнопки не сжимаются вместе с карточкой, а держатся за её угол
+        let (close, pin) = buttons_for(thumb, self.s);
+        CardLay { card: card.shrink(k), thumb, title: sh(c.cl.title), close, pin }
     }
 
     /// Непрозрачность карточки (панель, смена содержимого, схлопывание, нажатый крестик).
@@ -738,34 +986,42 @@ impl Pv {
         }
     }
 
-    /// Карточка под точкой (координаты окна): (окно, над крестиком).
-    fn hit(&self, x: f32, y: f32) -> Option<(isize, bool)> {
+    /// Карточка под точкой (координаты окна): (окно, часть). Крестика у закреплённых нет: там тело.
+    fn hit(&self, x: f32, y: f32) -> Option<(isize, Part)> {
         if !self.shown || !self.panel().contains(x, y) {
             return None;
         }
         let s = self.s;
+        let e = 2.0 * s;
+        let near = |b: R| R::new(b.l - e, b.t - e, b.r + e, b.b + e).contains(x, y);
         for c in self.cards.iter().filter(|c| !c.removing && c.k.value > 0.5) {
             let r = self.card_now(c);
             if r.card.contains(x, y) {
-                let cb = r.close;
-                let e = 3.0 * s;
-                let on_close = R::new(cb.l - e, cb.t - e, cb.r + e, cb.b + e).contains(x, y);
-                return Some((c.hwnd, on_close));
+                // кнопки рисуются только на достаточно крупной миниатюре (как в draw_buttons)
+                let has_btns = r.thumb.w() >= BTN_D * s * 1.5 && r.thumb.h() >= BTN_D * s * 1.5;
+                let part = if has_btns && !c.pinned && near(r.close) {
+                    Part::Close
+                } else if has_btns && near(r.pin) {
+                    Part::Pin
+                } else {
+                    Part::Body
+                };
+                return Some((c.hwnd, part));
             }
         }
         None
     }
 
-    fn set_hover(&mut self, h: Option<(isize, bool)>) {
-        let (hw, hc) = match h {
-            Some((w, c)) => (Some(w), c),
-            None => (None, false),
+    fn set_hover(&mut self, h: Option<(isize, Part)>) {
+        let (hw, hp) = match h {
+            Some((w, p)) => (Some(w), p),
+            None => (None, Part::Body),
         };
-        if hw == self.hover && hc == self.hover_close {
+        if hw == self.hover && hp == self.hover_part {
             return;
         }
         self.hover = hw;
-        self.hover_close = hc;
+        self.hover_part = hp;
         for c in self.cards.iter_mut() {
             c.hov.set(if Some(c.hwnd) == hw { 1.0 } else { 0.0 });
         }
@@ -833,6 +1089,9 @@ impl Pv {
                 if !t.trim().is_empty() {
                     c.title = t.encode_utf16().collect();
                 }
+                if !self.test {
+                    c.pinned = crate::pins::is_pinned(c.hwnd);
+                }
                 cards.push(c);
             } else {
                 let mut c = self.new_card(*h, t);
@@ -872,8 +1131,9 @@ impl Pv {
                 c.hov.snap(0.0);
             }
             self.hover = None;
-            self.hover_close = false;
+            self.hover_part = Part::Body;
             self.pressed = None;
+            self.liquid.snap(0.0);
             self.refresh_backdrop();
             self.region = (0, 0, 0, 0);
             self.t0 = Instant::now();
@@ -911,6 +1171,7 @@ impl Pv {
         self.stop_watch();
         self.set_hover(None);
         self.pressed = None;
+        self.liquid.set(0.0);
         self.op = retune(&self.op, 0.16, 1.0, 0.0);
         self.dy.set(6.0 * self.s);
         if let Some(b) = &self.backdrop {
@@ -935,7 +1196,7 @@ impl Pv {
     }
 
     fn step(&mut self, dt: f32) {
-        for sp in [&mut self.px, &mut self.pb, &mut self.pw, &mut self.ph, &mut self.op, &mut self.dy, &mut self.content] {
+        for sp in [&mut self.px, &mut self.pb, &mut self.pw, &mut self.ph, &mut self.op, &mut self.dy, &mut self.content, &mut self.liquid] {
             sp.step(dt);
         }
         for c in self.cards.iter_mut() {
@@ -991,25 +1252,46 @@ impl Pv {
         let op = self.op.value.clamp(0.0, 1.0);
         let p = self.panel();
         let radius = (RADIUS * s).min(p.h() / 2.0).max(0.0);
+        let lq = self.liquid.value.clamp(0.0, 1.0);
+        let rects: Vec<(CardLay, f32)> = self.cards.iter().map(|c| (self.card_now(c), self.card_alpha(c))).collect();
+        let (cr, tr_, icon_px) = (CARD_R * s, THUMB_R * s, ICON_PX * s);
         self.g.clear();
         if op > 0.003 && p.w() > 2.0 && p.h() > 2.0 {
             if let Some(gl) = &self.glass {
+                let time = self.t0.elapsed().as_secs_f32();
+                let mouse = self.mouse.map(|m| [m.0, m.1]).unwrap_or([-1.0, -1.0]);
                 let params = DockParams {
                     view_size: [self.g.w as f32, self.g.h as f32],
                     panel_center: [(p.l + p.r) / 2.0, (p.t + p.b) / 2.0],
                     panel_half: [p.w() / 2.0, p.h() / 2.0],
                     radius,
-                    liquid: 0.18,
-                    time: self.t0.elapsed().as_secs_f32(),
+                    // матовое в покое, жидкое при наведении (как у дока)
+                    liquid: 0.18 + 0.82 * lq,
+                    time,
                     dpi: s,
-                    mouse: self.mouse.map(|m| [m.0, m.1]).unwrap_or([-1.0, -1.0]),
+                    mouse,
                     opacity: op,
                     ..Default::default()
                 };
                 gl.draw(&self.g, &params);
+                // карточка под курсором: своя стеклянная плитка (линза поверх панели)
+                for (c, (r, a)) in self.cards.iter().zip(&rects) {
+                    let hv = c.hov.value.clamp(0.0, 1.0);
+                    if hv < 0.003 || *a < 0.003 || r.card.w() < 4.0 {
+                        continue;
+                    }
+                    let card = DockParams {
+                        panel_center: [(r.card.l + r.card.r) / 2.0, (r.card.t + r.card.b) / 2.0],
+                        panel_half: [r.card.w() / 2.0, r.card.h() / 2.0],
+                        radius: cr.min(r.card.h() / 2.0),
+                        liquid: 0.55 + 0.45 * lq,
+                        opacity: hv * a * 0.92,
+                        ..params
+                    };
+                    gl.draw(&self.g, &card);
+                }
             }
         }
-        let rects: Vec<(CardLay, f32)> = self.cards.iter().map(|c| (self.card_now(c), self.card_alpha(c))).collect();
         let d = self.g.d2d.clone();
         let res = unsafe {
             d.BeginDraw();
@@ -1019,19 +1301,22 @@ impl Pv {
                     // запасная панель без шейдера
                     self.fill_rr(p, radius, color(0.11, 0.11, 0.13, 0.90 * op));
                 }
-                let (cr, icon_px) = (CARD_R * s, ICON_PX * s);
-                // 1) подложки: подсветка наведения и заглушки свёрнутых окон
+                // 1) подложки: подсветка наведения (без стекла), тёмная подложка живых миниатюр, заглушки свёрнутых
                 for (c, (r, a)) in self.cards.iter().zip(&rects) {
                     let a = *a;
                     if a < 0.003 {
                         continue;
                     }
                     let hv = c.hov.value.clamp(0.0, 1.0);
-                    if hv > 0.003 {
+                    if hv > 0.003 && self.glass.is_none() {
                         self.fill_rr(r.card, cr, color(1.0, 1.0, 1.0, 0.10 * hv * a));
                     }
+                    let rc = round_rect(r.thumb);
+                    let tb = R::new(rc.left as f32, rc.top as f32, rc.right as f32, rc.bottom as f32);
+                    // под живой миниатюрой ничего не рисуем: DWM кладёт её поверх нашего слоя, и прозрачные
+                    // места чужого окна (своя тень Telegram) показывают непрозрачное стекло, а не экран
                     if !c.live {
-                        self.fill_rr(r.thumb, 8.0 * s, color(1.0, 1.0, 1.0, 0.07 * a));
+                        self.fill_rr(tb, tr_, color(1.0, 1.0, 1.0, 0.07 * a));
                         let k = (r.thumb.w() / c.cl.thumb.w().max(1.0)).clamp(0.0, 1.0);
                         let sz = (icon_px * k).min(r.thumb.h() * 0.7);
                         let (cx, cy) = ((r.thumb.l + r.thumb.r) / 2.0, (r.thumb.t + r.thumb.b) / 2.0);
@@ -1042,21 +1327,7 @@ impl Pv {
                         }
                     }
                 }
-                // 2) дыры под живыми миниатюрами: видно и если DWM кладёт миниатюру под наш слой
-                for (c, (r, a)) in self.cards.iter().zip(&rects) {
-                    if !c.live || *a < 0.003 {
-                        continue;
-                    }
-                    let rc = round_rect(r.thumb);
-                    let (l, t) = (rc.left.max(0) as f32, rc.top.max(0) as f32);
-                    let (rr, b) = (rc.right.min(self.g.w as i32) as f32, rc.bottom.min(self.g.h as i32) as f32);
-                    if rr > l && b > t {
-                        d.PushAxisAlignedClip(&rect(l, t, rr, b), D2D1_ANTIALIAS_MODE_ALIASED);
-                        d.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
-                        d.PopAxisAlignedClip();
-                    }
-                }
-                // 3) поверх: рамка наведения, заголовок, крестик (всё вне прямоугольника миниатюры)
+                // 2) рамка наведения и заголовок (вне миниатюры), булавка у закреплённых
                 for (c, (r, a)) in self.cards.iter().zip(&rects) {
                     let a = *a;
                     if a < 0.003 {
@@ -1065,27 +1336,34 @@ impl Pv {
                     let hv = c.hov.value.clamp(0.0, 1.0);
                     if hv > 0.003 {
                         let e = 0.75 * s;
-                        self.stroke_rr(R::new(r.card.l + e, r.card.t + e, r.card.r - e, r.card.b - e), cr - e, color(1.0, 1.0, 1.0, 0.30 * hv * a), 1.5 * s);
+                        self.stroke_rr(R::new(r.card.l + e, r.card.t + e, r.card.r - e, r.card.b - e), cr - e, color(1.0, 1.0, 1.0, 0.22 * hv * a), 1.0 * s);
                     }
-                    let inset = r.close.w() + 4.0 * s;
-                    let tr = R::new(r.title.l + inset, r.title.t, r.title.r - inset, r.title.b);
+                    let badge = if c.pinned { BADGE_W * s } else { 0.0 };
+                    let inset = 4.0 * s;
+                    let mut tr = R::new(r.title.l + inset + badge, r.title.t, r.title.r - inset - badge, r.title.b);
                     if tr.w() > 4.0 {
                         self.brush.SetColor(&color(1.0, 1.0, 1.0, 0.92 * a));
                         d.DrawText(&c.title, &self.title_fmt, &tr.d2d(), &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                     }
-                    if hv > 0.003 {
-                        let cb = r.close;
-                        let (cx, cy) = ((cb.l + cb.r) / 2.0, (cb.t + cb.b) / 2.0);
-                        let rad = cb.w() / 2.0;
-                        let on = Some(c.hwnd) == self.hover && self.hover_close;
-                        let bg = if on { color(1.0, 0.27, 0.23, 0.95 * hv * a) } else { color(1.0, 1.0, 1.0, 0.20 * hv * a) };
-                        self.brush.SetColor(&bg);
-                        let e = D2D1_ELLIPSE { point: Vector2 { x: cx, y: cy }, radiusX: rad, radiusY: rad };
-                        d.FillEllipse(&e, &self.brush);
-                        let q = rad * 0.38;
-                        self.brush.SetColor(&color(1.0, 1.0, 1.0, 0.95 * hv * a));
-                        d.DrawLine(Vector2 { x: cx - q, y: cy - q }, Vector2 { x: cx + q, y: cy + q }, &self.brush, 1.4 * s, None);
-                        d.DrawLine(Vector2 { x: cx - q, y: cy + q }, Vector2 { x: cx + q, y: cy - q }, &self.brush, 1.4 * s, None);
+                    if c.pinned {
+                        // булавка вплотную слева от текста (текст по центру строки)
+                        let tw = self.g.dwrite.CreateTextLayout(&c.title, &self.title_fmt, tr.w().max(1.0), tr.h().max(1.0)).ok().map(|l| {
+                            let mut m = DWRITE_TEXT_METRICS::default();
+                            let _ = l.GetMetrics(&mut m);
+                            m.width
+                        });
+                        let tw = tw.unwrap_or(tr.w()).min(tr.w()).max(0.0);
+                        let x1 = ((tr.l + tr.r) / 2.0 - tw / 2.0 - 2.0 * s).max(r.title.l + badge);
+                        tr = R::new(x1 - badge, r.title.t, x1, r.title.b);
+                        let glyph: Vec<u16> = GLYPH_PINNED.encode_utf16().collect();
+                        self.brush.SetColor(&color(0.039, 0.518, 1.0, 0.95 * a));
+                        d.DrawText(&glyph, &self.badge_fmt, &tr.d2d(), &self.brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                    }
+                }
+                // нет верхнего окна: кнопки здесь (лягут под миниатюру DWM, но хоть видны над свёрнутыми)
+                if self.top.is_none() {
+                    for (c, (r, a)) in self.cards.iter().zip(&rects) {
+                        self.draw_buttons(&d, &self.brush, &self.badge_fmt, c, r, *a);
                     }
                 }
                 // тонкий ободок панели
@@ -1097,17 +1375,130 @@ impl Pv {
             crate::log(&format!("превью: EndDraw: {e}"));
             return false;
         }
+        // кадр основного окна для уголков верхнего (до Present: во flip-модели буфер 0 потом другой)
+        if let Some(t) = &self.top {
+            unsafe {
+                self.g.ctx.CopyResource(&t.snap, &self.g.backbuf);
+            }
+        }
         if !self.test {
             // в тесте не показываем: во flip-модели после Present буфер 0 уже следующий
             self.g.present();
+        }
+        if !self.render_top(&rects, op) {
+            return false;
         }
         self.update_thumbs(&rects);
         self.update_region(p);
         true
     }
 
+    /// Кнопки карточки (закрепить, закрыть) справа сверху на миниатюре; видны при наведении на карточку.
+    /// Закреплённое окно: булавка видна всегда (синяя), крестика нет.
+    fn draw_buttons(&self, d: &ID2D1DeviceContext, brush: &ID2D1SolidColorBrush, fmt: &IDWriteTextFormat, c: &Card, r: &CardLay, a: f32) {
+        let s = self.s;
+        let hv = c.hov.value.clamp(0.0, 1.0);
+        if a < 0.003 || (hv < 0.003 && !c.pinned) || r.thumb.w() < BTN_D * s * 1.5 || r.thumb.h() < BTN_D * s * 1.5 {
+            return;
+        }
+        let on = |part: Part| Some(c.hwnd) == self.hover && self.hover_part == part;
+        let disc = |b: R, bg: D2D1_COLOR_F, ring: f32| unsafe {
+            let (cx, cy) = ((b.l + b.r) / 2.0, (b.t + b.b) / 2.0);
+            let rad = b.w() / 2.0;
+            let e = D2D1_ELLIPSE { point: Vector2 { x: cx, y: cy }, radiusX: rad, radiusY: rad };
+            brush.SetColor(&bg);
+            d.FillEllipse(&e, brush);
+            if ring > 0.0 {
+                brush.SetColor(&color(1.0, 1.0, 1.0, ring));
+                let e2 = D2D1_ELLIPSE { point: Vector2 { x: cx, y: cy }, radiusX: rad - 0.5 * s, radiusY: rad - 0.5 * s };
+                d.DrawEllipse(&e2, brush, 1.0 * s, None);
+            }
+        };
+        // закрепить
+        let pa = if c.pinned { a * hv.max(0.85) } else { a * hv };
+        let bg = if c.pinned {
+            color(0.039, 0.518, 1.0, 0.95 * pa)
+        } else if on(Part::Pin) {
+            color(0.039, 0.518, 1.0, 0.85 * pa)
+        } else {
+            color(0.0, 0.0, 0.0, 0.55 * pa)
+        };
+        disc(r.pin, bg, 0.22 * pa);
+        let glyph: Vec<u16> = (if c.pinned { GLYPH_PINNED } else { GLYPH_PIN }).encode_utf16().collect();
+        unsafe {
+            brush.SetColor(&color(1.0, 1.0, 1.0, 0.96 * pa));
+            d.DrawText(&glyph, fmt, &r.pin.d2d(), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        }
+        // закрыть
+        if !c.pinned && hv > 0.003 {
+            let ca = a * hv;
+            let bg = if on(Part::Close) { color(1.0, 0.27, 0.23, 0.95 * ca) } else { color(0.0, 0.0, 0.0, 0.55 * ca) };
+            disc(r.close, bg, 0.22 * ca);
+            let cb = r.close;
+            let (cx, cy) = ((cb.l + cb.r) / 2.0, (cb.t + cb.b) / 2.0);
+            let q = cb.w() * 0.18;
+            unsafe {
+                brush.SetColor(&color(1.0, 1.0, 1.0, 0.96 * ca));
+                d.DrawLine(Vector2 { x: cx - q, y: cy - q }, Vector2 { x: cx + q, y: cy + q }, brush, 1.5 * s, None);
+                d.DrawLine(Vector2 { x: cx - q, y: cy + q }, Vector2 { x: cx + q, y: cy - q }, brush, 1.5 * s, None);
+            }
+        }
+    }
+
+    /// Верхнее окно: уголки миниатюр закрыты копией кадра основного окна (там стекло), поверх кнопки.
+    fn render_top(&mut self, rects: &[(CardLay, f32)], op: f32) -> bool {
+        let Some(t) = &self.top else { return true };
+        let s = self.s;
+        let tr_ = THUMB_R * s;
+        let any = op > 0.003 && self.cards.iter().zip(rects).any(|(c, (r, a))| (c.thumb != 0 || c.hov.value > 0.003 || c.pinned) && *a > 0.003 && r.thumb.w() > 1.0);
+        if !any && !t.drawn {
+            return true;
+        }
+        t.g.clear();
+        let d = t.g.d2d.clone();
+        let res = unsafe {
+            d.BeginDraw();
+            d.SetTransform(&Matrix3x2::identity());
+            if any {
+                for (c, (r, a)) in self.cards.iter().zip(rects) {
+                    if c.thumb == 0 || *a < 0.003 {
+                        continue;
+                    }
+                    // тот же целочисленный прямоугольник, что получил DWM
+                    let rc = round_rect(r.thumb);
+                    if rc.right - rc.left < 2 || rc.bottom - rc.top < 2 {
+                        continue;
+                    }
+                    let full = rect(rc.left as f32, rc.top as f32, rc.right as f32, rc.bottom as f32);
+                    let rad = tr_.min((rc.right - rc.left) as f32 / 2.0).min((rc.bottom - rc.top) as f32 / 2.0);
+                    if let Some(geo) = corner_geometry(&t.g.d2d_factory, full, rad) {
+                        d.FillGeometry(&geo, &t.snap_brush, None);
+                    }
+                }
+                for (c, (r, a)) in self.cards.iter().zip(rects) {
+                    self.draw_buttons(&d, &t.brush, &t.icon_fmt, c, r, *a);
+                }
+            }
+            d.EndDraw(None, None)
+        };
+        if let Err(e) = res {
+            crate::log(&format!("превью: EndDraw (верхнее окно): {e}"));
+            return false;
+        }
+        if !self.test {
+            t.g.present();
+        }
+        if let Some(t) = self.top.as_mut() {
+            t.drawn = any;
+        }
+        true
+    }
+
     /// Положение и прозрачность миниатюр DWM (только если поменялись).
     fn update_thumbs(&mut self, rects: &[(CardLay, f32)]) {
+        if self.test {
+            return;
+        }
         for (c, (r, a)) in self.cards.iter_mut().zip(rects) {
             if c.thumb == 0 {
                 continue;
@@ -1176,11 +1567,40 @@ impl Pv {
                         let _ = DeleteObject(rgn.into());
                     }
                 }
+                // верхнему окну тот же регион (свой объект: регион принадлежит окну)
+                if let Some(t) = &self.top {
+                    let rgn = CreateRectRgn(rg.0, rg.1, rg.2.max(rg.0 + 1), rg.3.max(rg.1 + 1));
+                    if !rgn.is_invalid() && SetWindowRgn(t.hwnd, Some(rgn), false) == 0 {
+                        let _ = DeleteObject(rgn.into());
+                    }
+                }
             }
         }
     }
 
+    /// Булавка на карточке: закрепить или открепить окно (pins.rs).
+    fn toggle_pin(&mut self, h: isize) {
+        let on = if self.test {
+            !self.cards.iter().any(|c| c.hwnd == h && c.pinned)
+        } else {
+            crate::pins::toggle(h)
+        };
+        for c in self.cards.iter_mut().filter(|c| c.hwnd == h) {
+            c.pinned = on;
+        }
+        // крестик пропал или появился: часть под курсором пересчитать
+        if let Some((x, y)) = self.mouse {
+            let hit = self.hit(x, y);
+            self.set_hover(hit);
+        }
+        self.kick();
+    }
+
+    /// Закрыть окно карточки (WM_CLOSE). Закреплённые AquaShell не закрывает.
     fn close_card(&mut self, h: isize, post: &mut Post) {
+        if self.cards.iter().any(|c| c.hwnd == h && c.pinned) || (!self.test && crate::pins::is_pinned(h)) {
+            return;
+        }
         if let Some(c) = self.cards.iter_mut().find(|c| c.hwnd == h && !c.removing) {
             c.closing = Some(Instant::now());
             post.close = Some(h);
@@ -1257,6 +1677,12 @@ impl Pv {
                     c.title = t;
                     retitled = true;
                 }
+                // закрепили или открепили из другого места (меню дока)
+                let pinned = crate::pins::is_pinned(c.hwnd);
+                if pinned != c.pinned {
+                    c.pinned = pinned;
+                    retitled = true;
+                }
             }
             if retitled {
                 self.kick();
@@ -1308,6 +1734,10 @@ impl Pv {
                 self.away_since = None;
                 let h = self.hit(x, y);
                 self.set_hover(h);
+                if self.cfg.liquid && self.shown && self.panel().contains(x, y) && self.liquid.target < 0.5 {
+                    // жидкое стекло при наведении, как у дока
+                    self.liquid.set(1.0);
+                }
                 if self.glass.is_some() {
                     // блик стекла следует за курсором
                     self.kick();
@@ -1319,6 +1749,10 @@ impl Pv {
                 self.mouse = None;
                 self.set_hover(None);
                 self.pressed = None;
+                if self.liquid.target > 0.5 {
+                    self.liquid.set(0.0);
+                    self.kick();
+                }
                 Some(LRESULT(0))
             }
             WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONDBLCLK => {
@@ -1330,12 +1764,14 @@ impl Pv {
                 let (x, y) = mouse();
                 let hit = self.hit(x, y);
                 if let (Some(p), Some(h)) = (self.pressed.take(), hit) {
-                    if p.0 == h.0 {
-                        if p.1 && h.1 {
-                            self.close_card(h.0, post);
-                        } else if !p.1 && !h.1 {
-                            post.activate = Some(h.0);
-                            self.hide();
+                    if p.0 == h.0 && p.1 == h.1 {
+                        match h.1 {
+                            Part::Close => self.close_card(h.0, post),
+                            Part::Pin => self.toggle_pin(h.0),
+                            Part::Body => {
+                                post.activate = Some(h.0);
+                                self.hide();
+                            }
                         }
                     }
                 }
@@ -1406,21 +1842,34 @@ fn destroy_state(st: Pv) {
     SHOWN.with(|v| v.set(false));
     PANEL_SCREEN.with(|p| p.set(None));
     let h = st.hwnd;
-    // сначала миниатюры и захват (Drop), потом окно
+    let top = st.top.as_ref().map(|t| t.hwnd);
+    TOP_HWND.with(|t| t.set(0));
+    // сначала миниатюры и захват (Drop), потом окна (верхнее принадлежит основному, но уберём явно)
     drop(st);
     unsafe {
+        if let Some(t) = top {
+            let _ = DestroyWindow(t);
+        }
         let _ = DestroyWindow(h);
     }
 }
 
 fn apply(hwnd: HWND, post: Post) {
+    let top = TOP_HWND.with(|t| t.get());
     unsafe {
         if let Some(h) = post.close {
-            crate::winlist::close(h);
+            // закреплённые не закрываем (проверка ещё раз: могли закрепить из меню дока)
+            if !crate::pins::is_pinned(h) {
+                crate::winlist::close(h);
+            }
         }
         if post.show_window {
             // поверх дока (оба topmost: поднимаем себя наверх), без активации
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            if top != 0 {
+                // верхнее окно принадлежит основному: Windows держит его над ним
+                let _ = SetWindowPos(hwnd_of(top), Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
         }
         if let Some(h) = post.activate {
             if IsWindow(Some(hwnd_of(h))).as_bool() {
@@ -1428,6 +1877,9 @@ fn apply(hwnd: HWND, post: Post) {
             }
         }
         if post.hide_window {
+            if top != 0 {
+                let _ = ShowWindow(hwnd_of(top), SW_HIDE);
+            }
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
         if post.destroy {
@@ -1449,6 +1901,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         if st.is_some() {
             SHOWN.with(|v| v.set(false));
             PANEL_SCREEN.with(|p| p.set(None));
+            TOP_HWND.with(|t| t.set(0));
         }
         drop(st);
         return None;
@@ -1503,9 +1956,16 @@ fn create(hmon: HMONITOR, mon: RECT, s: f32, cfg: Config, visible_mode: bool, he
             Some(hinst),
             None,
         )?;
-        match Pv::new(hwnd, hmon.0 as isize, mon, win, s, cfg, visible_mode, false) {
-            Ok(p) => Ok(Some(p)),
+        let top = create_top(hinst, hwnd, win, WS_EX_TOPMOST);
+        match Pv::new(hwnd, top, hmon.0 as isize, mon, win, s, cfg, visible_mode, false) {
+            Ok(p) => {
+                TOP_HWND.with(|t| t.set(p.top.as_ref().map(|t| t.hwnd.0 as isize).unwrap_or(0)));
+                Ok(Some(p))
+            }
             Err(e) => {
+                if let Some(t) = top {
+                    let _ = DestroyWindow(t);
+                }
                 let _ = DestroyWindow(hwnd);
                 Err(e)
             }
@@ -1662,7 +2122,6 @@ pub fn shutdown() {
 mod tests {
     use super::*;
     use windows::core::{GUID, HSTRING};
-    use windows::Win32::Graphics::Direct3D11::*;
     use windows::Win32::Graphics::Imaging::*;
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 
@@ -1677,21 +2136,22 @@ mod tests {
     #[test]
     fn preview_config_defaults_and_clamps() {
         let c = parse_config(&|_| None);
-        assert_eq!(c, Config { enabled: true, size: 220.0, delay_ms: 350 });
+        assert_eq!(c, Config { enabled: true, size: 220.0, delay_ms: 350, liquid: true });
         let get = |k: &str| match k {
             "dock_preview" => Some("0".to_string()),
             "dock_preview_size" => Some("999".to_string()),
             "dock_preview_delay_ms" => Some("120".to_string()),
             _ => None,
         };
-        assert_eq!(parse_config(&get), Config { enabled: false, size: 360.0, delay_ms: 120 });
+        let get = |k: &str| if k == "dock_liquid" { Some("0".to_string()) } else { get(k) };
+        assert_eq!(parse_config(&get), Config { enabled: false, size: 360.0, delay_ms: 120, liquid: false });
         let get2 = |k: &str| match k {
             "dock_preview" => Some(" 1 ".to_string()),
             "dock_preview_size" => Some("50".to_string()),
             "dock_preview_delay_ms" => Some("мусор".to_string()),
             _ => None,
         };
-        assert_eq!(parse_config(&get2), Config { enabled: true, size: 120.0, delay_ms: 350 });
+        assert_eq!(parse_config(&get2), Config { enabled: true, size: 120.0, delay_ms: 350, liquid: true });
     }
 
     #[test]
@@ -1706,10 +2166,15 @@ mod tests {
         let c = l.cards[0];
         assert!(close(c.card.l, 10.0) && close(c.card.t, 10.0));
         assert!(close(c.thumb.w(), 220.0) && close(c.thumb.h(), 137.5));
-        // заголовок под миниатюрой, крестик справа в строке заголовка
+        // заголовок под миниатюрой; кнопки справа сверху на миниатюре: булавка слева от крестика
         assert!(c.title.t >= c.thumb.b);
-        assert!(close(c.close.r, c.title.r) && c.close.t >= c.title.t - 0.01 && c.close.b <= c.title.b + 0.01);
-        assert!(c.close.t >= c.thumb.b, "крестик не налезает на миниатюру");
+        assert!(inside(c.thumb, c.close) && inside(c.thumb, c.pin), "кнопки на миниатюре");
+        assert!(close(c.close.r, c.thumb.r - BTN_M) && close(c.close.t, c.thumb.t + BTN_M));
+        assert!(c.pin.r <= c.close.l - BTN_GAP + 0.01 && close(c.pin.t, c.close.t));
+        assert!(close(c.close.w(), BTN_D) && close(c.pin.w(), BTN_D));
+        // масштаб 1.5: кнопки крупнее
+        let (cb, _) = buttons_for(R::new(0.0, 0.0, 300.0, 200.0), 1.5);
+        assert!(close(cb.w(), BTN_D * 1.5) && close(cb.r, 300.0 - BTN_M * 1.5));
     }
 
     #[test]
@@ -1798,13 +2263,20 @@ mod tests {
         assert_eq!(r, Some(rc(8, 8, 1928, 1048)));
         // без рамок, чужой размер источника, мусор: всё окно
         assert_eq!(crop_rect(rc(0, 0, 800, 600), rc(0, 0, 800, 600), SIZE { cx: 800, cy: 600 }), None);
-        assert_eq!(crop_rect(rc(100, 100, 900, 700), rc(107, 100, 893, 693), SIZE { cx: 400, cy: 300 }), None);
+        assert_eq!(crop_rect(rc(100, 100, 900, 700), rc(107, 100, 893, 693), SIZE { cx: 400, cy: 360 }), None);
         assert_eq!(crop_rect(rc(100, 100, 900, 700), rc(300, 300, 400, 400), SIZE { cx: 800, cy: 600 }), None);
+        // развёрнутое, но источник DWM уже размером с видимую рамку (так на этом ПК у игр и браузера): не режем
+        assert_eq!(crop_rect(rc(-8, -8, 1368, 736), rc(0, 0, 1360, 728), SIZE { cx: 1360, cy: 728 }), None);
+        // программа без поддержки DPI на 150%: источник в 1/1.5 размера окна, рамки пересчитываются
+        let r = crop_rect(rc(0, 0, 1200, 900), rc(12, 0, 1188, 888), SIZE { cx: 800, cy: 600 });
+        assert_eq!(r, Some(rc(8, 0, 792, 592)));
+        // неравный масштаб по осям: не угадываем
+        assert_eq!(crop_rect(rc(0, 0, 1200, 900), rc(12, 0, 1188, 888), SIZE { cx: 800, cy: 700 }), None);
     }
 
     #[test]
     fn preview_window_height() {
-        let cfg = Config { enabled: true, size: 220.0, delay_ms: 350 };
+        let cfg = Config { enabled: true, size: 220.0, delay_ms: 350, liquid: true };
         let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
         let h = window_height(&cfg, 1.0, mon, 1000, 1);
         let two_rows = layout(&[0.8; 10], 220.0, 1.0, 5000.0, 5000.0).h;
@@ -1869,8 +2341,30 @@ mod tests {
         }
     }
 
-    /// Скрытое окно, своя графика, панель с карточками в PNG (окно не показывается, DWM не трогаем:
-    /// на месте живых миниатюр в буфере дыры, в PNG их заливаем условной картинкой окна).
+    /// Наложить верхний слой на нижний (оба premultiplied BGRA).
+    fn over(top: &[u8], under: &mut [u8]) {
+        for (t, u) in top.chunks_exact(4).zip(under.chunks_exact_mut(4)) {
+            let k = 255 - t[3] as u32;
+            for i in 0..4 {
+                u[i] = (t[i] as u32 + u[i] as u32 * k / 255).min(255) as u8;
+            }
+        }
+    }
+
+    /// Вырезать прямоугольник из картинки gw x gh.
+    fn crop_px(px: &[u8], gw: u32, l: u32, t: u32, w: u32, h: u32) -> Vec<u8> {
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            let src = (((t + y) * gw + l) * 4) as usize;
+            out[(y * w * 4) as usize..((y + 1) * w * 4) as usize].copy_from_slice(&px[src..src + (w * 4) as usize]);
+        }
+        out
+    }
+
+    /// Скрытые окна (основное и верхнее), своя графика, панель с карточками в PNG. Окна не показываются,
+    /// DWM не трогаем: на месте живых миниатюр в основном буфере тёмная подложка, в PNG туда кладём
+    /// условную картинку окна (как это сделал бы DWM: поверх основного окна), сверху верхний слой
+    /// с уголками и кнопками. Так в PNG видно ровно то, что будет на экране.
     #[test]
     fn preview_panel_png() {
         unsafe {
@@ -1880,12 +2374,14 @@ mod tests {
             let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
             let (mon, _) = monitor_info(hmon);
             let s = 1.25;
-            let cfg = Config { enabled: true, size: 220.0, delay_ms: 350 };
+            let cfg = Config { enabled: true, size: 220.0, delay_ms: 350, liquid: true };
             let wh = 760;
             let win = RECT { left: mon.left, top: mon.bottom - wh, right: mon.right, bottom: mon.bottom };
             let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP, CLASS, w!("AquaShell Preview Test"), WS_POPUP, win.left, win.top, win.right - win.left, wh, None, None, Some(hinst), None).expect("окно");
-            assert!(!IsWindowVisible(hwnd).as_bool());
-            let mut p = Pv::new(hwnd, hmon.0 as isize, mon, win, s, cfg, true, true).expect("состояние");
+            let top = create_top(hinst, hwnd, win, WINDOW_EX_STYLE(0)).expect("верхнее окно");
+            assert!(!IsWindowVisible(hwnd).as_bool() && !IsWindowVisible(top).as_bool());
+            let mut p = Pv::new(hwnd, Some(top), hmon.0 as isize, mon, win, s, cfg, true, true).expect("состояние");
+            assert!(p.top.is_some(), "верхнее окно с графикой");
             if let Some(gl) = &p.glass {
                 gl.backdrop_from_wallpaper(&p.g, mon, win);
             }
@@ -1894,7 +2390,7 @@ mod tests {
                 ("AquaShell: настройки дока и превью окон, очень длинный заголовок", 0.56, true),
                 ("Telegram", 1.4, true),
                 ("Отчёт.docx - Word (свёрнуто)", 0.7, false),
-                ("YouTube - Браузер", 0.5625, true),
+                ("Discord", 0.5625, true),
                 ("Калькулятор", 1.2, true),
             ];
             let explorer = crate::icons::for_path("C:\\Windows\\explorer.exe", 96).and_then(|ic| p.make_bitmap(&ic));
@@ -1902,11 +2398,15 @@ mod tests {
                 let mut c = p.new_card(0x7000 + i as isize, t);
                 c.aspect = *a;
                 c.live = *live;
+                // условная миниатюра (в тесте DWM не трогаем, перед drop обнуляем)
+                c.thumb = 0x5000 + i as isize;
                 if !live {
                     c.icon = explorer.clone();
                 }
                 p.cards.push(c);
             }
+            // Discord закреплён: булавка у заголовка и на миниатюре, крестика нет
+            p.cards[4].pinned = true;
             let ww = (win.right - win.left) as f32;
             p.anchor = (win.left + (ww * 0.45) as i32, win.bottom - 120);
             p.shown = true;
@@ -1915,16 +2415,21 @@ mod tests {
             p.op.snap(1.0);
             p.dy.snap(0.0);
             p.content.snap(1.0);
+            p.liquid.snap(1.0);
             for c in p.cards.iter_mut() {
                 c.k.snap(1.0);
             }
-            // наведение на вторую карточку: рамка и крестик
+            // наведение на вторую карточку, курсор на крестике (красный)
             let h1 = p.cards[1].hwnd;
             p.hover = Some(h1);
+            p.hover_part = Part::Close;
             p.cards[1].hov.snap(1.0);
+            let r1 = p.card_now(&p.cards[1]);
+            p.mouse = Some(((r1.close.l + r1.close.r) / 2.0, (r1.close.t + r1.close.b) / 2.0));
             assert!(p.render(), "кадр не нарисовался");
             let (gw, gh) = (p.g.w, p.g.h);
             let mut px = read_back(&p.g);
+            let tp = read_back(&p.top.as_ref().unwrap().g);
             let at = |px: &[u8], x: f32, y: f32| px[(((y as u32).min(gh - 1) * gw + (x as u32).min(gw - 1)) * 4 + 3) as usize];
             let pr = p.panel();
             assert_eq!(p.lay.rows, 2);
@@ -1932,46 +2437,289 @@ mod tests {
             // строка заголовка первой карточки: стекло непрозрачно
             let r0 = p.card_now(&p.cards[0]);
             let ta = at(&px, r0.title.l + 4.0, (r0.title.t + r0.title.b) / 2.0);
-            let pc = at(&px, (pr.l + pr.r) / 2.0, pr.t + 4.0);
-            eprintln!("альфа: строка заголовка {ta}, верх панели {pc}, glass {}", p.glass.is_some());
+            eprintln!("альфа: строка заголовка {ta}, glass {}", p.glass.is_some());
             assert!(ta > 120, "панель под заголовком непрозрачна: {ta}");
-            // под живой миниатюрой дыра, под свёрнутой заглушка
-            assert_eq!(at(&px, (r0.thumb.l + r0.thumb.r) / 2.0, (r0.thumb.t + r0.thumb.b) / 2.0), 0, "дыра под миниатюрой");
-            let r3 = p.card_now(&p.cards[3]);
-            assert!(at(&px, r3.thumb.l + 3.0, r3.thumb.t + 3.0) > 200, "свёрнутое окно: заглушка без дыры");
+            // под живой миниатюрой непрозрачное стекло, не дыра (прозрачные места чужого окна не покажут экран)
+            assert!(at(&px, (r0.thumb.l + r0.thumb.r) / 2.0, (r0.thumb.t + r0.thumb.b) / 2.0) > 200, "под миниатюрой стекло");
+            // верхний слой: уголок миниатюры закрыт копией основного кадра, середина пуста
+            let rc0 = round_rect(r0.thumb);
+            let ci = ((rc0.top as u32 * gw + rc0.left as u32) * 4) as usize;
+            assert!(tp[ci + 3] > 200, "уголок закрыт: {}", tp[ci + 3]);
+            assert_eq!(&tp[ci..ci + 4], &px[ci..ci + 4], "в уголке те же пиксели, что под ним (стекло)");
+            assert_eq!(at(&tp, (r0.thumb.l + r0.thumb.r) / 2.0, (r0.thumb.t + r0.thumb.b) / 2.0), 0, "середина миниатюры открыта");
+            // кнопки: у наведённой карточки крестик и булавка, у закреплённой (не наведённой) только булавка
+            let mid = |b: R| ((b.l + b.r) / 2.0, (b.t + b.b) / 2.0);
+            let (cx, cy) = mid(r1.close);
+            assert!(at(&tp, cx, cy) > 200, "крестик виден");
+            let (px1, py1) = mid(r1.pin);
+            assert!(at(&tp, px1, py1) > 100, "булавка видна");
+            let r4 = p.card_now(&p.cards[4]);
+            let (bx, by) = mid(r4.pin);
+            assert!(at(&tp, bx, by) > 150, "у закреплённого булавка видна всегда");
+            let (kx, ky) = mid(r4.close);
+            assert_eq!(at(&tp, kx, ky), 0, "у закреплённого нет крестика");
+            // у не наведённой и не закреплённой кнопок нет
+            let (nx, ny) = mid(r0.close);
+            assert_eq!(at(&tp, nx, ny), 0, "кнопки только при наведении");
             // нижний край панели у точки привязки
             assert!(close(pr.b, (p.anchor.1 - win.top) as f32));
-            // попадания: центр второй карточки и её крестик
-            let r1 = p.card_now(&p.cards[1]);
-            assert_eq!(p.hit((r1.thumb.l + r1.thumb.r) / 2.0, (r1.thumb.t + r1.thumb.b) / 2.0), Some((h1, false)));
-            assert_eq!(p.hit((r1.close.l + r1.close.r) / 2.0, (r1.close.t + r1.close.b) / 2.0), Some((h1, true)));
+            // попадания
+            assert_eq!(p.hit(mid(r1.thumb).0, mid(r1.thumb).1 + 20.0), Some((h1, Part::Body)));
+            assert_eq!(p.hit(cx, cy), Some((h1, Part::Close)));
+            assert_eq!(p.hit(px1, py1), Some((h1, Part::Pin)));
+            let h4 = p.cards[4].hwnd;
+            assert_eq!(p.hit(kx, ky), Some((h4, Part::Body)), "крестика закреплённого нет: клик активирует окно");
             assert_eq!(p.hit(pr.l - 5.0, pr.t - 5.0), None);
-            // дыры заливаем условным окном: светлая шапка и серое содержимое
-            for c in p.cards.iter().filter(|c| c.live) {
+            // закреплённое окно не закрывается ни крестиком, ни средней кнопкой
+            let mut post = Post::default();
+            p.close_card(h4, &mut post);
+            assert_eq!(post.close, None, "закреплённое не закрываем");
+            p.close_card(h1, &mut post);
+            assert_eq!(post.close, Some(h1));
+            p.cards[1].closing = None;
+            // булавка переключает
+            p.toggle_pin(h1);
+            assert!(p.cards[1].pinned);
+            p.toggle_pin(h1);
+            assert!(!p.cards[1].pinned);
+            // как сделал бы DWM: условные окна поверх основного слоя (Telegram со своей прозрачной тенью 9 px)
+            for (i, c) in p.cards.iter().enumerate().filter(|(_, c)| c.live) {
                 let r = round_rect(p.card_now(c).thumb);
+                let shadow = if i == 2 { 9 } else { 0 };
                 for y in r.top.max(0)..r.bottom.min(gh as i32) {
                     for x in r.left.max(0)..r.right.min(gw as i32) {
+                        if x - r.left < shadow || r.right - 1 - x < shadow || y - r.top < shadow || r.bottom - 1 - y < shadow {
+                            continue;
+                        }
                         let i = ((y as u32 * gw + x as u32) * 4) as usize;
-                        let head = y - r.top < ((r.bottom - r.top) / 9).max(6);
-                        let v = if head { 236 } else { 200 - ((x - r.left) * 40 / (r.right - r.left).max(1)) as u8 };
-                        px[i..i + 4].copy_from_slice(&[v, v, v, 255]);
+                        let head = y - r.top - shadow < ((r.bottom - r.top) / 9).max(6);
+                        let (b, g, rr) = if head { (238, 236, 234) } else { let v = 205 - ((x - r.left) * 45 / (r.right - r.left).max(1)) as u8; (v + 20, v + 6, v) };
+                        px[i..i + 4].copy_from_slice(&[b, g, rr, 255]);
                     }
                 }
             }
+            over(&tp, &mut px);
             // обрезаем до панели с тенью
             let m = (SHADOW * s) as i32;
             let (cl, ct) = ((pr.l as i32 - m).max(0) as u32, (pr.t as i32 - m).max(0) as u32);
             let (cr, cb) = ((pr.r as i32 + m).min(gw as i32) as u32, (pr.b as i32 + m).min(gh as i32) as u32);
             let (cw, ch) = (cr - cl, cb - ct);
-            let mut crop = vec![0u8; (cw * ch * 4) as usize];
-            for y in 0..ch {
-                let src = (((ct + y) * gw + cl) * 4) as usize;
-                crop[(y * cw * 4) as usize..((y + 1) * cw * 4) as usize].copy_from_slice(&px[src..src + (cw * 4) as usize]);
-            }
             let dir = env!("CARGO_MANIFEST_DIR");
-            save_png(&crop, cw, ch, &format!("{dir}\\preview_dock_windows.png"));
+            save_png(&crop_px(&px, gw, cl, ct, cw, ch), cw, ch, &format!("{dir}\\preview_dock_windows.png"));
+            // крупно: правый верхний угол наведённой карточки (скругление и кнопки), x4
+            let rc1 = round_rect(r1.thumb);
+            let (zl, zt) = ((rc1.right - 90).max(0) as u32, (rc1.top - 14).max(0) as u32);
+            let (zw, zh) = (104u32.min(gw - zl), 60u32.min(gh - zt));
+            let z = crop_px(&px, gw, zl, zt, zw, zh);
+            let mut big = vec![0u8; (zw * 4 * zh * 4 * 4) as usize];
+            for y in 0..zh * 4 {
+                for x in 0..zw * 4 {
+                    let s = (((y / 4) * zw + x / 4) * 4) as usize;
+                    let d = ((y * zw * 4 + x) * 4) as usize;
+                    big[d..d + 4].copy_from_slice(&z[s..s + 4]);
+                }
+            }
+            save_png(&big, zw * 4, zh * 4, &format!("{dir}\\preview_corner_zoom.png"));
+            for c in p.cards.iter_mut() {
+                c.thumb = 0;
+            }
             drop(p);
+            let _ = DestroyWindow(top);
             let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    unsafe extern "system" fn probe_enum(h: HWND, l: LPARAM) -> windows::core::BOOL {
+        let v = &mut *(l.0 as *mut Vec<HWND>);
+        v.push(h);
+        windows::core::BOOL(1)
+    }
+
+    #[test]
+    #[ignore]
+    fn probe_windows() {
+        unsafe {
+            let hinst: HINSTANCE = GetModuleHandleW(None).expect("module").into();
+            assert!(register_class(hinst));
+            let dst = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP, CLASS, w!("probe"), WS_POPUP, 0, 0, 10, 10, None, None, Some(hinst), None).expect("окно");
+            let mut all: Vec<HWND> = Vec::new();
+            let _ = EnumWindows(Some(probe_enum), LPARAM(&mut all as *mut _ as isize));
+            let wins = crate::winlist::list();
+            let pids: Vec<u32> = wins.iter().map(|w| { let mut p = 0u32; GetWindowThreadProcessId(hwnd_of(w.hwnd), Some(&mut p)); p }).collect();
+            for h in all {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                let Some(i) = pids.iter().position(|p| *p == pid) else { continue };
+                let exe = wins[i].exe.rsplit('\\').next().unwrap_or("").to_string();
+                let vis = IsWindowVisible(h).as_bool();
+                let mut cloaked = 0u32;
+                let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, 4);
+                if !vis { continue; }
+                let mut wr = RECT::default();
+                let _ = GetWindowRect(h, &mut wr);
+                let mut fb = RECT::default();
+                let _ = DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut fb as *mut RECT as *mut c_void, 16);
+                let mut cr = RECT::default();
+                let _ = GetClientRect(h, &mut cr);
+                let mut p0 = POINT { x: 0, y: 0 };
+                let _ = ClientToScreen(h, &mut p0);
+                let st = GetWindowLongW(h, GWL_STYLE) as u32;
+                let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+                let mut nc = windows::core::BOOL(0);
+                let _ = DwmGetWindowAttribute(h, DWMWA_NCRENDERING_ENABLED, &mut nc as *mut windows::core::BOOL as *mut c_void, 4);
+                let mut corner = 0u32;
+                let _ = DwmGetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &mut corner as *mut u32 as *mut c_void, 4);
+                let mut src = SIZE::default();
+                if let Ok(id) = DwmRegisterThumbnail(dst, h) {
+                    src = DwmQueryThumbnailSourceSize(id).unwrap_or_default();
+                    let _ = DwmUnregisterThumbnail(id);
+                }
+                let owner = GetWindow(h, GW_OWNER).unwrap_or_default();
+                let inlist = wins.iter().any(|w| w.hwnd == h.0 as isize);
+                eprintln!("{exe} h={:#x} list={inlist} class={} cloak={cloaked} st={st:#x} ex={ex:#x} nc={} corner={corner} owner={:?}\n   wr={:?} fb={:?} client={}x{} at ({},{}) src={}x{}",
+                    h.0 as isize, class_of(h), nc.as_bool(), owner.0, (wr.left, wr.top, wr.right, wr.bottom), (fb.left, fb.top, fb.right, fb.bottom), cr.right, cr.bottom, p0.x, p0.y, src.cx, src.cy);
+            }
+            let _ = DestroyWindow(dst);
+        }
+    }
+
+    /// Снимок окна через WGC (окно может быть за краем экрана). BGRA, w, h.
+    fn wgc_grab(g: &Gfx, h: HWND) -> Option<(Vec<u8>, u32, u32)> {
+        use windows::core::Interface;
+        use windows::Graphics::Capture::*;
+        use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+        use windows::Graphics::DirectX::DirectXPixelFormat;
+        use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
+        use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+        unsafe {
+            let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().ok()?;
+            let item: GraphicsCaptureItem = interop.CreateForWindow(h).ok()?;
+            let device: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&g.dxgi).ok()?.cast().ok()?;
+            let size = item.Size().ok()?;
+            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, size).ok()?;
+            let session = pool.CreateCaptureSession(&item).ok()?;
+            let _ = session.SetIsBorderRequired(false);
+            let _ = session.SetIsCursorCaptureEnabled(false);
+            session.StartCapture().ok()?;
+            let t = Instant::now();
+            let mut out = None;
+            while t.elapsed() < Duration::from_secs(3) {
+                pump();
+                if let Ok(f) = pool.TryGetNextFrame() {
+                    let cs = f.ContentSize().ok()?;
+                    let tex: ID3D11Texture2D = f.Surface().ok()?.cast::<IDirect3DDxgiInterfaceAccess>().ok()?.GetInterface().ok()?;
+                    let mut td = D3D11_TEXTURE2D_DESC::default();
+                    tex.GetDesc(&mut td);
+                    let sd = D3D11_TEXTURE2D_DESC { Usage: D3D11_USAGE_STAGING, BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, MiscFlags: 0, ..td };
+                    let mut st = None;
+                    g.d3d.CreateTexture2D(&sd, None, Some(&mut st)).ok()?;
+                    let st = st?;
+                    g.ctx.CopyResource(&st, &tex);
+                    let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                    g.ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m)).ok()?;
+                    let (w, hh) = (cs.Width.min(td.Width as i32) as u32, cs.Height.min(td.Height as i32) as u32);
+                    let mut px = vec![0u8; (w * hh * 4) as usize];
+                    for y in 0..hh as usize {
+                        let src = std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), (w * 4) as usize);
+                        px[y * (w * 4) as usize..(y + 1) * (w * 4) as usize].copy_from_slice(src);
+                    }
+                    g.ctx.Unmap(&st, 0);
+                    let _ = f.Close();
+                    out = Some((px, w, hh));
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            let _ = session.Close();
+            let _ = pool.Close();
+            out
+        }
+    }
+
+    fn pump() {
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let _ = DwmFlush();
+        }
+    }
+
+    extern "system" fn plain_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(h, m, w, l) }
+    }
+
+    /// Где миниатюра DWM относительно слоёв DirectComposition того же окна (верхнего и нижнего).
+    #[test]
+    #[ignore]
+    fn probe_thumb_layering() {
+        use windows::Win32::Graphics::Dxgi::*;
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let hinst: HINSTANCE = GetModuleHandleW(None).expect("module").into();
+            assert!(register_class(hinst));
+            let green = CreateSolidBrush(COLORREF(0x0000FF00));
+            let wc = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(plain_proc), hInstance: hinst, hbrBackground: green, lpszClassName: w!("AquaProbeGreen"), ..Default::default() };
+            RegisterClassExW(&wc);
+            let (x0, y0) = (-26000, -26000);
+            let src = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP, w!("AquaProbeGreen"), w!("probe src"), WS_POPUP, x0, y0, 200, 100, None, None, Some(hinst), None).expect("src");
+            let _ = ShowWindow(src, SW_SHOWNOACTIVATE);
+            let _ = UpdateWindow(src);
+            let gs = Gfx::new(src, 200, 100).expect("gfx src");
+            gs.ctx.ClearRenderTargetView(&gs.rtv, &[0.0, 1.0, 0.0, 1.0]);
+            gs.present();
+            let dst = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP, CLASS, w!("probe dst"), WS_POPUP, x0, y0 + 300, 200, 100, None, None, Some(hinst), None).expect("dst");
+            let _ = ShowWindow(dst, SW_SHOWNOACTIVATE);
+            let g = Gfx::new(dst, 200, 100).expect("gfx");
+            // верхний слой (topmost target): красный слева
+            g.clear();
+            let d = g.d2d.clone();
+            let br = d.CreateSolidColorBrush(&color(1.0, 0.0, 0.0, 1.0), None).unwrap();
+            d.BeginDraw();
+            d.FillRectangle(&rect(0.0, 0.0, 100.0, 100.0), &br);
+            d.EndDraw(None, None).unwrap();
+            g.present();
+            // нижний слой (не topmost target): синий везде
+            let adapter = g.dxgi.GetAdapter().unwrap();
+            let factory: IDXGIFactory2 = adapter.GetParent().unwrap();
+            let desc = DXGI_SWAP_CHAIN_DESC1 { Width: 200, Height: 100, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT, BufferCount: 2, Scaling: DXGI_SCALING_STRETCH, SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED, ..Default::default() };
+            let sw2 = factory.CreateSwapChainForComposition(&g.dxgi, &desc, None).unwrap();
+            let bb: ID3D11Texture2D = sw2.GetBuffer(0).unwrap();
+            let mut rtv = None;
+            g.d3d.CreateRenderTargetView(&bb, None, Some(&mut rtv)).unwrap();
+            g.ctx.ClearRenderTargetView(&rtv.unwrap(), &[0.0, 0.0, 1.0, 1.0]);
+            let _ = sw2.Present(0, DXGI_PRESENT(0));
+            let t2 = g.dcomp.CreateTargetForHwnd(dst, false).unwrap();
+            let v2 = g.dcomp.CreateVisual().unwrap();
+            v2.SetContent(&sw2).unwrap();
+            t2.SetRoot(&v2).unwrap();
+            g.dcomp.Commit().unwrap();
+            // миниатюра зелёного окна на всё окно
+            let id = DwmRegisterThumbnail(dst, src).expect("thumb");
+            let props = DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY, rcDestination: RECT { left: 0, top: 0, right: 200, bottom: 100 }, opacity: 255, fVisible: true.into(), ..Default::default() };
+            DwmUpdateThumbnailProperties(id, &props).unwrap();
+            for _ in 0..10 {
+                pump();
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            pump();
+            let name = |p: &[u8]| format!("bgra({},{},{},{})", p[0], p[1], p[2], p[3]);
+            match wgc_grab(&g, src) {
+                Some((px, w, _)) => eprintln!("источник: {}", name(&px[((50 * w + 100) * 4) as usize..])),
+                None => eprintln!("источник: WGC не снял"),
+            }
+            match wgc_grab(&g, dst) {
+                Some((px, w, h)) => {
+                    eprintln!("окно {w}x{h}: слева (верхний слой красный) {}, справа (нижний слой синий) {}", name(&px[((50 * w + 50) * 4) as usize..]), name(&px[((50 * w + 150) * 4) as usize..]));
+                }
+                None => eprintln!("окно: WGC не снял"),
+            }
+            let _ = DwmUnregisterThumbnail(id);
+            drop(t2);
+            let _ = DestroyWindow(dst);
+            let _ = DestroyWindow(src);
         }
     }
 }
