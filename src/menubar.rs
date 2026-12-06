@@ -31,14 +31,13 @@ use windows_numerics::Matrix3x2;
 use crate::anim::Spring;
 use crate::dockglass::{Backdrop, DockGlass, DockParams, WM_APP_BACKDROP};
 use crate::gfx::{color, rect, Gfx};
+use crate::appactions::{self, AppAction};
 use crate::menu::{self, MenuItem, WM_APP_MENU};
+use crate::winlist::{self, WM_APP_DESKTOP_SWITCH};
 
 const CLASS: PCWSTR = w!("AquaShellMenuBar");
 /// высота полосы в логических пикселях: как закрытая чёлка (island.rs: 28 * s)
 pub const BAR_H: f32 = 28.0;
-/// половина пустой зоны под чёлкой (самая широкая закрытая чёлка: громкость 300 / 2) плюс зазор
-const HOLE_HALF: f32 = 150.0 + 16.0;
-
 const WM_APP_FG: u32 = 0x8000 + 40;
 const WM_APP_UIA: u32 = 0x8000 + 41;
 const WM_APPBAR_CB: u32 = 0x8000 + 42;
@@ -54,10 +53,10 @@ const T_BACKDROP: usize = 5;
 const T_LANG: usize = 6;
 
 /// окна программ, которые рисуют меню сами: UI Automation у них медленный или включает тяжёлый режим доступности
-const UIA_SKIP: [&str; 22] = [
+const UIA_SKIP: &[&str] = &[
     "chrome.exe", "msedge.exe", "firefox.exe", "browser.exe", "opera.exe", "brave.exe", "vivaldi.exe", "blender.exe", "discord.exe", "code.exe", "claude.exe",
     "telegram.exe", "steam.exe", "steamwebhelper.exe", "spotify.exe", "slack.exe", "obsidian.exe", "notion.exe", "figma.exe", "explorer.exe", "searchhost.exe",
-    "startmenuexperiencehost.exe",
+    "startmenuexperiencehost.exe", "ayugram.exe", "antigravity.exe",
 ];
 
 const MONTHS: [&str; 12] = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
@@ -161,6 +160,8 @@ enum Action {
     /// открыть пункт меню программы (из «ещё»)
     Top(usize),
     Layout(isize),
+    /// действие программы без родного меню (индекс в AppState::actions, appactions.rs)
+    App(usize),
 }
 
 struct Open {
@@ -177,15 +178,41 @@ struct Open {
     owner: HWND,
 }
 
-struct Shared {
+/// Программа, чьё имя и меню показывает полоса одного монитора.
+#[derive(Clone)]
+struct AppState {
+    /// корневое окно программы; 0 = рабочий стол (Finder); -1 = перечитать
     fg: isize,
     pid: u32,
+    /// имя файла exe в нижнем регистре
     exe: String,
+    /// полный путь exe
+    path: String,
     app: String,
     desktop: bool,
     source: Source,
     tops: Vec<String>,
     win32: Vec<Entry>,
+    /// действия программы без родного меню (браузеры, Discord...), см. appactions.rs
+    actions: &'static [AppAction],
+}
+
+impl AppState {
+    fn new() -> AppState {
+        AppState { fg: 0, pid: 0, exe: String::new(), path: String::new(), app: "Finder".into(), desktop: true, source: Source::Generic, tops: Vec::new(), win32: Vec::new(), actions: &[] }
+    }
+}
+
+/// Верхние пункты общего меню: меню действий программы, потом «Окно».
+fn generic_tops(acts: &[AppAction]) -> Vec<String> {
+    let mut v: Vec<String> = appactions::menus(acts).into_iter().map(|s| s.to_string()).collect();
+    v.push("Окно".into());
+    v
+}
+
+struct Shared {
+    /// корневое окно настоящего переднего плана (не наше): раскладка, смена языка
+    fg: isize,
     clock: String,
     lang: String,
     hkl: isize,
@@ -202,13 +229,6 @@ impl Shared {
     fn new() -> Shared {
         Shared {
             fg: 0,
-            pid: 0,
-            exe: String::new(),
-            app: "Finder".into(),
-            desktop: true,
-            source: Source::Generic,
-            tops: Vec::new(),
-            win32: Vec::new(),
             clock: clock_text(&unsafe { GetLocalTime() }),
             lang: String::new(),
             hkl: 0,
@@ -243,6 +263,9 @@ struct Bar {
     backdrop: Option<Backdrop>,
     brush: ID2D1SolidColorBrush,
     fonts: Fonts,
+    /// программа этого монитора: окно переднего плана, если оно здесь, иначе верхнее окно на этом экране
+    app: AppState,
+    island_half_gap: f32,
     slots: Vec<Slot>,
     hover: Option<Kind>,
     pressed: Option<Kind>,
@@ -267,11 +290,13 @@ struct Bars {
     bars: Vec<Bar>,
     sh: Shared,
     hook: HWINEVENTHOOK,
+    /// конец перемещения окна и сворачивание/разворачивание (окно могло уйти с монитора)
+    move_hooks: Vec<HWINEVENTHOOK>,
     audio: Option<crate::audio::Audio>,
     uia: Option<Uia>,
     open: Option<Open>,
-    /// панель ccenter закрылась: (пункт, когда) чтобы тот же клик не открыл её снова
-    cc_closed: Option<(Kind, Instant)>,
+    /// Пункт, закрытый тем же сообщением мыши, и время этого сообщения.
+    popup_click: Option<(usize, Kind, i32)>,
     taskbar_created: u32,
 }
 
@@ -282,7 +307,14 @@ enum Deferred {
     RaiseIslands,
     Menu { owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32, opts: menu::Opts },
     CCenter(crate::ccenter::Kind, i32, i32),
+    ClosePopup { ccenter: bool },
     Nudge(i32),
+    /// окно «Об этом ПК» (создаёт окно и активирует его: вне заимствования)
+    About,
+    /// колесо над значком звука: дельта WM_MOUSEWHEEL как есть (ccenter копит её и шагает)
+    Wheel(i32),
+    /// правый клик по значку звука: микшер приложений (правый край, низ строки)
+    Mixer(i32, i32),
 }
 
 thread_local! {
@@ -290,10 +322,11 @@ thread_local! {
     static DEFER: RefCell<Vec<Deferred>> = const { RefCell::new(Vec::new()) };
     static CLASS_OK: Cell<bool> = const { Cell::new(false) };
     static NOTIFY: Cell<isize> = const { Cell::new(0) };
-    /// окно, чьё имя сейчас в строке: его закрытие или скрытие будит on_foreground
-    static TARGET: Cell<isize> = const { Cell::new(0) };
-    /// хук EVENT_OBJECT_DESTROY..HIDE только на процесс текущей программы
-    static TARGET_HOOK: Cell<isize> = const { Cell::new(0) };
+    /// окна, чьи имена сейчас в строках (окно, его монитор): закрытие, скрытие или переезд на другой
+    /// монитор будит on_foreground
+    static TARGETS: RefCell<Vec<(isize, isize)>> = const { RefCell::new(Vec::new()) };
+    /// хуки на процессы этих окон: (pid, DESTROY..HIDE, LOCATIONCHANGE)
+    static TARGET_HOOKS: RefCell<Vec<(u32, isize, isize)>> = const { RefCell::new(Vec::new()) };
     /// RegisterWindowMessage("TaskbarCreated"): при повторном входе его тоже нельзя терять
     static TASKBAR_MSG: Cell<u32> = const { Cell::new(0) };
 }
@@ -327,7 +360,12 @@ fn run_deferred_inner() {
                     Deferred::RaiseIslands => raise_islands(),
                     Deferred::Menu { owner, x, y, items, scale, opts } => menu::show_ex(owner, x, y, items, scale, opts),
                     Deferred::CCenter(k, x, y) => crate::ccenter::open(k, x, y),
+                    Deferred::ClosePopup { ccenter: true } => crate::ccenter::dismiss(),
+                    Deferred::ClosePopup { ccenter: false } => menu::dismiss(),
                     Deferred::Nudge(d) => crate::ccenter::volume_nudge(d),
+                    Deferred::About => crate::aboutpc::open(),
+                    Deferred::Wheel(d) => crate::ccenter::volume_wheel(d),
+                    Deferred::Mixer(x, y) => crate::mixer::open(x, y),
                 }
             }
         }
@@ -336,6 +374,28 @@ fn run_deferred_inner() {
 
 fn with_bars<R>(f: impl FnOnce(&mut Bars) -> R) -> Option<R> {
     BARS.with(|b| b.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+}
+
+/// Всплывающее окно получило нажатие по открывшему его пункту.
+pub(crate) fn popup_closed_by_click(owner: Option<HWND>) {
+    let pos = unsafe { GetMessagePos() };
+    let x = (pos as u16 as i16) as i32;
+    let y = ((pos >> 16) as u16 as i16) as i32;
+    let _ = with_bars(|all| {
+        let Some(open) = all.open.as_ref() else { return };
+        if owner != (!open.ccenter).then_some(open.owner) {
+            return;
+        }
+        let mut rc = RECT::default();
+        let _ = unsafe { GetWindowRect(open.owner, &mut rc) };
+        let b = &all.bars[open.bar];
+        if x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
+            && b.hit((x - rc.left) as f32) == Some(open.kind)
+        {
+            all.popup_click = Some((open.bar, open.kind, unsafe { GetMessageTime() }));
+            all.close_open();
+        }
+    });
 }
 
 /// Настройка строки меню (в тестах всегда значение по умолчанию: настоящий файл не читаем).
@@ -443,7 +503,6 @@ fn wide(s: &str) -> Vec<u16> {
 // ---------------------------------------------------------------- системные вызовы без лишних features
 
 mod sys {
-    windows_core::link!("user32.dll" "system" fn LockWorkStation() -> windows_core::BOOL);
     windows_core::link!("powrprof.dll" "system" fn SetSuspendState(bhibernate: u8, bforce: u8, bwakeupeventsdisabled: u8) -> u8);
     windows_core::link!("kernel32.dll" "system" fn GetLocaleInfoW(locale: u32, lctype: u32, lplcdata: windows_core::PWSTR, cchdata: i32) -> i32);
 }
@@ -648,6 +707,9 @@ unsafe extern "system" fn enum_islands(h: HWND, l: LPARAM) -> BOOL {
 
 /// Чёлка должна лежать поверх полосы: поднимаем окна чёлки над нашими (все они TOPMOST).
 fn raise_islands() {
+    if crate::lockscreen::is_showing() {
+        return;
+    }
     let mut v: Vec<HWND> = Vec::new();
     unsafe {
         let _ = EnumWindows(Some(enum_islands), LPARAM(&mut v as *mut _ as isize));
@@ -738,8 +800,18 @@ fn move_to_next_screen(h: HWND) {
     }
 }
 
-unsafe extern "system" fn on_target_event(_hook: HWINEVENTHOOK, _event: u32, h: HWND, obj: i32, child: i32, _thread: u32, _time: u32) {
-    if obj != OBJID_WINDOW.0 || child != 0 || h.0 as isize != TARGET.with(|c| c.get()) {
+unsafe extern "system" fn on_target_event(_hook: HWINEVENTHOOK, event: u32, h: HWND, obj: i32, child: i32, _thread: u32, _time: u32) {
+    if obj != OBJID_WINDOW.0 || child != 0 {
+        return;
+    }
+    let key = h.0 as isize;
+    // закрытие и скрытие окна из строки; движение только если окно сменило монитор (дёшево: без отправки)
+    let fire = TARGETS.with(|t| {
+        t.try_borrow()
+            .map(|v| v.iter().any(|&(w, mon)| w == key && (event != EVENT_OBJECT_LOCATIONCHANGE || MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize != mon)))
+            .unwrap_or(false)
+    });
+    if !fire {
         return;
     }
     let n = NOTIFY.with(|c| c.get());
@@ -748,19 +820,44 @@ unsafe extern "system" fn on_target_event(_hook: HWINEVENTHOOK, _event: u32, h: 
     }
 }
 
-/// Следить за закрытием окна программы из строки (хук только на её процесс, событий мало).
-fn watch_target(root: HWND, pid: u32) {
+/// Следить за окнами из строк всех мониторов: (окно, pid, монитор). Хуки только на процессы этих окон,
+/// старые снимаются, одинаковые не ставятся заново. Пустой список снимает всё (shutdown).
+fn watch_targets(list: &[(isize, u32, isize)]) {
     unsafe {
-        let old = TARGET_HOOK.with(|c| c.replace(0));
-        if old != 0 {
-            let _ = UnhookWinEvent(HWINEVENTHOOK(old as *mut _));
+        let own = GetCurrentProcessId();
+        TARGETS.with(|t| {
+            if let Ok(mut v) = t.try_borrow_mut() {
+                *v = list.iter().filter(|x| x.0 > 0).map(|x| (x.0, x.2)).collect();
+            }
+        });
+        let mut want: Vec<u32> = Vec::new();
+        for &(h, pid, _) in list {
+            if h > 0 && pid != 0 && pid != own && !want.contains(&pid) {
+                want.push(pid);
+            }
         }
-        TARGET.with(|c| c.set(root.0 as isize));
-        if root.0.is_null() || pid == 0 || pid == GetCurrentProcessId() {
-            return;
-        }
-        let h = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, None, Some(on_target_event), pid, 0, WINEVENT_OUTOFCONTEXT);
-        TARGET_HOOK.with(|c| c.set(h.0 as isize));
+        TARGET_HOOKS.with(|th| {
+            let Ok(mut v) = th.try_borrow_mut() else { return };
+            v.retain(|&(pid, a, b)| {
+                if want.contains(&pid) {
+                    return true;
+                }
+                for x in [a, b] {
+                    if x != 0 {
+                        let _ = UnhookWinEvent(HWINEVENTHOOK(x as *mut _));
+                    }
+                }
+                false
+            });
+            for pid in want {
+                if v.iter().any(|x| x.0 == pid) {
+                    continue;
+                }
+                let a = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, None, Some(on_target_event), pid, 0, WINEVENT_OUTOFCONTEXT);
+                let b = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, None, Some(on_target_event), pid, 0, WINEVENT_OUTOFCONTEXT);
+                v.push((pid, a.0 as isize, b.0 as isize));
+            }
+        });
     }
 }
 
@@ -776,25 +873,42 @@ fn cloaked(h: HWND) -> bool {
     }
 }
 
-/// Верхнее по Z видимое окно программы (не наше, не служебное): кого показать, когда прежнее закрылось.
-/// None значит рабочий стол (Finder).
-fn next_app_window() -> Option<HWND> {
+/// Окно программы, которое может стоять в строке: видимое, не свёрнутое, не наше, не служебное.
+fn is_app_window(h: HWND, own: u32) -> bool {
+    unsafe {
+        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || pid_of(h) == own {
+            return false;
+        }
+        let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_TOOLWINDOW.0 != 0 || !GetWindow(h, GW_OWNER).unwrap_or_default().0.is_null() {
+            return false;
+        }
+        let mut rc = RECT::default();
+        let _ = GetWindowRect(h, &mut rc);
+        if rc.right - rc.left <= 40 || rc.bottom - rc.top <= 40 {
+            return false;
+        }
+        !is_desktop_class(&class_of(h)) && !cloaked(h) && winlist::is_on_current_desktop(h)
+    }
+}
+
+/// Для каждого монитора из hmons верхнее по Z окно программы на нём (None: там только рабочий стол).
+/// Один проход по Z-порядку; монитор окна тот, где большая часть окна.
+fn top_windows(hmons: &[isize]) -> Vec<Option<HWND>> {
+    let mut out: Vec<Option<HWND>> = vec![None; hmons.len()];
     unsafe {
         let own = GetCurrentProcessId();
-        let mut h = GetTopWindow(None).ok()?;
-        for _ in 0..600 {
-            if IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() && pid_of(h) != own {
-                let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
-                let owner = GetWindow(h, GW_OWNER).unwrap_or_default();
-                let cls = class_of(h);
-                if is_desktop_class(&cls) {
-                    return None;
-                }
-                let mut rc = RECT::default();
-                let _ = GetWindowRect(h, &mut rc);
-                let big = rc.right - rc.left > 40 && rc.bottom - rc.top > 40;
-                if ex & WS_EX_TOOLWINDOW.0 == 0 && owner.0.is_null() && big && !cloaked(h) && cls != "Shell_TrayWnd" && cls != "Shell_SecondaryTrayWnd" {
-                    return Some(h);
+        let Ok(mut h) = GetTopWindow(None) else { return out };
+        for _ in 0..1000 {
+            if out.iter().all(|o| o.is_some()) {
+                break;
+            }
+            if is_app_window(h, own) {
+                let m = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize;
+                if let Some(i) = hmons.iter().position(|&x| x == m) {
+                    if out[i].is_none() {
+                        out[i] = Some(h);
+                    }
                 }
             }
             h = match GetWindow(h, GW_HWNDNEXT) {
@@ -802,14 +916,27 @@ fn next_app_window() -> Option<HWND> {
                 _ => break,
             };
         }
-        None
     }
+    out
 }
 
-unsafe extern "system" fn on_fg_event(_hook: HWINEVENTHOOK, _event: u32, _h: HWND, _obj: i32, _child: i32, _thread: u32, _time: u32) {
+/// Окно всё ещё годится для строки монитора hmon (живо, видно, не свёрнуто и на этом мониторе).
+fn on_monitor(h: isize, hmon: isize) -> bool {
+    let hwnd = HWND(h as *mut _);
+    alive(h) && unsafe { !IsIconic(hwnd).as_bool() && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize == hmon }
+        && !cloaked(hwnd) && winlist::is_on_current_desktop(hwnd)
+}
+
+unsafe extern "system" fn on_fg_event(_hook: HWINEVENTHOOK, event: u32, h: HWND, obj: i32, child: i32, _thread: u32, _time: u32) {
+    if matches!(event, EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED)
+        && (h.0.is_null() || obj != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 || GetAncestor(h, GA_ROOT) != h)
+    {
+        return;
+    }
     let n = NOTIFY.with(|c| c.get());
     if n != 0 {
-        let _ = PostMessageW(Some(HWND(n as *mut _)), WM_APP_FG, WPARAM(0), LPARAM(0));
+        let msg = if event == EVENT_SYSTEM_DESKTOPSWITCH { WM_APP_DESKTOP_SWITCH } else { WM_APP_FG };
+        let _ = PostMessageW(Some(HWND(n as *mut _)), msg, WPARAM(0), LPARAM(0));
     }
 }
 
@@ -932,17 +1059,23 @@ fn uia_loop(rx: Receiver<UReq>, results: Arc<Mutex<Vec<(u64, isize, Vec<String>)
         }
         let mut cache: Option<(isize, Vec<IUIAutomationElement>)> = None;
         while let Ok(first) = rx.recv() {
-            // из очереди берём только последний запрос меню, нажатия все по порядку
+            // из очереди берём только последний запрос меню для каждого окна (у каждого монитора своё),
+            // нажатия все по порядку
             let mut batch = vec![first];
             while let Ok(r) = rx.try_recv() {
                 batch.push(r);
             }
-            let last_q = batch.iter().rposition(|r| matches!(r, UReq::Query { .. }));
+            let later_q: Vec<bool> = (0..batch.len())
+                .map(|i| match batch[i] {
+                    UReq::Query { hwnd, .. } => batch[i + 1..].iter().any(|r| matches!(r, UReq::Query { hwnd: h2, .. } if *h2 == hwnd)),
+                    _ => false,
+                })
+                .collect();
             for (i, req) in batch.into_iter().enumerate() {
                 match req {
                     UReq::Quit => return,
                     UReq::Query { hwnd, gen } => {
-                        if Some(i) != last_q {
+                        if later_q[i] {
                             continue;
                         }
                         let items = uia_menubar(&auto, hwnd).unwrap_or_default();
@@ -1075,12 +1208,29 @@ pub fn start(hinst: HINSTANCE) {
     if hook.0.is_null() {
         crate::log("строка меню: хук смены активного окна не поставился");
     }
+    // строка каждого монитора показывает программу своего экрана: окно перетащили, свернули или развернули
+    // без смены активного (редкие события, без отправки в чужие процессы)
+    let move_hooks: Vec<HWINEVENTHOOK> = unsafe {
+        [
+            (EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH),
+            (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+        ]
+            .iter()
+            .map(|&(a, b)| {
+                let flags = if a == EVENT_SYSTEM_DESKTOPSWITCH { WINEVENT_OUTOFCONTEXT } else { WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS };
+                SetWinEventHook(a, b, None, Some(on_fg_event), 0, 0, flags)
+            })
+            .filter(|h| !h.0.is_null())
+            .collect()
+    };
     let audio = crate::audio::Audio::new(notify);
     sh.vol = audio.volume();
     let uia = Uia::start(notify);
     let tc = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     TASKBAR_MSG.with(|c| c.set(tc));
-    let mut all = Bars { bars, sh, hook, audio: Some(audio), uia, open: None, cc_closed: None, taskbar_created: tc };
+    let mut all = Bars { bars, sh, hook, move_hooks, audio: Some(audio), uia, open: None, popup_click: None, taskbar_created: tc };
     all.on_foreground();
     all.update_lang();
     for b in all.bars.iter_mut() {
@@ -1111,11 +1261,15 @@ pub fn start(hinst: HINSTANCE) {
 }
 
 pub fn wants_frames() -> bool {
-    with_bars(|b| b.bars.iter().any(|k| k.wants_frames())).unwrap_or(false)
+    with_bars(|all| {
+        all.sync_island_gaps();
+        all.bars.iter().any(|b| b.wants_frames())
+    }).unwrap_or(false)
 }
 
 pub fn frame() {
     with_bars(|all| {
+        all.sync_island_gaps();
         let open = all.open.as_ref().map(|o| (o.bar, o.kind));
         for (i, b) in all.bars.iter_mut().enumerate() {
             if b.wants_frames() {
@@ -1131,10 +1285,13 @@ pub fn shutdown() {
     let taken = BARS.with(|b| b.try_borrow_mut().ok().and_then(|mut g| g.take()));
     if let Some(all) = taken {
         NOTIFY.with(|c| c.set(0));
-        watch_target(HWND::default(), 0);
+        watch_targets(&[]);
         unsafe {
             if !all.hook.0.is_null() {
                 let _ = UnhookWinEvent(all.hook);
+            }
+            for h in &all.move_hooks {
+                let _ = UnhookWinEvent(*h);
             }
         }
         if let Some(u) = &all.uia {
@@ -1199,7 +1356,9 @@ fn reload_now() {
         }
         if menus != all.sh.app_menus {
             all.sh.app_menus = menus;
-            all.sh.fg = 0;
+            for i in 0..all.bars.len() {
+                all.invalidate(i);
+            }
             all.on_foreground();
         }
     });
@@ -1259,6 +1418,22 @@ impl Bars {
         self.sync_pills();
     }
 
+    fn sync_island_gaps(&mut self) {
+        let mut changed = false;
+        for b in &mut self.bars {
+            let half = crate::island::menubar_half_gap(b.hmon);
+            if half != b.island_half_gap {
+                b.island_half_gap = half;
+                b.layout(&self.sh);
+                b.need_frame = true;
+                changed = true;
+            }
+        }
+        if changed {
+            self.sync_pills();
+        }
+    }
+
     fn sync_pills(&mut self) {
         let open = self.open.as_ref().map(|o| (o.bar, o.kind));
         for (i, b) in self.bars.iter_mut().enumerate() {
@@ -1267,47 +1442,105 @@ impl Bars {
         }
     }
 
-    /// Активное окно сменилось (или надо перечитать): имя программы и источник меню.
+    /// Строку монитора i надо перечитать при ближайшем on_foreground.
+    fn invalidate(&mut self, i: usize) {
+        if let Some(b) = self.bars.get_mut(i) {
+            b.app.fg = -1;
+            b.app.desktop = false;
+        }
+    }
+
+    /// Активное окно сменилось (или окно переехало, свернулось, закрылось): у каждой полосы своя программа.
+    /// Правило: окно переднего плана, если оно на этом мониторе; иначе верхнее по Z окно программы на этом
+    /// мониторе; иначе Finder (рабочий стол). Пока впереди наше окно (меню, панель), строки не меняются,
+    /// если их окна живы и на своих мониторах.
     fn on_foreground(&mut self) {
         let fg = unsafe { GetForegroundWindow() };
         let own = unsafe { GetCurrentProcessId() };
         let ours = fg.0.is_null() || pid_of(fg) == own;
-        // своё окно (меню, панель) в фокусе: оставляем прежнюю программу, пока её окно живо;
-        // закрылась или спряталась: берём следующее окно по Z, как macOS
-        if ours && self.sh.fg != 0 && (alive(self.sh.fg) || self.sh.desktop) {
-            return;
+        let mut fg_root = HWND::default();
+        let mut fg_mon = 0isize;
+        let mut fg_desktop = false;
+        if !ours {
+            fg_root = unsafe { GetAncestor(fg, GA_ROOT) };
+            if fg_root.0.is_null() {
+                fg_root = fg;
+            }
+            fg_desktop = is_desktop_class(&class_of(fg_root));
+            if fg_desktop || winlist::is_on_current_desktop(fg_root) {
+                self.sh.fg = fg_root.0 as isize;
+            } else {
+                self.sh.fg = 0;
+            }
+            fg_mon = if fg_desktop {
+                // щелчок по рабочему столу: Finder на том экране, где курсор
+                let mut pt = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                    MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST).0 as isize
+                }
+            } else if self.sh.fg != 0 {
+                unsafe { MonitorFromWindow(fg_root, MONITOR_DEFAULTTONEAREST).0 as isize }
+            } else {
+                0
+            };
         }
-        let root = if !ours {
-            unsafe { GetAncestor(fg, GA_ROOT) }
-        } else {
-            next_app_window().unwrap_or_else(|| unsafe { GetShellWindow() })
-        };
-        let key = root.0 as isize;
+        let hmons: Vec<isize> = self.bars.iter().map(|b| b.hmon).collect();
+        let mut tops: Option<Vec<Option<HWND>>> = None;
+        let mut changed = false;
         for i in 0..self.bars.len() {
-            self.check_fullscreen(i, root);
+            let hm = hmons[i];
+            let cur = &self.bars[i].app;
+            let want = if !ours && fg_mon == hm {
+                if fg_desktop {
+                    HWND::default()
+                } else {
+                    fg_root
+                }
+            } else if ours && cur.fg != -1 && (cur.desktop || on_monitor(cur.fg, hm)) {
+                // впереди наше окно (меню, панель): программа этого экрана остаётся, пока её окно здесь
+                continue;
+            } else {
+                tops.get_or_insert_with(|| top_windows(&hmons))[i].unwrap_or_default()
+            };
+            self.check_fullscreen(i, want);
+            if self.bars[i].app.fg == want.0 as isize {
+                continue;
+            }
+            self.set_bar_app(i, want);
+            changed = true;
         }
-        if key == self.sh.fg && key != 0 {
-            return;
+        let list: Vec<(isize, u32, isize)> = self.bars.iter().map(|b| (b.app.fg, b.app.pid, b.hmon)).collect();
+        watch_targets(&list);
+        self.update_lang();
+        if changed {
+            self.relayout();
         }
-        self.sh.fg = key;
-        let cls = class_of(root);
-        let pid = pid_of(root);
-        self.sh.pid = pid;
-        watch_target(root, pid);
-        let exe = exe_path(pid);
-        let exe_l = exe.to_lowercase();
+    }
+
+    /// Прочитать программу окна root (null: рабочий стол) в строку монитора i: имя, источник меню, действия.
+    fn set_bar_app(&mut self, i: usize, root: HWND) {
+        let key = root.0 as isize;
+        let mut a = AppState::new();
+        a.fg = key;
+        if !root.0.is_null() {
+            let cls = class_of(root);
+            a.pid = pid_of(root);
+            a.desktop = is_desktop_class(&cls);
+            a.path = exe_path(a.pid);
+        }
+        let exe_l = a.path.to_lowercase();
         let file = exe_l.rsplit('\\').next().unwrap_or("").to_string();
-        self.sh.desktop = root.0.is_null() || is_desktop_class(&cls);
-        self.sh.app = if self.sh.desktop || file == "explorer.exe" {
+        a.app = if a.desktop || file == "explorer.exe" {
             "Finder".into()
         } else {
-            let id = if file == "applicationframehost.exe" { aumid_of(root).unwrap_or_else(|| exe.clone()) } else { exe.clone() };
+            let id = if file == "applicationframehost.exe" { aumid_of(root).unwrap_or_else(|| a.path.clone()) } else { a.path.clone() };
             if let Some(n) = self.sh.names.get(&id) {
                 n.clone()
             } else {
                 let mut n = crate::icons::display_name(&id);
                 if n.trim().is_empty() {
-                    n = exe_stem(&exe);
+                    n = exe_stem(&a.path);
                 }
                 if n.trim().is_empty() {
                     n = "Программа".into();
@@ -1316,32 +1549,29 @@ impl Bars {
                 n
             }
         };
-        self.sh.exe = file.clone();
-        self.sh.win32.clear();
-        self.sh.tops.clear();
-        self.sh.source = Source::Generic;
+        a.exe = file.clone();
+        a.actions = if a.desktop { &[] } else { appactions::for_exe(&a.path) };
+        a.source = Source::Generic;
         if !self.sh.app_menus {
-            self.sh.source = Source::Off;
-        } else if !self.sh.desktop {
+            a.source = Source::Off;
+        } else if !a.desktop {
             let hm = unsafe { GetMenu(root) };
             let entries = read_menu(hm);
             if entries.iter().any(|e| !e.sep) {
-                self.sh.source = Source::Win32(hm.0 as isize);
-                self.sh.tops = entries.iter().filter(|e| !e.sep).map(|e| e.text.clone()).collect();
-                self.sh.win32 = entries.into_iter().filter(|e| !e.sep).collect();
+                a.source = Source::Win32(hm.0 as isize);
+                a.tops = entries.iter().filter(|e| !e.sep).map(|e| e.text.clone()).collect();
+                a.win32 = entries.into_iter().filter(|e| !e.sep).collect();
             } else if !UIA_SKIP.contains(&file.as_str()) && self.uia.is_some() {
                 self.sh.uia_gen += 1;
                 let gen = self.sh.uia_gen;
                 if let Some(c) = self.sh.uia_cache.get(&key).cloned() {
                     // уже знаем: показываем сразу, а в фоне проверяем
-                    if c.is_empty() {
-                        self.sh.source = Source::Generic;
-                    } else {
-                        self.sh.source = Source::Uia;
-                        self.sh.tops = c;
+                    if !c.is_empty() {
+                        a.source = Source::Uia;
+                        a.tops = c;
                     }
                 } else {
-                    self.sh.source = Source::Pending;
+                    a.source = Source::Pending;
                     unsafe {
                         SetTimer(Some(self.bars[0].hwnd), T_UIA, 450, None);
                     }
@@ -1351,11 +1581,10 @@ impl Bars {
                 }
             }
         }
-        if self.sh.source == Source::Generic && !self.sh.desktop {
-            self.sh.tops = vec!["Окно".into()];
+        if a.source == Source::Generic && !a.desktop {
+            a.tops = generic_tops(a.actions);
         }
-        self.update_lang();
-        self.relayout();
+        self.bars[i].app = a;
     }
 
     fn uia_results(&mut self) {
@@ -1366,14 +1595,16 @@ impl Bars {
                 self.sh.uia_cache.clear();
             }
             self.sh.uia_cache.insert(hwnd, names.clone());
-            if hwnd != self.sh.fg || !matches!(self.sh.source, Source::Pending | Source::Uia | Source::Generic) {
-                continue;
-            }
-            let (src, tops) = if names.is_empty() { (Source::Generic, vec!["Окно".to_string()]) } else { (Source::Uia, names) };
-            if src != self.sh.source || tops != self.sh.tops {
-                self.sh.source = src;
-                self.sh.tops = tops;
-                changed = true;
+            for b in self.bars.iter_mut() {
+                if hwnd != b.app.fg || !matches!(b.app.source, Source::Pending | Source::Uia | Source::Generic) {
+                    continue;
+                }
+                let (src, tops) = if names.is_empty() { (Source::Generic, generic_tops(b.app.actions)) } else { (Source::Uia, names.clone()) };
+                if src != b.app.source || tops != b.app.tops {
+                    b.app.source = src;
+                    b.app.tops = tops;
+                    changed = true;
+                }
             }
         }
         if changed {
@@ -1465,7 +1696,7 @@ impl Bars {
         let mut m = MB::default();
         m.item("Об этом ПК", Action::Do(Cmd::About));
         m.sep();
-        m.item("Системные настройки…", Action::Do(Cmd::SysSettings));
+        m.item("Параметры Windows…", Action::Do(Cmd::SysSettings));
         m.item("Диспетчер задач", Action::Do(Cmd::TaskMgr));
         m.sep();
         m.item("Режим сна", Action::Do(Cmd::Sleep));
@@ -1486,42 +1717,65 @@ impl Bars {
         m
     }
 
-    fn fg_hwnd(&self) -> Option<HWND> {
-        (self.sh.fg != 0 && !self.sh.desktop).then(|| HWND(self.sh.fg as *mut _))
+    /// Окно программы из строки монитора bar (None: рабочий стол).
+    fn fg_hwnd(&self, bar: usize) -> Option<HWND> {
+        let a = &self.bars.get(bar)?.app;
+        (a.fg > 0 && !a.desktop).then(|| HWND(a.fg as *mut _))
+            .filter(|&h| winlist::is_on_current_desktop(h))
     }
 
-    fn app_menu(&self) -> MB {
+    fn app_menu(&self, bar: usize) -> MB {
         let mut m = MB::default();
-        let name = self.sh.app.clone();
-        if self.sh.desktop || self.sh.exe == "explorer.exe" {
+        let a = &self.bars[bar].app;
+        let name = a.app.clone();
+        if a.desktop || a.exe == "explorer.exe" {
             m.item("Новое окно Finder", Action::Do(Cmd::NewFinder));
-            if self.sh.desktop {
+            if a.desktop {
                 return m;
             }
             m.sep();
         }
-        let zoomed = self.fg_hwnd().map(|h| unsafe { IsZoomed(h).as_bool() }).unwrap_or(false);
+        let zoomed = self.fg_hwnd(bar).map(|h| unsafe { IsZoomed(h).as_bool() }).unwrap_or(false);
         m.item(&format!("Скрыть {name}"), Action::Do(Cmd::Hide));
-        m.item("Свернуть", Action::Do(Cmd::Minimize));
-        m.item(if zoomed { "Восстановить" } else { "Развернуть" }, Action::Do(Cmd::Maximize));
+        m.item("Свернуть в Док", Action::Do(Cmd::Minimize));
+        m.item(if zoomed { "Обычный размер окна" } else { "Развернуть на весь экран" }, Action::Do(Cmd::Maximize));
         m.sep();
         m.item("Закрыть окно", Action::Do(Cmd::CloseWin));
         m.add(&format!("Завершить {name}"), Action::Do(Cmd::Quit), false, true, false, "", false);
         m
     }
 
-    fn window_menu(&self) -> MB {
+    /// Пункты действий программы с заголовком меню title (appactions.rs), подпись справа: сочетание клавиш.
+    fn add_actions(&self, bar: usize, m: &mut MB, title: &str) {
+        for (i, a) in self.bars[bar].app.actions.iter().enumerate() {
+            if a.menu == title {
+                m.add(a.label, Action::App(i), false, false, false, &a.hint(), false);
+            }
+        }
+    }
+
+    fn window_menu(&self, bar: usize) -> MB {
         let mut m = MB::default();
-        let h = self.fg_hwnd();
+        let h = self.fg_hwnd(bar);
         let zoomed = h.map(|h| unsafe { IsZoomed(h).as_bool() }).unwrap_or(false);
         let top = h.map(|h| unsafe { GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }).unwrap_or(false);
-        m.item("Свернуть", Action::Do(Cmd::Minimize));
-        m.item(if zoomed { "Восстановить" } else { "Развернуть" }, Action::Do(Cmd::Maximize));
+        // действия программы из «Окно» (например, «Загрузки» браузера) сверху, как в macOS
+        self.add_actions(bar, &mut m, "Окно");
+        m.sep();
+        m.item("Свернуть в Док", Action::Do(Cmd::Minimize));
+        m.item(if zoomed { "Обычный размер окна" } else { "Развернуть на весь экран" }, Action::Do(Cmd::Maximize));
         if monitors().len() > 1 {
-            m.item("Переместить на другой экран", Action::Do(Cmd::MoveScreen));
+            m.item("Перенести на другой экран", Action::Do(Cmd::MoveScreen));
         }
         m.sep();
         m.add("Поверх всех окон", Action::Do(Cmd::Topmost), top, false, false, "", false);
+        m
+    }
+
+    /// Меню действий программы без родного меню («Файл», «История»...).
+    fn actions_menu(&self, bar: usize, title: &str) -> MB {
+        let mut m = MB::default();
+        self.add_actions(bar, &mut m, title);
         m
     }
 
@@ -1555,13 +1809,13 @@ impl Bars {
     }
 
     fn open_win32_top(&mut self, bar: usize, kind: Kind, i: usize, at: Option<(i32, i32, f32, HWND)>) {
-        let Source::Win32(hm) = self.sh.source else { return };
-        let Some(e) = self.sh.win32.get(i).cloned() else { return };
-        let Some(app) = self.fg_hwnd() else { return };
+        let Source::Win32(hm) = self.bars[bar].app.source else { return };
+        let Some(e) = self.bars[bar].app.win32.get(i).cloned() else { return };
+        let Some(app) = self.fg_hwnd(bar) else { return };
         let top = HMENU(hm as *mut _);
         if !unsafe { IsMenu(top).as_bool() } {
             // меню программы сменилось: перечитаем
-            self.sh.fg = 0;
+            self.invalidate(bar);
             self.on_foreground();
             return;
         }
@@ -1584,13 +1838,28 @@ impl Bars {
 
     /// Нажатие на пункт полосы.
     fn activate(&mut self, bar: usize, kind: Kind) {
+        if let Some(open) = &self.open {
+            let ccenter = open.ccenter;
+            let visible = if ccenter { crate::ccenter::is_open() } else { menu::is_open() };
+            if open.bar == bar && open.kind == kind && visible {
+                self.close_open();
+                defer(Deferred::ClosePopup { ccenter });
+                return;
+            }
+            if !visible {
+                self.close_open();
+            } else if ccenter == kind.is_menu() {
+                self.close_open();
+                defer(Deferred::ClosePopup { ccenter });
+            }
+        }
         match kind {
             Kind::Logo => {
                 let mb = self.logo_menu();
                 self.show_mb(bar, kind, mb, Vec::new(), None);
             }
             Kind::App => {
-                let mb = self.app_menu();
+                let mb = self.app_menu(bar);
                 self.show_mb(bar, kind, mb, Vec::new(), None);
             }
             Kind::Lang => {
@@ -1600,7 +1869,7 @@ impl Bars {
             Kind::More => {
                 let shown = self.bars[bar].slots.iter().filter(|s| matches!(s.kind, Kind::Menu(_))).count();
                 let mut mb = MB::default();
-                for (i, t) in self.sh.tops.iter().enumerate().skip(shown) {
+                for (i, t) in self.bars[bar].app.tops.iter().enumerate().skip(shown) {
                     mb.add(t, Action::Top(i), false, false, false, "", true);
                 }
                 self.show_mb(bar, kind, mb, Vec::new(), None);
@@ -1612,13 +1881,6 @@ impl Bars {
                     Kind::Control => crate::ccenter::Kind::Control,
                     _ => crate::ccenter::Kind::Calendar,
                 };
-                // тот же клик закрыл панель: не открываем её снова
-                if let Some((k, t)) = self.cc_closed {
-                    if k == kind && t.elapsed() < Duration::from_millis(350) {
-                        self.cc_closed = None;
-                        return;
-                    }
-                }
                 let b = &self.bars[bar];
                 let Some(sl) = b.slots.iter().find(|s| s.kind == kind) else { return };
                 let mut wr = RECT::default();
@@ -1636,11 +1898,11 @@ impl Bars {
     }
 
     fn open_top(&mut self, bar: usize, kind: Kind, i: usize, at: Option<(i32, i32, f32, HWND)>) {
-        match self.sh.source {
+        match self.bars[bar].app.source {
             Source::Win32(_) => self.open_win32_top(bar, kind, i, at),
             Source::Uia => {
                 if let Some(u) = &self.uia {
-                    let _ = u.tx.send(UReq::Invoke { hwnd: self.sh.fg, idx: i });
+                    let _ = u.tx.send(UReq::Invoke { hwnd: self.bars[bar].app.fg, idx: i });
                 }
                 // родное подменю программы откроется само: только мигнуть подсветкой
                 self.bars[bar].hl_p.set(1.0);
@@ -1648,7 +1910,8 @@ impl Bars {
                 self.bars[bar].need_frame = true;
             }
             _ => {
-                let mb = self.window_menu();
+                let title = self.bars[bar].app.tops.get(i).cloned().unwrap_or_default();
+                let mb = if title == "Окно" || title.is_empty() { self.window_menu(bar) } else { self.actions_menu(bar, &title) };
                 self.show_mb(bar, kind, mb, Vec::new(), at);
             }
         }
@@ -1672,7 +1935,7 @@ impl Bars {
             return;
         };
         let at = Some((open.x, open.y, open.scale, open.owner));
-        let app = self.fg_hwnd();
+        let app = self.fg_hwnd(open.bar);
         match act {
             Action::None => {}
             Action::Command(cmd) => {
@@ -1703,8 +1966,16 @@ impl Bars {
                 }
             }
             Action::Top(i) => self.open_top(open.bar, open.kind, i, at),
+            Action::App(i) => {
+                if let (Some(h), Some(a)) = (app, self.bars.get(open.bar).and_then(|b| b.app.actions.get(i))) {
+                    crate::log(&format!("строка меню: действие «{}» для {}", a.label, self.bars[open.bar].app.exe));
+                    appactions::run(h.0 as isize, a);
+                }
+            }
             Action::Layout(hkl) => {
-                if let Some(h) = app.or_else(|| Some(unsafe { GetForegroundWindow() })) {
+                // раскладка для окна, где сейчас ввод (настоящий передний план), а не для окна соседнего экрана
+                let h = if self.sh.fg != 0 { HWND(self.sh.fg as *mut _) } else { unsafe { GetForegroundWindow() } };
+                if !h.0.is_null() {
                     unsafe {
                         let _ = PostMessageW(Some(h), WM_INPUTLANGCHANGEREQUEST, WPARAM(0), LPARAM(hkl));
                     }
@@ -1749,10 +2020,11 @@ impl Bars {
     }
 
     fn run_cmd(&mut self, c: Cmd, bar: usize, kind: Kind, at: Option<(i32, i32, f32, HWND)>) {
-        let app = self.fg_hwnd();
+        let app = self.fg_hwnd(bar);
+        let pid = self.bars.get(bar).map(|b| b.app.pid).unwrap_or(0);
         unsafe {
             match c {
-                Cmd::About => crate::winlist::launch("ms-settings:about", ""),
+                Cmd::About => defer(Deferred::About),
                 Cmd::SysSettings => crate::winlist::launch("ms-settings:", ""),
                 Cmd::TaskMgr => crate::winlist::launch("taskmgr.exe", ""),
                 Cmd::NewFinder => crate::winlist::launch("explorer.exe", ""),
@@ -1778,17 +2050,17 @@ impl Bars {
                     run_hidden("shutdown.exe", &["/l"]);
                 }
                 Cmd::Lock => {
-                    let _ = sys::LockWorkStation();
+                    crate::lockscreen::request_lock();
                 }
                 Cmd::Cancel => {}
                 Cmd::Hide => {
-                    for h in windows_of(self.sh.pid) {
-                        let _ = ShowWindowAsync(h, SW_MINIMIZE);
+                    for h in windows_of(pid) {
+                        crate::winlist::minimize(h.0 as isize);
                     }
                 }
                 Cmd::Minimize => {
                     if let Some(h) = app {
-                        let _ = ShowWindowAsync(h, SW_MINIMIZE);
+                        crate::winlist::minimize(h.0 as isize);
                     }
                 }
                 Cmd::Maximize => {
@@ -1798,12 +2070,17 @@ impl Bars {
                 }
                 Cmd::CloseWin => {
                     if let Some(h) = app {
-                        let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+                        // закреплённое окно AquaShell не закрывает (pins.rs)
+                        if crate::pins::is_pinned(h.0 as isize) {
+                            crate::log("строка меню: окно закреплено, «Закрыть окно» пропущено");
+                        } else {
+                            let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
                     }
                 }
                 Cmd::Quit => {
-                    // вежливо: WM_CLOSE всем главным окнам программы (несохранённое она спросит сама)
-                    for h in windows_of(self.sh.pid) {
+                    // вежливо: WM_CLOSE всем главным окнам программы (несохранённое она спросит сама); закреплённые не трогаем
+                    for h in closable(windows_of(pid)) {
                         let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
                     }
                 }
@@ -1836,15 +2113,11 @@ impl Bars {
         let (okind, obar, occ) = (open.kind, open.bar, open.ccenter);
         if occ {
             if !crate::ccenter::is_open() {
-                // панель закрылась сама (клик мимо, Esc)
-                self.cc_closed = Some((okind, Instant::now()));
                 self.close_open();
             }
             return;
         }
         if !menu::is_open() {
-            // меню уже закрывается или не открылось вовсе (show_ex мог упасть): иначе таймер 30 мс
-            // крутился бы вечно, а повторный клик по тому же пункту ничего бы не делал (same_open)
             self.close_open();
             return;
         }
@@ -1863,7 +2136,7 @@ impl Bars {
             let hit = self.bars[i].hit((pt.x - wr.left) as f32);
             if let Some(k) = hit {
                 if k.is_menu() && (k != okind || i != obar) {
-                    if matches!(k, Kind::Menu(_)) && self.sh.source == Source::Uia {
+                    if matches!(k, Kind::Menu(_)) && self.bars[i].app.source == Source::Uia {
                         return;
                     }
                     self.activate(i, k);
@@ -1926,28 +2199,44 @@ impl Bars {
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 let (x, _) = xy();
                 let hit = self.bars[bi].hit(x);
+                let closed = self.popup_click.take();
                 if let Some(k) = hit {
+                    if closed == Some((bi, k, unsafe { GetMessageTime() })) {
+                        return Some(LRESULT(0));
+                    }
                     let b = &mut self.bars[bi];
                     b.pressed = Some(k);
                     b.hl_p.set(1.0);
                     b.hover = Some(k);
                     b.need_frame = true;
-                    let same_open = self.open.as_ref().map(|o| o.kind == k && o.bar == bi).unwrap_or(false);
-                    if !same_open {
-                        self.activate(bi, k);
-                    }
+                    self.activate(bi, k);
                     self.sync_pills();
                 }
                 Some(LRESULT(0))
             }
             WM_LBUTTONUP => {
+                self.popup_click = None;
                 let b = &mut self.bars[bi];
                 b.pressed = None;
                 b.hl_p.set(0.0);
                 b.need_frame = true;
                 Some(LRESULT(0))
             }
-            WM_RBUTTONUP => Some(LRESULT(0)),
+            WM_RBUTTONUP => {
+                let (x, _) = xy();
+                if self.bars[bi].hit(x) == Some(Kind::Volume) {
+                    // правый клик по значку звука: микшер приложений под значком
+                    let b = &self.bars[bi];
+                    if let Some(sl) = b.slots.iter().find(|s| s.kind == Kind::Volume) {
+                        let mut wr = RECT::default();
+                        unsafe {
+                            let _ = GetWindowRect(b.hwnd, &mut wr);
+                        }
+                        defer(Deferred::Mixer(wr.left + sl.r.round() as i32, wr.top + b.g.h as i32));
+                    }
+                }
+                Some(LRESULT(0))
+            }
             WM_MOUSEWHEEL => {
                 let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
                 let (sx, _) = xy();
@@ -1956,8 +2245,8 @@ impl Bars {
                     let _ = GetWindowRect(hwnd, &mut wr);
                 }
                 if self.bars[bi].hit(sx - wr.left as f32) == Some(Kind::Volume) && delta != 0 {
-                    let steps = (delta.abs() / 120).max(1);
-                    defer(Deferred::Nudge(delta.signum() * 2 * steps));
+                    // дельту не округляем: точные колёса шлют по 10-40, ccenter копит их до шага
+                    defer(Deferred::Wheel(delta));
                 }
                 Some(LRESULT(0))
             }
@@ -1967,6 +2256,14 @@ impl Bars {
                 Some(LRESULT(0))
             }
             WM_APP_FG => {
+                self.on_foreground();
+                Some(LRESULT(0))
+            }
+            WM_APP_DESKTOP_SWITCH => {
+                if self.open.as_ref().is_some_and(|o| !o.ccenter) {
+                    defer(Deferred::ClosePopup { ccenter: false });
+                    self.close_open();
+                }
                 self.on_foreground();
                 Some(LRESULT(0))
             }
@@ -2032,6 +2329,10 @@ impl Bars {
                         if self.bars.iter().any(|b| !b.hidden) {
                             self.update_lang();
                         }
+                        // страховка к хукам: окно строки пропало или ушло с монитора (три дешёвых вызова на полосу)
+                        if self.bars.iter().any(|b| !b.app.desktop && !on_monitor(b.app.fg, b.hmon)) {
+                            self.on_foreground();
+                        }
                     }
                     T_TRACK => self.track(),
                     T_LANG => {
@@ -2044,10 +2345,14 @@ impl Bars {
                         unsafe {
                             let _ = KillTimer(Some(hwnd), T_UIA);
                         }
-                        if self.sh.source == Source::Pending {
+                        let mut any = false;
+                        for b in self.bars.iter_mut().filter(|b| b.app.source == Source::Pending) {
                             // UI Automation молчит: общее меню, ответ ещё может прийти и заменить его
-                            self.sh.source = Source::Generic;
-                            self.sh.tops = vec!["Окно".into()];
+                            b.app.source = Source::Generic;
+                            b.app.tops = generic_tops(b.app.actions);
+                            any = true;
+                        }
+                        if any {
                             self.relayout();
                         }
                     }
@@ -2093,6 +2398,11 @@ impl Bars {
             _ => None,
         }
     }
+}
+
+/// Окна, которые AquaShell может закрыть: без закреплённых (pins.rs).
+fn closable(v: Vec<HWND>) -> Vec<HWND> {
+    v.into_iter().filter(|h| !crate::pins::is_pinned(h.0 as isize)).collect()
 }
 
 /// Позиция пункта по тексту (для WM_INITMENUPOPUP).
@@ -2216,6 +2526,8 @@ impl Bar {
                 backdrop,
                 brush,
                 fonts,
+                app: AppState::new(),
+                island_half_gap: crate::island::menubar_half_gap(hmon),
                 slots: Vec::new(),
                 hover: None,
                 pressed: None,
@@ -2344,39 +2656,15 @@ impl Bar {
         let w = self.g.w as f32;
         let cx = w / 2.0;
         let pad = 9.0 * s;
-        let mut slots = Vec::new();
-        // слева
-        let mut x = 8.0 * s;
-        slots.push(Slot { kind: Kind::Logo, l: x, r: x + 30.0 * s });
-        x += 30.0 * s + 2.0 * s;
-        let left_limit = cx - HOLE_HALF * s;
-        let name_w = self.measure(&sh.app, &self.fonts.bold).min(220.0 * s);
-        let r = (x + name_w + 2.0 * pad).min(left_limit);
-        if r > x + 2.0 * pad {
-            slots.push(Slot { kind: Kind::App, l: x, r });
-            x = r;
-        }
-        let more_w = 28.0 * s;
-        for (i, t) in sh.tops.iter().enumerate() {
-            let tw = self.measure(t, &self.fonts.text).min(200.0 * s) + 2.0 * pad;
-            let last = i + 1 == sh.tops.len();
-            let lim = if last { left_limit } else { left_limit - more_w };
-            if x + tw > lim {
-                if x + more_w <= left_limit {
-                    slots.push(Slot { kind: Kind::More, l: x, r: x + more_w });
-                }
-                break;
-            }
-            slots.push(Slot { kind: Kind::Menu(i), l: x, r: x + tw });
-            x += tw;
-        }
-        // справа налево: часы, центр управления, громкость, язык
-        let right_limit = cx + HOLE_HALF * s;
+        // Справа налево: часы, центр управления, громкость, язык.
+        let mut right = Vec::new();
+        let has_island = self.island_half_gap > 0.0;
+        let right_limit = if has_island { cx + self.island_half_gap } else { 46.0 * s };
         let mut x = w - 8.0 * s;
         let clock_w = self.measure(&sh.clock, &self.fonts.text) + 2.0 * pad;
         let mut push_r = |kind: Kind, wd: f32, x: &mut f32| {
             if *x - wd >= right_limit {
-                slots.push(Slot { kind, l: *x - wd, r: *x });
+                right.push(Slot { kind, l: *x - wd, r: *x });
                 *x -= wd + 2.0 * s;
             }
         };
@@ -2387,6 +2675,33 @@ impl Bar {
             let lw = (self.measure(&sh.lang, &self.fonts.lang) + 8.0 * s).max(18.0 * s) + 14.0 * s;
             push_r(Kind::Lang, lw, &mut x);
         }
+        let left_limit = if has_island { cx - self.island_half_gap } else { x - pad };
+        let mut slots = Vec::new();
+        // слева
+        let mut x = 8.0 * s;
+        slots.push(Slot { kind: Kind::Logo, l: x, r: x + 30.0 * s });
+        x += 30.0 * s + 2.0 * s;
+        let name_w = self.measure(&self.app.app, &self.fonts.bold).min(220.0 * s);
+        let r = (x + name_w + 2.0 * pad).min(left_limit);
+        if r > x + 2.0 * pad {
+            slots.push(Slot { kind: Kind::App, l: x, r });
+            x = r;
+        }
+        let more_w = 28.0 * s;
+        for (i, t) in self.app.tops.iter().enumerate() {
+            let tw = self.measure(t, &self.fonts.text).min(200.0 * s) + 2.0 * pad;
+            let last = i + 1 == self.app.tops.len();
+            let lim = if last { left_limit } else { left_limit - more_w };
+            if x + tw > lim {
+                if x + more_w <= left_limit {
+                    slots.push(Slot { kind: Kind::More, l: x, r: x + more_w });
+                }
+                break;
+            }
+            slots.push(Slot { kind: Kind::Menu(i), l: x, r: x + tw });
+            x += tw;
+        }
+        slots.extend(right);
         self.slots = slots;
         if let Some(h) = self.hover {
             if !self.slots.iter().any(|s| s.kind == h) {
@@ -2529,9 +2844,9 @@ impl Bar {
                         d.DrawEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { x: mid, y: cy }, radiusX: rr, radiusY: rr }, &self.brush, 1.9 * s, None);
                         d.FillEllipse(&D2D1_ELLIPSE { point: windows_numerics::Vector2 { x: mid + 2.4 * s, y: cy - 2.4 * s }, radiusX: 1.35 * s, radiusY: 1.35 * s }, &self.brush);
                     }
-                    Kind::App => self.draw_text(&sh.app, &self.fonts.bold, rect(l + 6.0 * s, 0.0, r - 6.0 * s, h), white),
+                    Kind::App => self.draw_text(&self.app.app, &self.fonts.bold, rect(l + 6.0 * s, 0.0, r - 6.0 * s, h), white),
                     Kind::Menu(i) => {
-                        if let Some(t) = sh.tops.get(i) {
+                        if let Some(t) = self.app.tops.get(i) {
                             self.draw_text(t, &self.fonts.text, rect(l + 4.0 * s, 0.0, r - 4.0 * s, h), color(1.0, 1.0, 1.0, 0.92));
                         }
                     }
@@ -2713,13 +3028,14 @@ mod tests {
                 let mut b = Bar::new(hinst, hmon.0 as isize, mon, s, s, w, false).expect("полоса");
                 assert!(!IsWindowVisible(b.hwnd).as_bool());
                 assert_eq!(b.g.h, (28.0f32 * s).round() as u32, "высота как у закрытой чёлки");
-                sh.app = app.into();
-                sh.tops = tops.iter().map(|t| t.to_string()).collect();
+                b.app.app = app.into();
+                b.app.tops = tops.iter().map(|t| t.to_string()).collect();
+                b.island_half_gap = 104.0 * s;
                 b.layout(&sh);
                 // ничего не заходит в зону под чёлкой
                 let cx = w as f32 / 2.0;
                 for sl in &b.slots {
-                    assert!(sl.r <= cx - HOLE_HALF * s + 0.5 || sl.l >= cx + HOLE_HALF * s - 0.5, "пункт {:?} под чёлкой", sl.kind);
+                    assert!(sl.r <= cx - b.island_half_gap + 0.5 || sl.l >= cx + b.island_half_gap - 0.5, "пункт {:?} под чёлкой", sl.kind);
                 }
                 b.hover = hover;
                 b.set_pill(open.or(hover));
@@ -2805,6 +3121,79 @@ mod tests {
         th.join().unwrap();
     }
 
+    /// Браузер без родного меню: строка с меню действий (Файл, История, Окно) и сами меню на стекле.
+    /// cargo test --release menubar_browser_png -- --nocapture
+    #[test]
+    fn menubar_browser_png() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let hinst: HINSTANCE = GetModuleHandleW(None).expect("module").into();
+            assert!(register_class(hinst));
+            let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(hmon, &mut mi);
+            let s = 1.5;
+            let w = 1800u32;
+            let mut mon = mi.rcMonitor;
+            mon.right = mon.left + w as i32;
+            let dir = env!("CARGO_MANIFEST_DIR");
+            let acts = appactions::for_exe("C:\\Program Files\\Yandex\\YandexBrowser\\Application\\browser.exe");
+            let mut sh = Shared::new();
+            sh.clock = "5 декабря, Сб 12:34".into();
+            sh.lang = "RU".into();
+            let mut b = Bar::new(hinst, hmon.0 as isize, mon, s, s, w, false).expect("полоса");
+            b.app.app = "Яндекс Браузер".into();
+            b.app.actions = acts;
+            b.app.tops = generic_tops(acts);
+            assert_eq!(b.app.tops, ["Файл", "Вид", "История", "Вкладки", "Окно"]);
+            b.layout(&sh);
+            b.hover = Some(Kind::Menu(0));
+            b.set_pill(Some(Kind::Menu(0)));
+            b.hl_a.snap(1.0);
+            b.render(&sh, Some(Kind::Menu(0)));
+            let px = read_back(&b.g);
+            save_png(&px, b.g.w, b.g.h, &format!("{dir}\\menubar_browser_bar.png"));
+            let _ = DestroyWindow(b.hwnd);
+            // меню «Файл», «История» и «Окно» (как window_menu: действия «Окно» сверху)
+            for (title, file) in [("Файл", "menubar_browser_file.png"), ("История", "menubar_browser_history.png"), ("Окно", "menubar_browser_window.png")] {
+                let mut m = MB::default();
+                for (i, a) in acts.iter().enumerate() {
+                    if a.menu == title {
+                        m.add(a.label, Action::App(i), false, false, false, &a.hint(), false);
+                    }
+                }
+                if title == "Окно" {
+                    m.sep();
+                    m.item("Свернуть в Док", Action::Do(Cmd::Minimize));
+                    m.item("Обычный размер окна", Action::Do(Cmd::Maximize));
+                    m.item("Перенести на другой экран", Action::Do(Cmd::MoveScreen));
+                    m.sep();
+                    m.add("Поверх всех окон", Action::Do(Cmd::Topmost), true, false, false, "", false);
+                }
+                assert!(!m.items.is_empty());
+                let width = menu_width(&m.items, &m.extras);
+                crate::menu::jumplist_preview::render_png(m.items, menu::Opts { extras: m.extras, align_left: true, width: Some(width) }, s, &format!("{dir}\\{file}"), true);
+            }
+        }
+    }
+
+    /// Строка каждого монитора берёт верхнее окно своего экрана: проверка на настоящих окнах (только чтение).
+    #[test]
+    fn menubar_top_windows_per_monitor() {
+        let mons: Vec<isize> = monitors().iter().map(|m| m.0).collect();
+        let t = top_windows(&mons);
+        assert_eq!(t.len(), mons.len());
+        for (i, w) in t.iter().enumerate() {
+            if let Some(h) = w {
+                let m = unsafe { MonitorFromWindow(*h, MONITOR_DEFAULTTONEAREST).0 as isize };
+                assert_eq!(m, mons[i], "окно не с того монитора");
+                println!("монитор {i}: {} [{}]", exe_path(pid_of(*h)), class_of(*h));
+            } else {
+                println!("монитор {i}: рабочий стол");
+            }
+        }
+    }
+
     /// Длинное меню не залезает под чёлку: лишнее уходит в «ещё».
     #[test]
     fn menubar_overflow_goes_to_more() {
@@ -2814,13 +3203,17 @@ mod tests {
             assert!(register_class(hinst));
             let mon = RECT { left: 0, top: 0, right: 1000, bottom: 600 };
             let mut b = Bar::new(hinst, 0, mon, 1.0, 1.0, 1000, false).expect("полоса");
-            let mut sh = Shared::new();
-            sh.app = "Очень длинное имя программы".into();
-            sh.tops = (0..20).map(|i| format!("Пункт {i}")).collect();
+            let sh = Shared::new();
+            b.app.app = "Очень длинное имя программы".into();
+            b.app.tops = (0..20).map(|i| format!("Пункт {i}")).collect();
+            b.island_half_gap = 104.0;
             b.layout(&sh);
             assert!(b.slots.iter().any(|s| s.kind == Kind::More));
-            let lim = 500.0 - HOLE_HALF;
+            let lim = 500.0 - b.island_half_gap;
             assert!(b.slots.iter().filter(|s| s.l < 500.0).all(|s| s.r <= lim + 0.5));
+            b.island_half_gap = 0.0;
+            b.layout(&sh);
+            assert!(b.slots.iter().any(|s| matches!(s.kind, Kind::Menu(_)) && s.r > 500.0));
             let _ = DestroyWindow(b.hwnd);
         }
     }

@@ -1,24 +1,27 @@
 //! Окна приложений для дока: список как в Alt+Tab, на каком мониторе окно, активация из фона,
 //! слежение за окнами через SetWinEventHook (склеенное уведомление окну дока).
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use windows::core::{w, BOOL, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWM_CLOAKED_SHELL};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{IVirtualDesktopManager, ShellExecuteW, VirtualDesktopManager};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Сообщение, которое Watcher шлёт окну `notify`, когда что-то поменялось в окнах (склеено).
 pub const WM_APP_WINDOWS: u32 = 0x8000 + 20;
+pub const WM_APP_DESKTOP_SWITCH: u32 = 0x8000 + 22;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppWindow {
@@ -36,6 +39,8 @@ pub struct AppWindow {
 static NOTIFY: AtomicIsize = AtomicIsize::new(0);
 
 thread_local! {
+    // Док, строка меню и чёлка используют один экземпляр в основном STA.
+    static DESKTOP_MANAGER: OnceCell<Option<IVirtualDesktopManager>> = const { OnceCell::new() };
     /// кэш между вызовами list(): путь exe по PID и AUMID по окну (не меняются за жизнь окна)
     static EXE_CACHE: std::cell::RefCell<HashMap<u32, String>> = std::cell::RefCell::new(HashMap::new());
     static AUMID_CACHE: std::cell::RefCell<HashMap<isize, Option<String>>> = std::cell::RefCell::new(HashMap::new());
@@ -86,9 +91,21 @@ fn exe_path(pid: u32) -> String {
     }
 }
 
-fn is_cloaked(h: HWND) -> bool {
+fn cloak_flags(h: HWND) -> u32 {
     let mut v = 0u32;
-    unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut v as *mut u32 as *mut c_void, 4).is_ok() && v != 0 }
+    unsafe {
+        let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut v as *mut u32 as *mut c_void, 4);
+    }
+    v
+}
+
+pub fn is_on_current_desktop(h: HWND) -> bool {
+    DESKTOP_MANAGER.with(|cell| {
+        cell.get_or_init(|| unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_INPROC_SERVER).ok() })
+            .as_ref()
+            .and_then(|manager| unsafe { manager.IsWindowOnCurrentVirtualDesktop(h).ok() })
+            .map_or(true, |current| current.as_bool())
+    })
 }
 
 fn aumid_of(h: HWND) -> Option<String> {
@@ -122,7 +139,7 @@ unsafe extern "system" fn find_core(h: HWND, l: LPARAM) -> BOOL {
 /// Окно подходит для дока по правилам Alt+Tab.
 fn eligible(h: HWND, own_pid: u32) -> bool {
     unsafe {
-        if !IsWindowVisible(h).as_bool() || is_cloaked(h) {
+        if !IsWindowVisible(h).as_bool() {
             return false;
         }
         let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
@@ -149,12 +166,13 @@ fn eligible(h: HWND, own_pid: u32) -> bool {
 
 struct EnumCtx {
     own: u32,
+    accept: fn(HWND) -> bool,
     out: Vec<HWND>,
 }
 
 unsafe extern "system" fn enum_top(h: HWND, l: LPARAM) -> BOOL {
     let ctx = &mut *(l.0 as *mut EnumCtx);
-    if eligible(h, ctx.own) {
+    if eligible(h, ctx.own) && (ctx.accept)(h) {
         ctx.out.push(h);
     }
     BOOL(1)
@@ -174,9 +192,22 @@ fn monitor_of(h: HWND, minimized: bool) -> isize {
 
 /// Окна как в Alt+Tab, в Z-порядке сверху вниз. Наши окна (этот процесс) не входят.
 pub fn list() -> Vec<AppWindow> {
+    collect_windows(|h| cloak_flags(h) == 0)
+}
+
+pub fn list_current_desktop() -> Vec<AppWindow> {
     PENDING.store(false, Ordering::Release);
+    collect_windows(|h| cloak_flags(h) == 0 && is_on_current_desktop(h))
+}
+
+pub fn list_other_desktops() -> Vec<AppWindow> {
+    // Окна на других столах могут быть скрыты оболочкой через DWM.
+    collect_windows(|h| cloak_flags(h) & !DWM_CLOAKED_SHELL == 0 && !is_on_current_desktop(h))
+}
+
+fn collect_windows(accept: fn(HWND) -> bool) -> Vec<AppWindow> {
     let own = unsafe { GetCurrentProcessId() };
-    let mut ctx = EnumCtx { own, out: Vec::new() };
+    let mut ctx = EnumCtx { own, accept, out: Vec::new() };
     unsafe {
         let _ = EnumWindows(Some(enum_top), LPARAM(&mut ctx as *mut EnumCtx as isize));
     }
@@ -295,13 +326,28 @@ pub fn activate(hwnd: isize) {
 }
 
 pub fn minimize(hwnd: isize) {
-    unsafe {
-        let _ = ShowWindowAsync(HWND(hwnd as *mut c_void), SW_MINIMIZE);
+    if !crate::genie::request_minimize(hwnd) {
+        let _ = show_minimized(hwnd, SW_MINIMIZE);
     }
 }
 
-/// Вежливо закрыть (WM_CLOSE).
+pub(crate) fn minimize_now(hwnd: isize) -> bool {
+    show_minimized(hwnd, SW_SHOWMINNOACTIVE)
+}
+
+fn show_minimized(hwnd: isize, mode: SHOW_WINDOW_CMD) -> bool {
+    let hwnd = HWND(hwnd as *mut c_void);
+    unsafe {
+        IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() && IsWindowEnabled(hwnd).as_bool()
+            && (IsIconic(hwnd).as_bool() || ShowWindowAsync(hwnd, mode).as_bool())
+    }
+}
+
+/// Вежливо закрыть (WM_CLOSE). Закреплённые окна (pins.rs) AquaShell не закрывает.
 pub fn close(hwnd: isize) {
+    if crate::pins::is_pinned(hwnd) {
+        return;
+    }
     unsafe {
         let _ = PostMessageW(Some(HWND(hwnd as *mut c_void)), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
@@ -395,15 +441,36 @@ pub fn launch(path: &str, args: &str) {
     });
 }
 
+/// Явно запросить новое окно у браузеров, которые могут переиспользовать открытое.
+pub fn launch_new_window(path: &str, exe: &str) {
+    let name = exe.rsplit(['\\', '/']).next().unwrap_or("");
+    let args = match name {
+        "chrome.exe" | "msedge.exe" | "browser.exe" | "brave.exe" | "vivaldi.exe" | "opera.exe" | "chromium.exe" | "thorium.exe" => "--new-window about:blank",
+        "firefox.exe" | "librewolf.exe" | "waterfox.exe" | "floorp.exe" | "zen.exe" => "-new-window about:blank",
+        _ => {
+            launch(path, "");
+            return;
+        }
+    };
+    launch(exe, args);
+}
+
 unsafe extern "system" fn on_event(_hook: HWINEVENTHOOK, event: u32, h: HWND, id_object: i32, id_child: i32, _thread: u32, _time: u32) {
+    let n = NOTIFY.load(Ordering::Acquire);
+    if n == 0 {
+        return;
+    }
+    if event == EVENT_SYSTEM_DESKTOPSWITCH {
+        let _ = PostMessageW(Some(HWND(n as *mut c_void)), WM_APP_DESKTOP_SWITCH, WPARAM(0), LPARAM(0));
+        return;
+    }
     if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 || h.0.is_null() {
         return;
     }
     if event != EVENT_OBJECT_DESTROY && GetAncestor(h, GA_ROOT) != h {
         return;
     }
-    let n = NOTIFY.load(Ordering::Acquire);
-    if n != 0 && !PENDING.swap(true, Ordering::AcqRel) {
+    if !PENDING.swap(true, Ordering::AcqRel) {
         let _ = PostMessageW(Some(HWND(n as *mut c_void)), WM_APP_WINDOWS, WPARAM(0), LPARAM(0));
     }
 }
@@ -417,6 +484,7 @@ impl Watcher {
     pub fn start(notify: HWND) -> Watcher {
         NOTIFY.store(notify.0 as isize, Ordering::Release);
         let ranges = [
+            (EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH),
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
@@ -426,7 +494,8 @@ impl Watcher {
         ];
         let mut hooks = Vec::new();
         for (a, b) in ranges {
-            let h = unsafe { SetWinEventHook(a, b, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) };
+            let flags = if a == EVENT_SYSTEM_DESKTOPSWITCH { WINEVENT_OUTOFCONTEXT } else { WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS };
+            let h = unsafe { SetWinEventHook(a, b, None, Some(on_event), 0, 0, flags) };
             if h.0.is_null() {
                 crate::log(&format!("winlist: хук событий {a:#x} не поставился"));
             } else {
@@ -445,6 +514,7 @@ impl Drop for Watcher {
             }
         }
         NOTIFY.store(0, Ordering::Release);
+        PENDING.store(false, Ordering::Release);
     }
 }
 

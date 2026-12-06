@@ -1,5 +1,10 @@
 //! Иконки приложений для дока в высоком разрешении.
-//! Источники: оболочка (IShellItemImageFactory), HICON окна, файлы PNG/ICO через WIC.
+//! Для упакованных программ берём логотип из AppxManifest или AppsFolder по AUMID.
+//! Для exe/dll берём самый крупный кадр основной группы RT_GROUP_ICON (до 256 px, включая PNG),
+//! у системных программ ищем ресурсы и в SystemResources\*.mun.
+//! Запасной путь по exe/AUMID запрашивает 256 px у IShellItemImageFactory. Для окон хостов читаем HICON.
+//! Маленький значок в большом прозрачном квадрате (так оболочка отдаёт exe без крупного кадра) вырезается
+//! по содержимому, а не уменьшается ещё раз.
 #![allow(dead_code)]
 
 use std::ffi::c_void;
@@ -18,13 +23,14 @@ use windows::Win32::Graphics::Imaging::{
 };
 use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
 use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{
     ExtractIconExW, IShellItem, IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName, SHDefExtractIconW,
     ShellLink, SIGDN_NORMALDISPLAY, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, DrawIconEx, GetClassLongPtrW, GetIconInfo, SendMessageTimeoutW, DI_FLAGS, DI_MASK, DI_NORMAL, GCLP_HICON, HICON,
-    ICONINFO, ICON_BIG, ICON_SMALL2, SMTO_ABORTIFHUNG, WM_GETICON,
+    DestroyIcon, DrawIconEx, GetClassLongPtrW, GetIconInfo, SendMessageTimeoutW, DI_FLAGS, DI_MASK, DI_NORMAL, GCLP_HICON, GCLP_HICONSM, HICON,
+    ICONINFO, ICON_BIG, ICON_SMALL, ICON_SMALL2, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_GETICON,
 };
 
 /// Пиксели 32bpp premultiplied BGRA, сверху вниз, строка = w*4 байт.
@@ -41,43 +47,73 @@ fn wide(s: &str) -> Vec<u16> {
 
 /// Иконка exe, ярлыка .lnk, папки или любого пути оболочки (в том числе "::{645FF040-5081-101B-9F08-00AA002F954E}" = Корзина).
 /// size: сторона в пикселях (например 128 или 256).
+/// Сначала родной значок программы в самом крупном размере (native_icon), потом оболочка.
 pub fn for_path(path: &str, size: u32) -> Option<Icon> {
-    shell_icon(path, size)
+    if size == 0 {
+        return None;
+    }
+    native_icon(path, size)
+        .map(|ic| sourced(ic, file_name_of(path), "ресурс программы, пакета или ярлыка"))
+        .or_else(|| shell_icon(path, size.max(256), size).map(|ic| sourced(ic, file_name_of(path), "оболочка Windows")))
 }
 
-/// Иконка упакованного (UWP/MSIX) приложения по AppUserModelID.
+/// Иконка упакованного (UWP/MSIX) приложения по AppUserModelID: логотип из ресурсов пакета, потом оболочка.
 pub fn for_aumid(aumid: &str, size: u32) -> Option<Icon> {
-    shell_icon(&format!("shell:AppsFolder\\{aumid}"), size)
+    if size == 0 {
+        return None;
+    }
+    package_logo_for_aumid(aumid, size)
+        .map(|ic| sourced(ic, aumid, "логотип пакета AUMID"))
+        .or_else(|| shell_icon(&format!("shell:AppsFolder\\{aumid}"), size.max(256), size).map(|ic| sourced(ic, aumid, "AppsFolder по AUMID")))
 }
 
-/// Запасной вариант: иконка самого окна (WM_GETICON / иконка класса).
+fn sourced(icon: Icon, _name: &str, _source: &str) -> Icon {
+    #[cfg(debug_assertions)]
+    crate::log(&format!("значок {_name}: {_source}"));
+    icon
+}
+
+/// Как было до третьей очереди: только оболочка, без вырезания (для сравнения в тестах).
+#[cfg(test)]
+pub fn for_path_shell_only(path: &str, size: u32) -> Option<Icon> {
+    let item = shell_item(path)?;
+    let factory: IShellItemImageFactory = item.cast().ok()?;
+    let hbm = unsafe { factory.GetImage(SIZE { cx: size as i32, cy: size as i32 }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK) }.ok()?;
+    let ic = bitmap_to_icon(hbm);
+    unsafe {
+        let _ = DeleteObject(HGDIOBJ(hbm.0));
+    }
+    fit(ic?, size)
+}
+
+/// Иконка самого окна (WM_GETICON / иконка класса).
 pub fn for_window(hwnd: isize, size: u32) -> Option<Icon> {
     if size == 0 || hwnd == 0 {
         return None;
     }
     let h = HWND(hwnd as *mut c_void);
-    let mut hicon = 0isize;
-    for which in [ICON_BIG as usize, ICON_SMALL2 as usize] {
-        let mut res = 0usize;
-        // SAFETY: обычный вызов user32 с корректным указателем на результат
-        let r = unsafe {
-            SendMessageTimeoutW(h, WM_GETICON, WPARAM(which), LPARAM(0), SMTO_ABORTIFHUNG, 50, Some(&mut res))
+    let dpi = unsafe { GetDpiForWindow(h) };
+    let read_window = |which| {
+        let mut value = 0usize;
+        let result = unsafe {
+            SendMessageTimeoutW(h, WM_GETICON, WPARAM(which as usize), LPARAM(dpi as isize), SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, Some(&mut value))
         };
-        if r.0 != 0 && res != 0 {
-            hicon = res as isize;
-            break;
-        }
-    }
-    if hicon == 0 {
-        // SAFETY: чтение поля класса окна
-        let v = unsafe { GetClassLongPtrW(h, GCLP_HICON) };
-        hicon = v as isize;
-    }
-    if hicon == 0 {
-        return None;
-    }
-    let ic = hicon_to_icon(HICON(hicon as *mut c_void))?;
-    fit(ic, size)
+        (result.0 != 0 && value != 0).then_some(value)
+    };
+    let read_class = |which| {
+        let value = unsafe { GetClassLongPtrW(h, which) } as usize;
+        (value != 0).then_some(value)
+    };
+    let handle = read_window(ICON_BIG)
+        .or_else(|| read_class(GCLP_HICON))
+        .or_else(|| read_window(ICON_SMALL2))
+        .or_else(|| read_window(ICON_SMALL))
+        .or_else(|| read_class(GCLP_HICONSM))?;
+    let ic = hicon_to_icon(HICON(handle as *mut c_void))?;
+    let icon = fit(ic, size)?;
+    #[cfg(debug_assertions)]
+    crate::log(&format!("значок окна {hwnd:#x}: WM_GETICON или класс окна"));
+    Some(icon)
 }
 
 /// Своя картинка PNG/ICO с диска (например, иконки из MyDockFinder\runpng), вписанная в квадрат size.
@@ -204,28 +240,21 @@ fn file_description(path: &str) -> Option<String> {
 
 // ---------------------------------------------------------------- оболочка
 
-fn shell_icon(path: &str, size: u32) -> Option<Icon> {
+fn shell_icon(path: &str, request: u32, size: u32) -> Option<Icon> {
     if size == 0 {
         return None;
     }
     let item = shell_item(path)?;
     let factory: IShellItemImageFactory = item.cast().ok()?;
     // SAFETY: возвращённый HBITMAP принадлежит нам и удаляется ниже
-    let hbm = match unsafe {
-        factory.GetImage(SIZE { cx: size as i32, cy: size as i32 }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)
-    } {
-        Ok(b) => b,
-        Err(e) => {
-            crate::log(&format!("icons: GetImage({path}): {e}"));
-            return None;
-        }
-    };
+    let get = |px: u32| unsafe { factory.GetImage(SIZE { cx: px as i32, cy: px as i32 }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK) };
+    let hbm = get(request).or_else(|e| if request != size { get(size) } else { Err(e) }).ok()?;
     let ic = bitmap_to_icon(hbm);
     // SAFETY: bitmap больше не нужен
     unsafe {
         let _ = DeleteObject(HGDIOBJ(hbm.0));
     }
-    fit(ic?, size)
+    finish(ic?, size)
 }
 
 /// Читает HBITMAP в 32bpp BGRA сверху вниз. Альфа и премультипликация нормализуются.
@@ -479,7 +508,15 @@ fn fit(ic: Icon, size: u32) -> Option<Icon> {
             let sc = f.CreateBitmapScaler().ok()?;
             sc.Initialize(&src, nw, nh, WICBitmapInterpolationModeHighQualityCubic).ok()?;
             let s: IWICBitmapSource = sc.cast().ok()?;
-            copy_source(&s, nw, nh)?
+            let mut px = copy_source(&s, nw, nh)?;
+            // бикубическое уменьшение даёт выбросы у краёв: цвет не может быть больше альфы (premultiplied)
+            for p in px.chunks_exact_mut(4) {
+                let a = p[3];
+                for c in &mut p[..3] {
+                    *c = (*c).min(a);
+                }
+            }
+            px
         }
     };
     let mut out = vec![0u8; (size * size * 4) as usize];
@@ -490,6 +527,464 @@ fn fit(ic: Icon, size: u32) -> Option<Icon> {
         out[d..d + (nw * 4) as usize].copy_from_slice(&scaled[s..s + (nw * 4) as usize]);
     }
     Some(Icon { w: size, h: size, pixels: out })
+}
+
+// ---------------------------------------------------------------- маленький значок в большом квадрате
+
+/// Границы непрозрачного содержимого (альфа > 8): (left, top, right, bottom), right/bottom не включительно.
+fn content_box(ic: &Icon) -> Option<(u32, u32, u32, u32)> {
+    let (mut l, mut t, mut r, mut b) = (u32::MAX, u32::MAX, 0u32, 0u32);
+    for y in 0..ic.h {
+        for x in 0..ic.w {
+            if ic.pixels[((y * ic.w + x) * 4 + 3) as usize] > 8 {
+                l = l.min(x);
+                t = t.min(y);
+                r = r.max(x + 1);
+                b = b.max(y + 1);
+            }
+        }
+    }
+    (r > l && b > t).then_some((l, t, r, b))
+}
+
+/// Значок занимает малую часть картинки (оболочка кладёт 32/48 px в прозрачный квадрат 256):
+/// вырезаем квадрат вокруг содержимого с небольшим полем, иначе возвращаем как есть.
+fn unbox(ic: Icon) -> Icon {
+    let side = ic.w.min(ic.h);
+    if side < 64 || ic.pixels.len() < (ic.w * ic.h * 4) as usize {
+        return ic;
+    }
+    let Some((l, t, r, b)) = content_box(&ic) else { return ic };
+    let (bw, bh) = (r - l, b - t);
+    if bw.max(bh) as f32 > side as f32 * 0.62 {
+        return ic;
+    }
+    // квадрат по центру содержимого, поле 6% (как у обычных значков)
+    let n = ((bw.max(bh) as f32 * 1.06).ceil() as u32).clamp(1, side);
+    let cx = (l + r) as i64 / 2;
+    let cy = (t + b) as i64 / 2;
+    let x0 = (cx - n as i64 / 2).clamp(0, (ic.w - n) as i64) as u32;
+    let y0 = (cy - n as i64 / 2).clamp(0, (ic.h - n) as i64) as u32;
+    let mut px = vec![0u8; (n * n * 4) as usize];
+    for y in 0..n {
+        let s = (((y0 + y) * ic.w + x0) * 4) as usize;
+        px[(y * n * 4) as usize..((y + 1) * n * 4) as usize].copy_from_slice(&ic.pixels[s..s + (n * 4) as usize]);
+    }
+    Icon { w: n, h: n, pixels: px }
+}
+
+/// Вписать в квадрат size, предварительно вырезав маленький значок из большого прозрачного квадрата.
+fn finish(ic: Icon, size: u32) -> Option<Icon> {
+    fit(unbox(ic), size)
+}
+
+// ---------------------------------------------------------------- родные значки (ресурсы exe/dll)
+
+/// Родной значок по пути: упакованная программа (WindowsApps) = логотип пакета, exe/dll = самый крупный
+/// кадр иконки 0, ярлык = его иконка или цель. None: пусть решает оболочка.
+fn native_icon(path: &str, size: u32) -> Option<Icon> {
+    let p = path.trim().trim_matches('"');
+    let lower = p.to_lowercase();
+    if lower.contains("\\windowsapps\\") && lower.ends_with(".exe") {
+        if let Some(ic) = package_logo_for_exe(p, size) {
+            return Some(ic);
+        }
+    }
+    match ext_of(p).as_str() {
+        "exe" | "dll" => res_icon(p, 0, size),
+        "lnk" => {
+            let (target, icon) = link_info(p)?;
+            if let Some((f, i)) = icon {
+                if is_res_file(&f) {
+                    if let Some(ic) = res_icon(&f, i, size) {
+                        return Some(ic);
+                    }
+                } else if matches!(ext_of(&f).as_str(), "ico" | "png") {
+                    if let Some(ic) = from_file(&f, size) {
+                        return Some(ic);
+                    }
+                }
+            }
+            let t = target.to_lowercase();
+            if !t.is_empty() && !t.ends_with(".lnk") {
+                return native_icon(&target, size);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Имя ресурса: число (MAKEINTRESOURCE) или строка.
+#[derive(Clone, Debug, PartialEq)]
+enum ResName {
+    Id(u16),
+    Name(Vec<u16>),
+}
+
+struct NameEnum {
+    names: Vec<ResName>,
+    limit: usize,
+}
+
+unsafe extern "system" fn enum_names(_m: windows::Win32::Foundation::HMODULE, _t: PCWSTR, name: PCWSTR, l: isize) -> windows::core::BOOL {
+    let ctx = &mut *(l as *mut NameEnum);
+    let v = name.0 as usize;
+    if v < 0x10000 {
+        ctx.names.push(ResName::Id(v as u16));
+    } else {
+        let mut n = 0usize;
+        while *name.0.add(n) != 0 {
+            n += 1;
+        }
+        let mut s = std::slice::from_raw_parts(name.0, n).to_vec();
+        s.push(0);
+        ctx.names.push(ResName::Name(s));
+    }
+    windows::core::BOOL((ctx.names.len() < ctx.limit) as i32)
+}
+
+/// Кадр из каталога группы иконок: (сторона, бит на пиксель, id ресурса RT_ICON).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GroupEntry {
+    w: u32,
+    h: u32,
+    bits: u16,
+    id: u16,
+}
+
+/// Разбор GRPICONDIR (6 байт заголовка, записи по 14 байт). Ширина 0 = 256.
+fn parse_group(data: &[u8]) -> Vec<GroupEntry> {
+    if data.len() < 6 {
+        return Vec::new();
+    }
+    let rd16 = |o: usize| u16::from_le_bytes([data[o], data[o + 1]]);
+    if rd16(2) != 1 {
+        return Vec::new();
+    }
+    let n = rd16(4) as usize;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let o = 6 + i * 14;
+        if o + 14 > data.len() {
+            break;
+        }
+        let w = if data[o] == 0 { 256 } else { data[o] as u32 };
+        let h = if data[o + 1] == 0 { 256 } else { data[o + 1] as u32 };
+        out.push(GroupEntry { w, h, bits: rd16(o + 6), id: rd16(o + 12) });
+    }
+    out
+}
+
+/// Какой кадр группы взять под размер want: самый маленький из тех, что не меньше want (при равных
+/// больше бит), иначе самый большой.
+fn pick_entry(entries: &[GroupEntry], want: u32) -> Option<usize> {
+    let sizes: Vec<(u32, u32, bool)> = entries.iter().map(|e| (e.w, e.h, e.bits >= 32)).collect();
+    let i = pick_frame(&sizes, want)?;
+    // среди кадров той же стороны берём с наибольшей глубиной цвета
+    let side = entries[i].w.min(entries[i].h);
+    entries.iter().enumerate().filter(|(_, e)| e.w.min(e.h) == side).max_by_key(|(_, e)| e.bits).map(|(j, _)| j)
+}
+
+/// Байты ресурса (живут, пока загружен модуль).
+unsafe fn res_bytes<'a>(m: windows::Win32::Foundation::HMODULE, name: PCWSTR, kind: PCWSTR) -> Option<&'a [u8]> {
+    use windows::Win32::System::LibraryLoader::{FindResourceW, LoadResource, LockResource, SizeofResource};
+    let r = FindResourceW(Some(m), name, kind);
+    if r.is_invalid() {
+        return None;
+    }
+    let n = SizeofResource(Some(m), r) as usize;
+    let g = LoadResource(Some(m), r).ok()?;
+    let p = LockResource(g) as *const u8;
+    if p.is_null() || n == 0 {
+        return None;
+    }
+    Some(std::slice::from_raw_parts(p, n))
+}
+
+/// Картинка PNG из памяти через WIC (32bpp PBGRA).
+fn decode_png_bytes(data: &[u8]) -> Option<Icon> {
+    let f = wic()?;
+    // SAFETY: data живёт до конца функции, пиксели копируются
+    unsafe {
+        let stream = f.CreateStream().ok()?;
+        stream.InitializeFromMemory(data).ok()?;
+        let dec = f.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        let fr = dec.GetFrame(0).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        fr.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 || w > 1024 || h > 1024 {
+            return None;
+        }
+        let conv = f.CreateFormatConverter().ok()?;
+        conv.Initialize(&fr, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let src: IWICBitmapSource = conv.cast().ok()?;
+        let px = copy_source(&src, w, h)?;
+        Some(Icon { w, h, pixels: px })
+    }
+}
+
+/// Кадр RT_ICON в пиксели: PNG через WIC, классический DIB через CreateIconFromResourceEx.
+unsafe fn icon_frame(m: windows::Win32::Foundation::HMODULE, e: &GroupEntry) -> Option<Icon> {
+    use windows::Win32::UI::WindowsAndMessaging::{CreateIconFromResourceEx, LR_DEFAULTCOLOR, RT_ICON};
+    let data = res_bytes(m, PCWSTR(e.id as usize as *const u16), RT_ICON)?;
+    if data.starts_with(&[0x89, b'P', b'N', b'G']) {
+        return decode_png_bytes(data);
+    }
+    let hicon = CreateIconFromResourceEx(data, true, 0x0003_0000, e.w as i32, e.h as i32, LR_DEFAULTCOLOR).ok()?;
+    let ic = hicon_to_icon(hicon);
+    let _ = DestroyIcon(hicon);
+    ic
+}
+
+/// Самый крупный подходящий кадр иконки index из ресурсов файла (index < 0: id ресурса -index), без масштаба.
+fn res_icon_raw(file: &str, index: i32) -> Option<Icon> {
+    use windows::Win32::Foundation::FreeLibrary;
+    use windows::Win32::System::LibraryLoader::{EnumResourceNamesW, LoadLibraryExW, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE};
+    use windows::Win32::UI::WindowsAndMessaging::RT_GROUP_ICON;
+    let w = wide(file);
+    // SAFETY: модуль загружен только как данные и выгружается в конце; указатели на ресурсы не выходят наружу
+    unsafe {
+        let m = LoadLibraryExW(PCWSTR(w.as_ptr()), None, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE).ok()?;
+        let res = (|| {
+            let name = if index < 0 {
+                ResName::Id((-index).clamp(1, 0xFFFF) as u16)
+            } else {
+                let mut ctx = NameEnum { names: Vec::new(), limit: index as usize + 1 };
+                let _ = EnumResourceNamesW(Some(m), RT_GROUP_ICON, Some(enum_names), &mut ctx as *mut NameEnum as isize);
+                ctx.names.get(index as usize)?.clone()
+            };
+            let pname = match &name {
+                ResName::Id(id) => PCWSTR(*id as usize as *const u16),
+                ResName::Name(s) => PCWSTR(s.as_ptr()),
+            };
+            let entries = parse_group(res_bytes(m, pname, RT_GROUP_ICON)?);
+            // от крупного к мелкому: битый кадр не мешает взять следующий
+            let mut order: Vec<usize> = (0..entries.len()).collect();
+            if let Some(best) = pick_entry(&entries, 1024) {
+                order.retain(|&i| i != best);
+                order.sort_by_key(|&i| std::cmp::Reverse((entries[i].w.min(entries[i].h), entries[i].bits)));
+                order.insert(0, best);
+            }
+            order.iter().find_map(|&i| icon_frame(m, &entries[i]))
+        })();
+        let _ = FreeLibrary(m);
+        res
+    }
+}
+
+/// Иконка index из ресурсов exe/dll: самый крупный родной кадр, вписанный в size. У системных exe Windows 10/11
+/// ресурсы лежат отдельно (C:\Windows\SystemResources\имя.mun): ищем и там.
+fn res_icon(file: &str, index: i32, size: u32) -> Option<Icon> {
+    if size == 0 || !std::path::Path::new(file).exists() {
+        return None;
+    }
+    let ic = res_icon_raw(file, index).or_else(|| {
+        let name = file_name_of(file);
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+        let parent = std::path::Path::new(file).parent()?.to_str()?;
+        if !parent.eq_ignore_ascii_case(&windir)
+            && !["System32", "SysWOW64"].iter().any(|dir| parent.eq_ignore_ascii_case(&format!("{windir}\\{dir}")))
+        {
+            return None;
+        }
+        let mun = format!("{windir}\\SystemResources\\{name}.mun");
+        std::path::Path::new(&mun).exists().then(|| res_icon_raw(&mun, index)).flatten()
+    })?;
+    finish(ic, size)
+}
+
+// ---------------------------------------------------------------- логотипы пакетов MSIX
+
+/// Квалификаторы имени ресурса пакета: «Square44x44Logo.targetsize-256_altform-unplated.png».
+/// Возвращает (категория, сторона в px): чем больше категория, тем лучше для дока; None: не подходит
+/// (высокая контрастность, светлая тема, чужое имя).
+fn asset_rank(file: &str, stem: &str, base_px: u32) -> Option<(u32, u32)> {
+    let f = file.to_lowercase();
+    let stem = stem.to_lowercase();
+    let rest = f.strip_prefix(&stem)?;
+    let quals = rest.strip_suffix(".png")?;
+    let quals = match quals.strip_prefix('.') {
+        Some(q) => q,
+        None if quals.is_empty() => "",
+        None => return None,
+    };
+    let (mut target, mut scale, mut unplated) = (None, None, false);
+    for q in quals.split('_').filter(|q| !q.is_empty()) {
+        if let Some(v) = q.strip_prefix("targetsize-") {
+            target = v.parse::<u32>().ok();
+        } else if let Some(v) = q.strip_prefix("scale-") {
+            scale = v.parse::<u32>().ok();
+        } else if q == "altform-unplated" {
+            unplated = true;
+        } else if q.starts_with("contrast-") || q == "altform-lightunplated" || q == "theme-light" || q.starts_with("altform-") {
+            return None;
+        }
+    }
+    Some(match (target, scale) {
+        (Some(t), _) => (if unplated { 3 } else { 2 }, t),
+        (None, Some(s)) => (1, base_px * s / 100),
+        (None, None) => (0, base_px),
+    })
+}
+
+/// Сторона логотипа по имени: Square44x44Logo = 44, Square150x150Logo = 150.
+fn base_px_of(stem: &str) -> u32 {
+    let l = stem.to_lowercase();
+    l.strip_prefix("square").and_then(|r| r.split('x').next()).and_then(|n| n.parse().ok()).unwrap_or(44)
+}
+
+/// Лучший файл логотипа среди имён в папке: высшая категория, в ней самый маленький не меньше want,
+/// иначе самый большой. Возвращает (имя, сторона).
+fn pick_asset(files: &[String], stem: &str, want: u32) -> Option<(String, u32)> {
+    let base = base_px_of(stem);
+    let ranked: Vec<(&String, u32, u32)> = files.iter().filter_map(|f| asset_rank(f, stem, base).map(|(c, s)| (f, c, s))).collect();
+    let best_cat = ranked.iter().map(|r| r.1).max()?;
+    let cands: Vec<&(&String, u32, u32)> = ranked.iter().filter(|r| r.1 == best_cat).collect();
+    let pick = cands.iter().filter(|r| r.2 >= want).min_by_key(|r| r.2).or_else(|| cands.iter().max_by_key(|r| r.2))?;
+    Some((pick.0.clone(), pick.2))
+}
+
+/// Значение атрибута name="..." в куске XML (первое вхождение, перед именем пробел).
+fn xml_attr(text: &str, name: &str) -> Option<String> {
+    let mut from = 0;
+    while let Some(i) = text[from..].find(name) {
+        let at = from + i;
+        let before = text[..at].chars().last().map(|c| c.is_whitespace()).unwrap_or(false);
+        let after = &text[at + name.len()..];
+        if before {
+            if let Some(v) = after.trim_start().strip_prefix('=') {
+                let v = v.trim_start();
+                if let Some(q) = v.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                    if let Some(end) = v[1..].find(q) {
+                        return Some(v[1..1 + end].to_string());
+                    }
+                }
+            }
+        }
+        from = at + name.len();
+    }
+    None
+}
+
+/// Логотипы приложения из AppxManifest.xml: (Square44x44Logo, Square150x150Logo) относительно корня пакета.
+/// Приложение ищем по Id (из AUMID) или по Executable; иначе первое.
+fn manifest_logos(manifest: &str, app_id: Option<&str>, exe_rel: Option<&str>) -> Option<(Option<String>, Option<String>)> {
+    let mut blocks: Vec<&str> = Vec::new();
+    let mut rest = manifest;
+    while let Some(i) = rest.find("<Application ") {
+        let b = &rest[i..];
+        let end = b[1..].find("<Application ").map(|e| e + 1).unwrap_or(b.len());
+        let end = b[..end].find("</Application>").map(|e| e + 14).unwrap_or(end);
+        blocks.push(&b[..end]);
+        rest = &b[end..];
+    }
+    let tag = |b: &str| -> String { b[..b.find('>').unwrap_or(b.len())].to_string() };
+    let norm = |s: &str| s.replace('/', "\\").to_lowercase();
+    let chosen = blocks
+        .iter()
+        .find(|b| app_id.map(|id| xml_attr(&tag(b), "Id").map(|v| v.eq_ignore_ascii_case(id)).unwrap_or(false)).unwrap_or(false))
+        .or_else(|| blocks.iter().find(|b| exe_rel.map(|e| xml_attr(&tag(b), "Executable").map(|v| norm(&v) == norm(e)).unwrap_or(false)).unwrap_or(false)))
+        .or_else(|| blocks.first())?;
+    Some((xml_attr(chosen, "Square44x44Logo"), xml_attr(chosen, "Square150x150Logo")))
+}
+
+/// Лучший логотип пакета: Square44x44Logo (targetsize, без подложки), если он мелкий, ещё Square150x150Logo.
+fn package_logo(root: &std::path::Path, app_id: Option<&str>, exe_rel: Option<&str>, size: u32) -> Option<Icon> {
+    let text = std::fs::read(root.join("AppxManifest.xml")).ok()?;
+    let text = String::from_utf8_lossy(&text);
+    let (small, big) = manifest_logos(&text, app_id, exe_rel)?;
+    let want = size.clamp(16, 256);
+    let find = |rel: &str| -> Option<(std::path::PathBuf, u32)> {
+        let rel = rel.replace('/', "\\");
+        let full = root.join(&rel);
+        let dir = full.parent()?.to_path_buf();
+        let stem = full.file_stem()?.to_string_lossy().into_owned();
+        let files: Vec<String> = std::fs::read_dir(&dir).ok()?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let (name, side) = pick_asset(&files, &stem, want)?;
+        Some((dir.join(name), side))
+    };
+    let mut best = small.as_deref().and_then(find);
+    if best.as_ref().map(|b| b.1 < want * 3 / 5).unwrap_or(true) {
+        if let Some(b) = big.as_deref().and_then(find) {
+            if best.as_ref().map(|s| b.1 > s.1).unwrap_or(true) {
+                best = Some(b);
+            }
+        }
+    }
+    let (path, _) = best?;
+    let ic = decode_file(&path.to_string_lossy(), 0)?;
+    finish(ic, size)
+}
+
+/// Exe внутри WindowsApps: корень пакета и путь exe относительно него.
+fn package_root_of_exe(exe: &str) -> Option<(std::path::PathBuf, String)> {
+    let lower = exe.to_lowercase();
+    let key = "\\windowsapps\\";
+    let i = lower.find(key)? + key.len();
+    let rest = &exe[i..];
+    let j = rest.find('\\')?;
+    Some((std::path::PathBuf::from(&exe[..i + j]), rest[j + 1..].to_string()))
+}
+
+fn package_logo_for_exe(exe: &str, size: u32) -> Option<Icon> {
+    let (root, rel) = package_root_of_exe(exe)?;
+    package_logo(&root, None, Some(&rel), size)
+}
+
+/// Корень установленного пакета по семейству (Имя_Издатель): реестр AppModel\Repository\Packages
+/// (только чтение), из имеющихся версий самая новая, папка которой есть на диске.
+fn package_root_of_family(family: &str) -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Registry::{RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_SZ};
+    let (name, publisher) = family.rsplit_once('_')?;
+    let (pre, suf) = (format!("{}_", name.to_lowercase()), format!("_{}", publisher.to_lowercase()));
+    let sub = wide("Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages");
+    // SAFETY: чтение реестра с буферами фиксированного размера, ключ закрывается
+    unsafe {
+        let mut hk = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()), None, KEY_READ, &mut hk).is_err() {
+            return None;
+        }
+        let mut best: Option<(Vec<u32>, std::path::PathBuf)> = None;
+        let mut i = 0u32;
+        loop {
+            let mut buf = [0u16; 512];
+            let mut n = buf.len() as u32;
+            if RegEnumKeyExW(hk, i, Some(windows::core::PWSTR(buf.as_mut_ptr())), &mut n, None, None, None, None).is_err() {
+                break;
+            }
+            i += 1;
+            let full = String::from_utf16_lossy(&buf[..n as usize]);
+            let l = full.to_lowercase();
+            let parts: Vec<&str> = l.split('_').collect();
+            // Имя_Версия_Архитектура_Ресурс_Издатель; пакеты ресурсов (часть «Ресурс» не пустая) не нужны
+            if !(l.starts_with(&pre) && l.ends_with(&suf)) || parts.len() != 5 || !parts[3].is_empty() {
+                continue;
+            }
+            let ver: Vec<u32> = parts[1].split('.').map(|v| v.parse().unwrap_or(0)).collect();
+            let key = wide(&full);
+            let val = wide("PackageRootFolder");
+            let mut data = [0u16; 1024];
+            let mut cb = (data.len() * 2) as u32;
+            if RegGetValueW(hk, PCWSTR(key.as_ptr()), PCWSTR(val.as_ptr()), RRF_RT_REG_SZ, None, Some(data.as_mut_ptr() as *mut c_void), Some(&mut cb)).is_err() {
+                continue;
+            }
+            let len = data.iter().position(|&c| c == 0).unwrap_or(data.len());
+            let root = std::path::PathBuf::from(String::from_utf16_lossy(&data[..len]));
+            if root.join("AppxManifest.xml").exists() && best.as_ref().map(|b| ver > b.0).unwrap_or(true) {
+                best = Some((ver, root));
+            }
+        }
+        let _ = RegCloseKey(hk);
+        best.map(|b| b.1)
+    }
+}
+
+/// Логотип упакованного приложения по AUMID «Семейство!Приложение».
+fn package_logo_for_aumid(aumid: &str, size: u32) -> Option<Icon> {
+    let (family, app) = aumid.trim().split_once('!')?;
+    let root = package_root_of_family(family)?;
+    package_logo(&root, Some(app), None, size)
 }
 
 // ---------------------------------------------------------------- свои иконки (icons.txt)
@@ -671,6 +1166,10 @@ pub fn from_resource(file: &str, index: i32, size: u32) -> Option<Icon> {
     if size == 0 {
         return None;
     }
+    // родной кадр из ресурсов: самый крупный, уменьшаем сами (без растяжения средствами GDI)
+    if let Some(ic) = res_icon(file, index, size) {
+        return Some(ic);
+    }
     let w = wide(file);
     let px = size.clamp(16, 256);
     // SAFETY: HICON принадлежит нам и уничтожается после копирования пикселей
@@ -686,7 +1185,7 @@ pub fn from_resource(file: &str, index: i32, size: u32) -> Option<Icon> {
         }
         let ic = hicon_to_icon(large);
         let _ = DestroyIcon(large);
-        fit(ic?, size)
+        finish(ic?, size)
     }
 }
 
@@ -1173,5 +1672,223 @@ mod tests {
         assert_eq!(expand_env("%WINDIR%\\x"), format!("{}\\x", std::env::var("WINDIR").unwrap()));
         assert_eq!(expand_env("50%"), "50%");
         assert_eq!(expand_env("%NO_SUCH_VAR_AQ%\\y"), "%NO_SUCH_VAR_AQ%\\y");
+    }
+
+    #[test]
+    fn group_dir_and_pick() {
+        // GRPICONDIR: 3 кадра 16/32 бит, 48/32, 256 (0)/32
+        let mut d = vec![0u8, 0, 1, 0, 3, 0];
+        for (w, bits, id) in [(16u8, 32u16, 1u16), (48, 32, 2), (0, 32, 3)] {
+            d.extend_from_slice(&[w, w, 0, 0, 1, 0]);
+            d.extend_from_slice(&bits.to_le_bytes());
+            d.extend_from_slice(&1000u32.to_le_bytes());
+            d.extend_from_slice(&id.to_le_bytes());
+        }
+        let e = parse_group(&d);
+        assert_eq!(e.len(), 3);
+        assert_eq!((e[2].w, e[2].h, e[2].id), (256, 256, 3));
+        assert_eq!(pick_entry(&e, 128), Some(2), "под 128 берём 256");
+        assert_eq!(pick_entry(&e, 40), Some(1));
+        assert_eq!(pick_entry(&e, 1024), Some(2), "больше нет: самый крупный");
+        // 8-битный и 32-битный кадр одной стороны: берём 32
+        let e2 = vec![GroupEntry { w: 48, h: 48, bits: 8, id: 1 }, GroupEntry { w: 48, h: 48, bits: 32, id: 2 }];
+        assert_eq!(pick_entry(&e2, 256), Some(1));
+        assert!(parse_group(&[0, 0, 2, 0, 1, 0]).is_empty(), "не иконки (курсоры)");
+        assert!(parse_group(&[1, 2]).is_empty());
+    }
+
+    #[test]
+    fn package_asset_pick() {
+        let files: Vec<String> = [
+            "Square44x44Logo.png",
+            "Square44x44Logo.scale-200.png",
+            "Square44x44Logo.scale-400.png",
+            "Square44x44Logo.targetsize-48.png",
+            "Square44x44Logo.targetsize-256.png",
+            "Square44x44Logo.targetsize-48_altform-unplated.png",
+            "Square44x44Logo.targetsize-256_altform-unplated.png",
+            "Square44x44Logo.targetsize-256_altform-lightunplated.png",
+            "Square44x44Logo.targetsize-256_contrast-black.png",
+            "Square150x150Logo.scale-400.png",
+            "SmallTile.png",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(pick_asset(&files, "Square44x44Logo", 128), Some(("Square44x44Logo.targetsize-256_altform-unplated.png".into(), 256)));
+        assert_eq!(pick_asset(&files, "Square44x44Logo", 40), Some(("Square44x44Logo.targetsize-48_altform-unplated.png".into(), 48)));
+        // только scale-*: размер считается от 44
+        let only_scale: Vec<String> = files.iter().filter(|f| !f.contains("targetsize")).cloned().collect();
+        assert_eq!(pick_asset(&only_scale, "Square44x44Logo", 128), Some(("Square44x44Logo.scale-400.png".into(), 176)));
+        assert_eq!(pick_asset(&files, "Square150x150Logo", 128), Some(("Square150x150Logo.scale-400.png".into(), 600)));
+        assert_eq!(pick_asset(&files, "Wide310x150Logo", 128), None);
+        assert_eq!(base_px_of("Square71x71Logo"), 71);
+        assert_eq!(asset_rank("square44x44logo.targetsize-32_altform-unplated.png", "Square44x44Logo", 44), Some((3, 32)));
+        assert_eq!(asset_rank("Square44x44LogoX.png", "Square44x44Logo", 44), None);
+    }
+
+    #[test]
+    fn manifest_parse() {
+        let m = r#"<?xml version="1.0"?><Package><Applications>
+            <Application Id="Claude" Executable="app\Claude.exe" EntryPoint="Windows.FullTrustApplication">
+              <uap:VisualElements DisplayName="Claude" Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png" />
+            </Application>
+            <Application Id="SshAskpass" Executable="app\resources\askpass.exe">
+              <uap:VisualElements Square150x150Logo="Assets\Other150.png" Square44x44Logo='Assets\Other44.png' />
+            </Application></Applications></Package>"#;
+        assert_eq!(manifest_logos(m, Some("Claude"), None), Some((Some("Assets\\Square44x44Logo.png".into()), Some("Assets\\Square150x150Logo.png".into()))));
+        assert_eq!(manifest_logos(m, None, Some("app/resources/askpass.exe")).unwrap().0.as_deref(), Some("Assets\\Other44.png"));
+        assert_eq!(manifest_logos(m, Some("нет такого"), None).unwrap().0.as_deref(), Some("Assets\\Square44x44Logo.png"), "иначе первое");
+        assert_eq!(manifest_logos("<Package/>", None, None), None);
+        assert_eq!(xml_attr(r#"<a xId="1" Id="2">"#, "Id").as_deref(), Some("2"));
+        let (root, rel) = package_root_of_exe("C:\\Program Files\\WindowsApps\\Claude_18.35363.0.0_x64__pzs8sxrjxfjjc\\app\\Claude.exe").unwrap();
+        assert_eq!(root, std::path::PathBuf::from("C:\\Program Files\\WindowsApps\\Claude_18.35363.0.0_x64__pzs8sxrjxfjjc"));
+        assert_eq!(rel, "app\\Claude.exe");
+        assert!(package_root_of_exe("C:\\Windows\\explorer.exe").is_none());
+    }
+
+    #[test]
+    fn unbox_small_in_big() {
+        init();
+        // 48 px значок в левом верхнем углу прозрачного 256 (так SHIL_JUMBO отдаёт exe без крупного кадра)
+        let mut big = Icon { w: 256, h: 256, pixels: vec![0; 256 * 256 * 4] };
+        for y in 0..48 {
+            for x in 0..48 {
+                big.pixels[((y * 256 + x) * 4) as usize..((y * 256 + x) * 4 + 4) as usize].copy_from_slice(&[40, 80, 160, 255]);
+            }
+        }
+        let u = unbox(big.clone());
+        assert!(u.w == u.h && u.w >= 48 && u.w <= 52, "вырезан квадрат вокруг значка: {}", u.w);
+        let f = finish(big, 128).unwrap();
+        let (l, t, r, b) = content_box(&f).unwrap();
+        assert!(r - l >= 118 && b - t >= 118, "после вписывания значок крупный: {:?}", (l, t, r, b));
+        // обычный значок с полями не трогаем
+        let d = disc(256, (200, 50, 50));
+        assert_eq!(unbox(d.clone()).w, 256);
+        // пустая картинка: как есть
+        let e = Icon { w: 128, h: 128, pixels: vec![0; 128 * 128 * 4] };
+        assert_eq!(unbox(e).w, 128);
+    }
+
+    #[test]
+    fn native_exe_icon_big() {
+        init();
+        // у notepad.exe (или его .mun) есть кадр 256: родной значок крупный и не пустой
+        let ic = res_icon_raw("C:\\Windows\\System32\\notepad.exe", 0)
+            .or_else(|| res_icon_raw("C:\\Windows\\SystemResources\\notepad.exe.mun", 0))
+            .or_else(|| res_icon_raw("C:\\Windows\\System32\\imageres.dll", 0))
+            .expect("значок");
+        println!("родной кадр {}x{}", ic.w, ic.h);
+        assert!(ic.w >= 48 && premul_ok(&ic));
+        let f = for_path("C:\\Windows\\System32\\notepad.exe", 128).expect("notepad");
+        assert_eq!((f.w, f.h), (128, 128));
+        assert!(premul_ok(&f));
+        // нет файла: None, без паники
+        assert!(res_icon("C:\\нет\\такого.exe", 0, 128).is_none());
+    }
+
+    /// Значки дока (dock.txt только читаем, плюс программы с открытыми окнами): до (оболочка) и после
+    /// (родной крупный кадр / логотип пакета) в PNG: верхний ряд до, нижний после, справа то же в 64 px.
+    #[test]
+    fn dock_icons_before_after_png() {
+        init();
+        let mut paths: Vec<String> = Vec::new();
+        let dock = std::env::var("LOCALAPPDATA").map(|d| format!("{d}\\AquaShell\\dock.txt")).unwrap_or_default();
+        if let Ok(t) = std::fs::read_to_string(&dock) {
+            for l in t.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && *l != "---") {
+                paths.push(l.to_string());
+            }
+        }
+        for w in crate::winlist::list() {
+            if !w.exe.is_empty() && !paths.iter().any(|p| p.eq_ignore_ascii_case(&w.exe)) {
+                paths.push(w.exe.clone());
+            }
+        }
+        for extra in ["C:\\Program Files\\Yandex\\YandexBrowser\\Application\\browser.exe", "C:\\Program Files\\AyuGram\\AyuGram.exe"] {
+            if std::path::Path::new(extra).exists() && !paths.iter().any(|p| p.eq_ignore_ascii_case(extra)) {
+                paths.push(extra.to_string());
+            }
+        }
+        let discord = std::env::var("LOCALAPPDATA").map(|d| format!("{d}\\Discord")).unwrap_or_default();
+        if let Ok(rd) = std::fs::read_dir(&discord) {
+            let mut apps: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.join("Discord.exe").exists()).collect();
+            apps.sort();
+            if let Some(a) = apps.last() {
+                let p = a.join("Discord.exe").to_string_lossy().into_owned();
+                if !paths.iter().any(|x| x.to_lowercase().ends_with("discord.exe")) {
+                    paths.push(p);
+                }
+            }
+        }
+        paths.retain(|p| !p.to_lowercase().contains("fnaf") && !p.to_lowercase().contains("cheatengine"));
+        assert!(!paths.is_empty());
+        // для наглядности: до трёх программ из Program Files, у которых оболочка отдаёт мелкий значок в квадрате
+        let mut found = 0;
+        'scan: for root in ["C:\\Program Files", "C:\\Program Files (x86)"] {
+            let Ok(rd) = std::fs::read_dir(root) else { continue };
+            for app in rd.flatten().take(120) {
+                let Ok(files) = std::fs::read_dir(app.path()) else { continue };
+                for f in files.flatten().take(12) {
+                    let p = f.path().to_string_lossy().into_owned();
+                    if !p.to_lowercase().ends_with(".exe") || paths.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+                        continue;
+                    }
+                    let Some(b) = for_path_shell_only(&p, 128) else { continue };
+                    if let Some((l, t, r, bb)) = content_box(&b) {
+                        if (r - l).max(bb - t) < 79 && !paths.iter().any(|x| file_name_of(x).eq_ignore_ascii_case(file_name_of(&p))) {
+                            println!("мелкий значок у оболочки: {p} ({}x{})", r - l, bb - t);
+                            paths.push(p);
+                            found += 1;
+                            if found >= 3 {
+                                break 'scan;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let (cell, small, gap) = (128u32, 64u32, 16u32);
+        let n = paths.len() as u32;
+        let w = gap + n * (cell + gap) + gap + n * (small + gap / 2) + gap;
+        let h = gap + 2 * (cell + gap);
+        let mut sheet = vec![0u8; (w * h * 4) as usize];
+        for p in sheet.chunks_exact_mut(4) {
+            p.copy_from_slice(&[38, 34, 32, 255]);
+        }
+        let blit = |sheet: &mut Vec<u8>, ic: &Icon, x0: u32, y0: u32| {
+            for y in 0..ic.h {
+                for x in 0..ic.w {
+                    let s = ((y * ic.w + x) * 4) as usize;
+                    let d = (((y0 + y) * w + x0 + x) * 4) as usize;
+                    let a = ic.pixels[s + 3] as u32;
+                    for c in 0..3 {
+                        sheet[d + c] = (ic.pixels[s + c] as u32 + sheet[d + c] as u32 * (255 - a) / 255).min(255) as u8;
+                    }
+                }
+            }
+        };
+        for (i, p) in paths.iter().enumerate() {
+            let before = if p.to_lowercase().starts_with("shell:") { None } else { for_path_shell_only(p, cell) };
+            let after = match p.strip_prefix("shell:AppsFolder\\") {
+                Some(a) => for_aumid(a, cell),
+                None => for_path(p, cell),
+            };
+            let amax = |i: &Option<Icon>| i.as_ref().map(|i| i.pixels.chunks_exact(4).map(|p| p[3]).max().unwrap_or(0)).unwrap_or(0);
+            println!("{p}: до {} (альфа до {}), после {} (альфа до {})", before.is_some(), amax(&before), after.is_some(), amax(&after));
+            let x = gap + i as u32 * (cell + gap);
+            let xs = gap + n * (cell + gap) + gap + i as u32 * (small + gap / 2);
+            for (row, ic) in [(0u32, before), (1, after)] {
+                if let Some(ic) = ic {
+                    let y = gap + row * (cell + gap);
+                    blit(&mut sheet, &ic, x, y);
+                    if let Some(s) = fit(ic.clone(), small) {
+                        blit(&mut sheet, &s, xs, y + (cell - small) / 2);
+                    }
+                }
+            }
+        }
+        let out = format!("{}\\icons_dock_before_after.png", env!("CARGO_MANIFEST_DIR"));
+        assert!(save_png(&Icon { w, h, pixels: sheet }, &out));
+        println!("PNG: {out}");
     }
 }

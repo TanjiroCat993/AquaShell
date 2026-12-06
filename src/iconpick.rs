@@ -48,8 +48,8 @@ const IDLE_FPS: u32 = 4;
 const DRAG_FPS: u32 = 60;
 
 // раскладка в логических px (панель PW x PH, вокруг окна поле MARGIN под край стекла)
-const PW: f32 = 560.0;
-const PH: f32 = 492.0;
+const PW: f32 = 600.0;
+const PH: f32 = 548.0;
 const MARGIN: f32 = 26.0;
 const RADIUS: f32 = 22.0;
 const HEADER: f32 = 48.0;
@@ -58,16 +58,16 @@ const LIGHT_Y: f32 = 26.0;
 const LIGHT_GAP: f32 = 20.0;
 const LIGHT_R: f32 = 6.0;
 const HERO_TOP: f32 = 50.0;
-const HERO_BOTTOM: f32 = 150.0;
-const HERO_ICON: f32 = 72.0;
+const HERO_BOTTOM: f32 = 172.0;
+const HERO_ICON: f32 = 100.0;
 const HERO_X: f32 = 34.0;
 const BTN_H: f32 = 28.0;
-const VIEW_TOP: f32 = 160.0;
+const VIEW_TOP: f32 = 182.0;
 const VIEW_BOTTOM: f32 = PH - 38.0;
 const GX0: f32 = 20.0;
 const GX1: f32 = PW - 20.0;
-const COLS: usize = 8;
-const CELL_ICON: f32 = 44.0;
+const COLS: usize = 6;
+const CELL_ICON: f32 = 64.0;
 const HEAD_H: f32 = 28.0;
 const SEC_GAP: f32 = 12.0;
 const DROP_H: f32 = 96.0;
@@ -2550,12 +2550,12 @@ mod tests {
         let y0 = VIEW_TOP + 8.0 + HEAD_H;
         assert_eq!(lay.cells[0].top, y0);
         assert_eq!(lay.cells[0].left, GX0);
-        assert!((lay.cells[7].left - (GX0 + 7.0 * cw)).abs() < 0.01, "8 в ряд");
-        assert_eq!(lay.cells[8].top, y0 + cw, "девятая на второй строке");
-        assert_eq!(lay.cells[19].top, y0 + 2.0 * cw);
+        assert!((lay.cells[5].left - (GX0 + 5.0 * cw)).abs() < 0.01, "6 в ряд");
+        assert_eq!(lay.cells[6].top, y0 + cw, "седьмая на второй строке");
+        assert_eq!(lay.cells[19].top, y0 + 3.0 * cw);
         // вторая группа после трёх строк
-        let y1 = y0 + 3.0 * cw + SEC_GAP + HEAD_H;
-        assert_eq!(lay.heads[1].0, y0 + 3.0 * cw + SEC_GAP);
+        let y1 = y0 + 4.0 * cw + SEC_GAP + HEAD_H;
+        assert_eq!(lay.heads[1].0, y0 + 4.0 * cw + SEC_GAP);
         assert_eq!(lay.cells[20].top, y1);
         assert!(lay.drop.is_none(), "папка не пустая");
         assert_eq!(lay.bottom, y1 + cw);
@@ -2601,13 +2601,13 @@ mod tests {
         assert_eq!(neighbor(&lay, &t, Some(0), 1, 0), Some(2), "через пустую");
         assert_eq!(neighbor(&lay, &t, Some(2), -1, 0), Some(0));
         assert_eq!(neighbor(&lay, &t, Some(0), -1, 0), None, "левее некуда");
-        // вниз: тот же столбец на следующей строке (у первой группы 10 видимых: 8 + 2)
-        assert_eq!(neighbor(&lay, &t, Some(3), 0, 1), Some(10), "столбец 1 второй строки");
+        // вниз: тот же столбец на следующей строке (у первой группы 10 видимых: 6 + 4)
+        assert_eq!(neighbor(&lay, &t, Some(3), 0, 1), Some(9), "столбец 2 второй строки");
         // со второй строки вниз: в следующую группу, ближайший столбец
-        assert_eq!(neighbor(&lay, &t, Some(10), 0, 1), Some(12));
+        assert_eq!(neighbor(&lay, &t, Some(8), 0, 1), Some(12));
         assert_eq!(neighbor(&lay, &t, Some(13), 0, 1), None, "ниже ничего");
-        assert_eq!(neighbor(&lay, &t, Some(12), 0, -1), Some(10));
-        assert_eq!(neighbor(&lay, &t, Some(9), 0, -1), Some(0), "вверх в тот же столбец");
+        assert_eq!(neighbor(&lay, &t, Some(12), 0, -1), Some(8));
+        assert_eq!(neighbor(&lay, &t, Some(7), 0, -1), Some(0), "вверх в тот же столбец");
     }
 
     #[test]

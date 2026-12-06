@@ -1,11 +1,16 @@
 //! Анимация сворачивания окна «джинн» в значок дока, как в macOS, и обратная при разворачивании из дока.
 //!
 //! Как устроено. Свёрнутое окно уже не нарисовать (PrintWindow даёт пустоту), но DWM помнит его последний
-//! кадр: миниатюра DWM (DwmRegisterThumbnail) свёрнутого окна показывает именно его. Джинн собираем из
-//! 40..64 горизонтальных полос: каждая полоса это своя миниатюра, rcSource = полоса окна, rcDestination =
-//! сдвинутый и суженный прямоугольник вдоль кривой джинна. Миниатюры живут на одном заранее созданном окне
-//! во весь виртуальный экран: прозрачное, поверх всех, без активации и прозрачное для мыши; показываем его
-//! только на время анимаций. У каждой анимации свои миниатюры, поэтому сворачивать можно несколько окон сразу.
+//! кадр: миниатюра DWM (DwmRegisterThumbnail) свёрнутого окна показывает именно его. Этот кадр забираем в
+//! текстуру D3D (genie_capture.rs: миниатюра на своём невидимом окне, его захват Windows.Graphics.Capture,
+//! кадр через 45..65 мс) и рисуем окно на мелкой сетке по кривой джинна. Системное сворачивание
+//! видно по WinEvent, и на месте окна до первого готового кадра держится миниатюра.
+//! Для команд AquaShell снимаем видимое окно в физических пикселях, скрываем его через DWM после
+//! показа первого кадра и сворачиваем, когда анимация закончилась.
+//! Если захват не удался, запасной путь: тонкие полосы-миниатюры DWM (3 px, до 256 штук).
+//! Окно-приёмник одно, заранее создано во весь виртуальный экран (без своей поверхности оно ничего не
+//! весит): прозрачное, поверх всех, без активации и прозрачное для мыши; показываем его только на время
+//! анимаций. Swapchain по размеру области анимации, только пока она идёт.
 //!
 //! Чтобы не играли две анимации, пока выбран джинн или масштаб, системная анимация сворачивания выключена
 //! (SPI_SETANIMATION без записи в профиль). Прежнее значение лежит в настройке sys_min_animate_prev и
@@ -19,7 +24,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::{w, BOOL};
 use windows::Win32::Foundation::*;
@@ -28,7 +33,11 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::genie_capture::{Grab, Shot};
+use crate::genie_draw::{build_mesh, rect_quads, Cmd, Pipe, Row, Surface, Vtx, MODE_SHADOW, MODE_SOLID, MODE_TEX};
 
 const CLASS: windows::core::PCWSTR = w!("AquaShellGenie");
 /// разбудить главный цикл (пришло сворачивание)
@@ -44,6 +53,21 @@ const FADE_FROM: f32 = 0.92;
 /// на сколько высот горла уходят в глубь значка низ окна (там строки сжаты и растаяли) и верх окна
 const DEPTH: f32 = 4.0;
 const TOP_DEPTH: f32 = 1.5;
+/// сколько ждать кадр окна, потом запасной путь (полосы-миниатюры)
+const WAIT_MAX: f32 = 0.25;
+const MINIMIZE_WAIT: Duration = Duration::from_millis(400);
+/// всего полос-миниатюр на все анимации запасного пути (256 полос: 5.6 мс на кадр)
+const STRIP_BUDGET: usize = 320;
+/// тень: растушёвка, сдвиг вниз, прозрачность у края окна
+const SHADOW_F: f32 = 16.0;
+const SHADOW_DY: f32 = 6.0;
+const SHADOW_A: f32 = 0.28;
+/// растушёвка краёв окна (сглаживание)
+const EDGE_F: f32 = 1.0;
+/// картинку, заготовленную на нажатии в доке (prefetch), держим не дольше этого
+const PREFETCH_TTL: f32 = 1.5;
+/// таймер уборки заготовок на окне-приёмнике
+const T_PREFETCH: usize = 41;
 
 // ---------------- геометрия (чистые функции, проверяются тестами) ----------------
 
@@ -128,9 +152,46 @@ fn genie_x(win: Rf, icon: Rf, curve: f32, y: f32) -> (f32, f32) {
     (lerp(win.l, icon.l, s), lerp(win.r, icon.r, s))
 }
 
-/// Число полос по высоте окна.
-pub fn band_count(win_h: f32) -> usize {
-    ((win_h / 16.0).round().max(0.0) as usize).clamp(40, 64)
+/// Число строк сетки по высоте окна (строка 5 px, кривая краёв гладкая).
+pub fn row_count(win_h: f32) -> usize {
+    ((win_h / 5.0).round().max(0.0) as usize).clamp(96, 160)
+}
+
+/// Число полос-миниатюр запасного пути по высоте окна (полоса около 3 px).
+pub fn strip_count(win_h: f32) -> usize {
+    ((win_h / 3.0).round().max(0.0) as usize).clamp(64, 256)
+}
+
+/// Строки сетки джинна для доли пути p: экранная высота, края по кривой, v (доля высоты окна), прозрачность
+/// (строки в глубине значка тают). Те же правила, что у полос genie_frame, но на линиях, а не на серединах.
+pub fn genie_rows(win: Rf, icon: Rf, p: f32, n: usize) -> Vec<Row> {
+    let n = n.max(1);
+    let (top, bot, curve, k, alpha) = genie_state(win, icon, p);
+    let (nt, hn) = (neck_top(icon), neck_h(icon));
+    (0..=n)
+        .map(|i| {
+            let v = i as f32 / n as f32;
+            let yv = lerp(top, bot, v);
+            let y = squeeze(icon, yv, k);
+            let (l, r) = genie_x(win, icon, curve, y);
+            let depth = (yv - nt).max(0.0) * k;
+            let a = alpha * (1.0 - smooth(depth / ((DEPTH - 0.5) * hn)));
+            Row { y, l, r, v, a }
+        })
+        .collect()
+}
+
+/// Строки варианта «Масштаб»: одна полоса во всё окно.
+pub fn scale_rows(win: Rf, icon: Rf, p: f32) -> Vec<Row> {
+    let (r, a) = scale_frame(win, icon, p);
+    vec![Row { y: r.t, l: r.l, r: r.r, v: 0.0, a }, Row { y: r.b, l: r.l, r: r.r, v: 1.0, a }]
+}
+
+/// Где может оказаться кадр анимации (окно, значок, глубина горла, тень): для размера поверхности.
+pub fn anim_bounds(win: Rf, icon: Rf) -> Rf {
+    let deep = neck_top(icon) + DEPTH * neck_h(icon);
+    let m = SHADOW_F + SHADOW_DY + 2.0;
+    Rf::new(win.l.min(icon.l) - m, win.t.min(icon.t) - m, win.r.max(icon.r) + m, win.b.max(icon.b).max(deep) + m)
 }
 
 /// Полоса k из n источника src (целые края, соседние полосы стыкуются без зазоров).
@@ -208,7 +269,18 @@ enum Phase {
     Running,
     /// разворачивание доиграло, окно развёрнуто: держим последний кадр, пока окно не появится
     Activated(Instant, u32),
+    Minimizing(Instant),
     Done,
+}
+
+/// Откуда картинка окна.
+enum Src {
+    /// ждём кадр окна (genie_capture); на сворачивании пока стоит миниатюра-заглушка на месте окна
+    Wait(Grab),
+    /// кадр есть: сетка D3D
+    Tex(Shot),
+    /// запасной путь: полосы-миниатюры DWM
+    Strips,
 }
 
 struct Anim {
@@ -217,22 +289,53 @@ struct Anim {
     /// видимая часть окна на экране и она же в координатах кадра DWM
     win: Rf,
     src: RECT,
+    /// размер кадра DWM (часть src берём из него в долях)
+    sz: SIZE,
     icon: Rf,
     /// доля пути (0 окно, 1 значок): откуда и куда
     from: f32,
     to: f32,
     t0: Instant,
     dur: f32,
+    /// миниатюры DWM: заглушка (одна) пока ждём кадр, или полосы запасного пути
     thumbs: Vec<isize>,
     splits: Vec<f32>,
     last: Vec<Option<(RECT, u8, bool)>>,
     phase: Phase,
     /// тёмная тема окна: цвет подложки
     dark: bool,
+    /// скругление углов окна в пикселях кадра DWM (развёрнутое окно: 0)
+    radius: f32,
+    source: Src,
+    /// Первый кадр сетки уже отправлен в композитор.
+    mesh_presented: bool,
+    live: Option<LiveMinimize>,
 }
 
 impl Anim {
+    fn live_frame(&mut self, shot: &Shot) -> bool {
+        let Some(live) = &self.live else { return true };
+        let matches = |r: RECT| (r.right - r.left).abs_diff(shot.w as i32) <= 2 && (r.bottom - r.top).abs_diff(shot.h as i32) <= 2;
+        let sz = SIZE { cx: shot.w as i32, cy: shot.h as i32 };
+        let seen = live.seen;
+        self.src = if matches(seen.frame) {
+            RECT { left: 0, top: 0, right: sz.cx, bottom: sz.cy }
+        } else if matches(seen.full) {
+            src_part(seen.full, seen.frame, sz, 1.0)
+        } else {
+            return false;
+        };
+        self.sz = sz;
+        true
+    }
+
     fn progress(&self, now: Instant) -> (f32, bool) {
+        if matches!(self.source, Src::Wait(_))
+            || self.live.as_ref().is_some_and(|live| live.cloak.is_none())
+            || (matches!(self.source, Src::Tex(_)) && !self.thumbs.is_empty() && !self.mesh_presented)
+        {
+            return (self.from, false);
+        }
         let k = if self.dur <= 0.0 { 1.0 } else { (now.duration_since(self.t0).as_secs_f32() / self.dur).clamp(0.0, 1.0) };
         (lerp(self.from, self.to, k), k >= 1.0)
     }
@@ -243,6 +346,7 @@ impl Anim {
                 let _ = DwmUnregisterThumbnail(t);
             }
         }
+        self.last.clear();
     }
 
     fn restoring(&self) -> bool {
@@ -250,17 +354,60 @@ impl Anim {
     }
 }
 
-/// Миниатюры отпускаются на любом пути: Done, выход, паника посреди кадра (Vec анимаций сбрасывается).
+struct LiveMinimize {
+    seen: Seen,
+    pid: u32,
+    cloak: Option<Cloak>,
+}
+
+struct Cloak {
+    hwnd: isize,
+    pid: u32,
+}
+
+impl Cloak {
+    fn set(hwnd: isize, pid: u32) -> windows::core::Result<Self> {
+        if is_cloaked(hwnd_of(hwnd)) {
+            return Err(windows::core::Error::from(E_FAIL));
+        }
+        set_cloak(hwnd, true)?;
+        Ok(Self { hwnd, pid })
+    }
+}
+
+impl Drop for Cloak {
+    fn drop(&mut self) {
+        if pid_of(self.hwnd) == self.pid {
+            if let Err(e) = set_cloak(self.hwnd, false) {
+                crate::log(&format!("джинн: не удалось снять скрытие окна: {e}"));
+            }
+        }
+    }
+}
+
+fn set_cloak(hwnd: isize, hide: bool) -> windows::core::Result<()> {
+    let hide = BOOL::from(hide);
+    unsafe { DwmSetWindowAttribute(hwnd_of(hwnd), DWMWA_CLOAK, &hide as *const BOOL as *const c_void, std::mem::size_of::<BOOL>() as u32) }
+}
+
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut flags = 0u32;
+    unsafe {
+        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut flags as *mut u32 as *mut c_void, 4);
+    }
+    flags != 0
+}
+
+/// Drop освобождает миниатюры и возвращает видимость окна при выходе и при ошибках.
 impl Drop for Anim {
     fn drop(&mut self) {
         self.release();
     }
 }
 
-/// Подложка под полосами: у окон с фоном «Слюда» (Проводник, Параметры) миниатюра DWM без фона, и без
-/// подложки от окна летели бы только текст и значки. На время анимации у окна-приёмника своя поверхность
-/// (Gfx, как у дока и меню), под каждой полосой тёмный или светлый прямоугольник; миниатюры DWM поверх.
-/// После анимации поверхность отпускается (во весь виртуальный экран она весит десятки мегабайт).
+/// Подложка: у окон с фоном «Слюда» (Проводник, Параметры) кадр DWM без фона, и без подложки от окна
+/// летели бы только текст и значки. Шейдер кладёт картинку на тёмный или светлый цвет по теме окна,
+/// в запасном пути под полосами-миниатюрами рисуются такие же прямоугольники.
 fn window_dark(h: isize) -> bool {
     let mut v: BOOL = BOOL(0);
     let ok = unsafe { DwmGetWindowAttribute(hwnd_of(h), DWMWA_USE_IMMERSIVE_DARK_MODE, &mut v as *mut BOOL as *mut c_void, 4).is_ok() };
@@ -268,10 +415,82 @@ fn window_dark(h: isize) -> bool {
     !ok || v.as_bool()
 }
 
+/// Скругление углов окна (Windows 11: 8 px при 96 DPI; развёрнутое и «не скруглять»: 0), в пикселях DWM.
+fn window_radius(h: isize, k: f32) -> f32 {
+    let hw = hwnd_of(h);
+    unsafe {
+        let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        let maxed = if IsIconic(hw).as_bool() { GetWindowPlacement(hw, &mut wp).is_ok() && wp.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0 } else { IsZoomed(hw).as_bool() };
+        if maxed {
+            return 0.0;
+        }
+        let mut pref: i32 = 0;
+        let _ = DwmGetWindowAttribute(hw, DWMWA_WINDOW_CORNER_PREFERENCE, &mut pref as *mut i32 as *mut c_void, 4);
+        if pref == DWMWCP_DONOTROUND.0 {
+            return 0.0;
+        }
+        let r = if pref == DWMWCP_ROUNDSMALL.0 { 4.0 } else { 8.0 };
+        r * GetDpiForWindow(hw).max(96) as f32 / 96.0 / k.max(0.1)
+    }
+}
+
+/// Рисование: конвейер D3D и поверхность DirectComposition окна-приёмника (создаются заранее, без памяти).
+struct Draw {
+    pipe: Option<Pipe>,
+    surf: Option<Surface>,
+    /// ошибку рисования уже записали в лог (без строки на каждый кадр)
+    warned: bool,
+}
+
+impl Draw {
+    /// Конвейер и поверхность на текущем общем устройстве (потерянное устройство создаём заново).
+    fn ready(&mut self, overlay: HWND) -> bool {
+        if let Some(p) = &self.pipe {
+            if unsafe { p.d3d.GetDeviceRemovedReason() }.is_err() {
+                self.pipe = None;
+                self.surf = None;
+            }
+        }
+        if self.pipe.is_none() || self.surf.is_none() {
+            let r = (|| -> windows::core::Result<()> {
+                let (d, c) = crate::gfx::shared_device()?;
+                if self.surf.is_none() {
+                    self.surf = Some(Surface::new(overlay, &d)?);
+                }
+                self.pipe = Some(Pipe::new(d, c)?);
+                Ok(())
+            })();
+            if let Err(e) = r {
+                self.warn(&format!("джинн: рисование не готово: {e}"));
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Строка в лог один раз до следующего покоя.
+    fn warn(&mut self, m: &str) {
+        if !self.warned {
+            self.warned = true;
+            crate::log(m);
+        }
+    }
+
+    /// Покой: swapchain и буфер вершин отпустить.
+    fn idle(&mut self) {
+        self.warned = false;
+        if let Some(s) = self.surf.as_mut() {
+            s.release();
+        }
+        if let Some(p) = self.pipe.as_mut() {
+            p.release();
+        }
+    }
+}
+
 struct St {
     overlay: HWND,
-    /// поверхность подложки, только пока идут анимации
-    gfx: Option<crate::gfx::Gfx>,
+    draw: Draw,
     /// окно-приёмник: x, y, w, h (виртуальный экран на момент показа)
     place: (i32, i32, i32, i32),
     shown: bool,
@@ -282,16 +501,23 @@ struct St {
 }
 
 /// Запомненное окно: полный прямоугольник (GetWindowRect) и видимая рамка (DWM).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Seen {
     full: RECT,
     frame: RECT,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Minimize {
+    Request,
+    WinEvent(Instant),
+}
+
 thread_local! {
     static STATE: RefCell<Option<St>> = const { RefCell::new(None) };
-    /// свёрнутые окна из хука, ждут кадра
-    static PENDING: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+    static PENDING: RefCell<Vec<(isize, Minimize)>> = const { RefCell::new(Vec::new()) };
+    /// Событие от собственного ShowWindowAsync не запускает вторую анимацию.
+    static OWN_MINIMIZE: RefCell<HashMap<isize, Instant>> = RefCell::new(HashMap::new());
     /// последние прямоугольники окон, пока они не свёрнуты
     static SEEN: RefCell<HashMap<isize, Seen>> = RefCell::new(HashMap::new());
     /// хук сдвига окон активной программы: (хук, pid)
@@ -301,6 +527,16 @@ thread_local! {
     static PREV_MEM: Cell<Option<i32>> = const { Cell::new(None) };
     /// пришёл WM_SETTINGCHANGE про SPI_SETANIMATION: разобрать в frame()
     static SPI_DIRTY: Cell<bool> = const { Cell::new(false) };
+    /// заготовки картинок свёрнутых окон (нажатие на значок в доке): окно, захват или кадр, когда начали
+    static PREFETCH: RefCell<Vec<(isize, Pre, Instant)>> = const { RefCell::new(Vec::new()) };
+    /// сработал таймер уборки заготовок
+    static PRE_EXPIRE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Заготовка картинки окна до клика.
+enum Pre {
+    Grab(Grab),
+    Shot(Shot),
 }
 
 fn hwnd_of(h: isize) -> HWND {
@@ -399,29 +635,44 @@ fn wake() {
     }
 }
 
-/// Запомнить прямоугольник окна (не свёрнутого и видимого).
-fn remember(h: isize) {
+fn visible_geometry(h: isize) -> Option<Seen> {
     let hw = hwnd_of(h);
     unsafe {
         if IsIconic(hw).as_bool() || !IsWindowVisible(hw).as_bool() {
-            return;
+            return None;
         }
         let mut full = RECT::default();
         if GetWindowRect(hw, &mut full).is_err() || full.right - full.left < 32 || full.bottom - full.top < 32 {
-            return;
+            return None;
         }
         let mut frame = full;
         if DwmGetWindowAttribute(hw, DWMWA_EXTENDED_FRAME_BOUNDS, &mut frame as *mut RECT as *mut c_void, std::mem::size_of::<RECT>() as u32).is_err() {
             frame = full;
         }
-        SEEN.with(|s| {
-            let Ok(mut s) = s.try_borrow_mut() else { return };
-            if s.len() > 160 {
-                s.retain(|k, _| IsWindow(Some(hwnd_of(*k))).as_bool());
-            }
-            s.insert(h, Seen { full, frame });
-        });
+        (frame.right > frame.left && frame.bottom > frame.top).then_some(Seen { full, frame })
     }
+}
+
+/// Запомнить прямоугольник окна (не свёрнутого и видимого).
+fn remember(h: isize) {
+    let Some(seen) = visible_geometry(h) else { return };
+    SEEN.with(|s| {
+        let Ok(mut s) = s.try_borrow_mut() else { return };
+        if s.len() > 160 {
+            s.retain(|k, _| unsafe { IsWindow(Some(hwnd_of(*k))).as_bool() });
+        }
+        s.insert(h, seen);
+    });
+}
+
+fn enqueue_minimize(h: isize, reason: Minimize) {
+    PENDING.with(|p| {
+        let mut p = p.borrow_mut();
+        if !p.iter().any(|&(hwnd, _)| hwnd == h) {
+            p.push((h, reason));
+        }
+    });
+    wake();
 }
 
 fn pid_of(h: isize) -> u32 {
@@ -477,14 +728,9 @@ fn handle_event(event: u32, h: isize, id_object: i32, id_child: i32) {
             if ex & WS_EX_TOOLWINDOW.0 != 0 && ex & WS_EX_APPWINDOW.0 == 0 {
                 return;
             }
-            PENDING.with(|p| {
-                if let Ok(mut p) = p.try_borrow_mut() {
-                    if !p.contains(&h) {
-                        p.push(h);
-                    }
-                }
-            });
-            wake();
+            if !OWN_MINIMIZE.with(|m| m.borrow_mut().remove(&h).is_some_and(|t| t.elapsed() < MINIMIZE_WAIT)) {
+                enqueue_minimize(h, Minimize::WinEvent(Instant::now()));
+            }
         }
         EVENT_SYSTEM_FOREGROUND => {
             remember(h);
@@ -545,6 +791,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
         // пробуждение главного цикла: работа в frame()
         WM_APP_GENIE => Some(LRESULT(0)),
+        WM_TIMER if wp.0 == T_PREFETCH => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), T_PREFETCH);
+            }
+            PRE_EXPIRE.with(|c| c.set(true));
+            Some(LRESULT(0))
+        }
         // чужая смена SPI_SETANIMATION (наша без SPIF_SENDCHANGE сюда не приходит); без заимствований
         WM_SETTINGCHANGE if wp.0 == SPI_SETANIMATION.0 as usize => {
             SPI_DIRTY.with(|c| c.set(true));
@@ -692,7 +945,7 @@ fn src_on_screen(x: i32, y: i32, src: RECT, k: f32) -> Rf {
 /// ширину кадра с экранной шириной окна. Так верно при любом поведении DWM для окон без поддержки DPI.
 fn pick_k(phys_w: i32, src_w: i32, k_dpi: f32) -> f32 {
     let err = |k: f32| (src_w as f32 * k - phys_w as f32).abs();
-    if k_dpi.is_finite() && k_dpi > 1.01 && err(k_dpi) < err(1.0) {
+    if k_dpi.is_finite() && k_dpi > 0.0 && err(k_dpi) < err(1.0) {
         k_dpi
     } else {
         1.0
@@ -771,6 +1024,24 @@ fn placement_geometry(h: isize, sz: SIZE) -> Option<(Rf, RECT)> {
     }
 }
 
+/// Монитор, где окно было видно последний раз (по запомненному прямоугольнику). Свёрнутое окно своего
+/// монитора не знает (у него координаты -32000), а «обычный» прямоугольник WINDOWPLACEMENT у окна,
+/// развёрнутого на втором экране, может лежать на первом.
+pub fn last_monitor(hwnd: isize) -> Option<isize> {
+    let s = SEEN.with(|m| m.try_borrow().ok().and_then(|m| m.get(&hwnd).copied()))?;
+    let r = s.frame;
+    if r.right - r.left < 8 || r.bottom - r.top < 8 {
+        return None;
+    }
+    let hm = unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) };
+    (!hm.0.is_null()).then_some(hm.0 as isize)
+}
+
+/// Значок для сворачивания: в доке монитора, где окно было (если знаем), иначе по спискам доков.
+fn icon_for_minimize(h: isize) -> Option<Rf> {
+    last_monitor(h).and_then(|m| crate::dock::icon_rect_for_window_on(h, m)).or_else(|| crate::dock::icon_rect_for_window(h)).map(Rf::from_rect)
+}
+
 /// Значка нет (дока нет, программа не в доке): точка у нижнего края монитора окна, по центру.
 fn fallback_icon(win: Rf) -> Rf {
     let r = RECT { left: win.l as i32, top: win.t as i32, right: win.r as i32, bottom: win.b as i32 };
@@ -780,56 +1051,50 @@ fn fallback_icon(win: Rf) -> Rf {
 }
 
 impl St {
-    /// Подложка под полосами (последнее положение каждой полосы). Нет анимаций: поверхность отпускаем.
-    fn draw_backing(&mut self) {
-        let rects: Vec<(RECT, f32, bool)> = self.anims.iter().flat_map(|a| a.last.iter().flatten().filter(|l| l.2).map(move |l| (l.0, l.1 as f32 / 255.0, a.dark))).collect();
-        if self.anims.is_empty() {
-            self.gfx = None;
-            return;
+    fn make_live_anim(&self, h: isize, icon: Option<Rf>) -> Option<Anim> {
+        if self.anims.len() >= MAX_ANIMS {
+            return None;
         }
-        let (w, h) = (self.place.2.max(1) as u32, self.place.3.max(1) as u32);
-        if self.gfx.as_ref().map(|g| g.w != w || g.h != h).unwrap_or(true) {
-            self.gfx = None;
-            let t0 = Instant::now();
-            match crate::gfx::Gfx::new(self.overlay, w, h) {
-                Ok(g) => {
-                    let ms = t0.elapsed().as_millis();
-                    if ms > 30 {
-                        crate::log(&format!("джинн: поверхность подложки {ms} мс"));
-                    }
-                    self.gfx = Some(g);
-                }
-                Err(e) => {
-                    crate::log(&format!("джинн: поверхность подложки не создалась: {e}"));
-                    return;
-                }
-            }
+        let hw = hwnd_of(h);
+        if unsafe { IsHungAppWindow(hw).as_bool() } || is_cloaked(hw) {
+            return None;
         }
-        let Some(g) = self.gfx.as_ref() else { return };
-        g.clear();
-        unsafe {
-            let d = &g.d2d;
-            d.BeginDraw();
-            if let Ok(br) = d.CreateSolidColorBrush(&crate::gfx::color(0.0, 0.0, 0.0, 1.0), None) {
-                for (r, a, dark) in &rects {
-                    let c = if *dark { 0x20 as f32 / 255.0 } else { 0xF3 as f32 / 255.0 };
-                    br.SetColor(&crate::gfx::color(c, c, c, a.clamp(0.0, 1.0)));
-                    d.FillRectangle(&crate::gfx::rect(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32), &br);
-                }
-            }
-            let _ = d.EndDraw(None, None);
-        }
-        g.present();
+        let seen = visible_geometry(h)?;
+        remember(h);
+        let win = Rf::from_rect(seen.frame);
+        let source = Src::Wait(crate::gfx::shared_device().and_then(|(d, _)| Grab::start_visible(h, &d)).ok()?);
+        Some(Anim {
+            hwnd: h,
+            mode: self.mode,
+            win,
+            src: RECT::default(),
+            sz: SIZE::default(),
+            icon: icon.unwrap_or_else(|| fallback_icon(win)),
+            from: 0.0,
+            to: 1.0,
+            t0: Instant::now(),
+            dur: self.dur,
+            thumbs: Vec::new(),
+            splits: Vec::new(),
+            last: Vec::new(),
+            phase: Phase::Running,
+            dark: window_dark(h),
+            radius: window_radius(h, 1.0),
+            source,
+            mesh_presented: false,
+            live: Some(LiveMinimize { seen, pid: pid_of(h), cloak: None }),
+        })
     }
 
-    /// Новая анимация: миниатюры DWM на каждую полосу. None, если окно не даёт миниатюру.
-    fn make_anim(&self, h: isize, icon: Option<Rf>, restore: bool) -> Option<Anim> {
+    /// Новая анимация. Сразу: первая миниатюра DWM (размер кадра и заглушка на месте окна) и захват кадра
+    /// окна в текстуру. None, если окно не даёт миниатюру.
+    fn make_anim(&self, h: isize, icon: Option<Rf>, restore: bool, pre: Option<Src>) -> Option<Anim> {
         if self.anims.len() >= MAX_ANIMS {
             return None;
         }
         let hw = hwnd_of(h);
         unsafe {
-            if !IsWindow(Some(hw)).as_bool() || IsHungAppWindow(hw).as_bool() {
+            if !IsIconic(hw).as_bool() || IsHungAppWindow(hw).as_bool() {
                 return None;
             }
             let dark = window_dark(h);
@@ -844,39 +1109,50 @@ impl St {
                     return None;
                 }
             };
-            if !IsIconic(hw).as_bool() {
-                remember(h);
-            }
             let Some((win, src)) = seen_geometry(h, sz).or_else(|| placement_geometry(h, sz)) else {
                 let _ = DwmUnregisterThumbnail(first);
                 return None;
             };
             let icon = icon.unwrap_or_else(|| fallback_icon(win));
-            let n = match self.mode {
-                Mode::Scale => 1,
-                // несколько окон сразу: полос поменьше
-                _ if self.anims.len() >= 3 => 40,
-                _ => band_count(win.h()),
+            let k = win.w() / (src.right - src.left).max(1) as f32;
+            let radius = window_radius(h, k);
+            // кадр окна в текстуру; не вышло: сразу запасной путь
+            let source = match pre {
+                Some(p) => p,
+                None => match crate::gfx::shared_device().and_then(|(d, _)| {
+                    Grab::start_at_size(h, &d, |raw| Some(SIZE {
+                        cx: (raw.cx as f32 * k).round() as i32,
+                        cy: (raw.cy as f32 * k).round() as i32,
+                    }))
+                }) {
+                    Ok(g) => Src::Wait(g),
+                    Err(e) => {
+                        crate::log(&format!("джинн: кадр окна {h:#x} не захватить ({e}), полосы DWM"));
+                        Src::Strips
+                    }
+                },
             };
             let mut thumbs = vec![first];
-            for _ in 1..n {
-                match DwmRegisterThumbnail(self.overlay, hw) {
-                    Ok(t) => thumbs.push(t),
-                    Err(_) => break,
+            if matches!(source, Src::Strips) {
+                if !self.add_strips(&mut thumbs, hw, win.h(), anims_strips(&self.anims)) {
+                    for t in thumbs {
+                        let _ = DwmUnregisterThumbnail(t);
+                    }
+                    return None;
                 }
+            } else if restore {
+                // заглушка нужна только сворачиванию (там окно уже пропало с экрана)
+                let _ = DwmUnregisterThumbnail(first);
+                thumbs.clear();
             }
-            if thumbs.len() < n {
-                for t in thumbs {
-                    let _ = DwmUnregisterThumbnail(t);
-                }
-                return None;
-            }
+            let n = thumbs.len().max(1);
             let (from, to) = if restore { (1.0, 0.0) } else { (0.0, 1.0) };
             Some(Anim {
                 hwnd: h,
                 mode: self.mode,
                 win,
                 src,
+                sz,
                 icon,
                 from,
                 to,
@@ -887,34 +1163,54 @@ impl St {
                 thumbs,
                 phase: Phase::Running,
                 dark,
+                radius,
+                source,
+                mesh_presented: false,
+                live: None,
             })
         }
     }
 
-    /// Положение миниатюр анимации для доли пути p (только то, что поменялось).
+    /// Полосы запасного пути: дорегистрировать миниатюры до нужного числа (в пределах общего запаса).
+    fn add_strips(&self, thumbs: &mut Vec<isize>, hw: HWND, win_h: f32, used: usize) -> bool {
+        let n = match self.mode {
+            Mode::Scale => 1,
+            _ => strip_count(win_h).min(STRIP_BUDGET.saturating_sub(used)).max(24),
+        };
+        while thumbs.len() < n {
+            match unsafe { DwmRegisterThumbnail(self.overlay, hw) } {
+                Ok(t) => thumbs.push(t),
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    /// Положение миниатюр анимации для доли пути p (только то, что поменялось). Заглушка (одна миниатюра
+    /// при ожидании кадра) стоит как вариант «Масштаб» в точке p.
     fn place_thumbs(&self, a: &mut Anim, p: f32) -> bool {
         let (ox, oy) = (self.place.0, self.place.1);
         let mut items: Vec<(RECT, RECT, f32)> = Vec::with_capacity(a.thumbs.len());
-        match a.mode {
-            Mode::Scale => {
-                let (r, alpha) = scale_frame(a.win, a.icon, p);
-                let rc = round_bands(&[r])[0];
-                items.push((a.src, rc, alpha));
-            }
-            _ => {
-                let bands = genie_frame(a.win, a.icon, p, &a.splits);
-                let n = a.thumbs.len();
-                let rects: Vec<Rf> = bands.iter().map(|b| b.0).collect();
-                for (k, rc) in round_bands(&rects).into_iter().enumerate() {
-                    items.push((band_src(a.src, k, n), rc, bands[k].1));
-                }
+        if a.mode == Mode::Scale || a.thumbs.len() == 1 {
+            let (r, alpha) = scale_frame(a.win, a.icon, p);
+            let rc = round_bands(&[r])[0];
+            items.push((a.src, rc, alpha));
+        } else {
+            let bands = genie_frame(a.win, a.icon, p, &a.splits);
+            let n = a.thumbs.len();
+            let rects: Vec<Rf> = bands.iter().map(|b| b.0).collect();
+            for (k, rc) in round_bands(&rects).into_iter().enumerate() {
+                items.push((band_src(a.src, k, n), rc, bands[k].1));
             }
         }
-        for (k, (src, rc, alpha)) in items.into_iter().enumerate() {
+        for (k, (src, rc, alpha)) in items.into_iter().enumerate().take(a.thumbs.len()) {
             let dst = RECT { left: rc.left - ox, top: rc.top - oy, right: rc.right - ox, bottom: rc.bottom - oy };
             let op = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
             let vis = op > 1 && dst.right > dst.left && dst.bottom > dst.top && src.bottom > src.top;
             let now = (dst, op, vis);
+            if a.last.len() != a.thumbs.len() {
+                a.last = vec![None; a.thumbs.len()];
+            }
             if a.last[k] == Some(now) {
                 continue;
             }
@@ -934,12 +1230,141 @@ impl St {
         }
         true
     }
+
+    /// Нарисовать кадр всех анимаций с картинкой (сетка) и подложки полос. Нечего рисовать: поверхность
+    /// отпускаем. Вершины в экранных координатах.
+    fn render(&mut self, now: Instant) -> bool {
+        let mut verts: Vec<Vtx> = Vec::new();
+        let mut cmds: Vec<Cmd> = Vec::new();
+        let mut bounds: Option<Rf> = None;
+        let multi = self.anims.len() >= 3;
+        for a in self.anims.iter() {
+            if matches!(a.phase, Phase::Minimizing(_) | Phase::Done) {
+                continue;
+            }
+            let (p, _) = a.progress(now);
+            let back = if a.dark { 0x20 as f32 / 255.0 } else { 0xF3 as f32 / 255.0 };
+            match &a.source {
+                Src::Tex(shot) => {
+                    // устройство потеряно (TDR): текстура от старого устройства, на новом её не рисуем
+                    if unsafe { shot.srv.GetDevice().map(|d| d.GetDeviceRemovedReason().is_err()).unwrap_or(true) } {
+                        continue;
+                    }
+                    let rows = match a.mode {
+                        Mode::Scale => scale_rows(a.win, a.icon, p),
+                        _ => genie_rows(a.win, a.icon, p, if multi { 96 } else { row_count(a.win.h()) }),
+                    };
+                    tex_cmds(&rows, a, shot, p, back, &mut verts, &mut cmds);
+                }
+                Src::Strips | Src::Wait(_) if !a.thumbs.is_empty() => {
+                    // подложка под полосами по их последнему положению; и под заглушкой, пока ждём кадр, и под
+                    // единственной миниатюрой «Масштаба»: у окон со «Слюдой» без неё летели бы только текст и значки
+                    let (ox, oy) = (self.place.0, self.place.1);
+                    let rects: Vec<(RECT, f32)> = a
+                        .last
+                        .iter()
+                        .flatten()
+                        .filter(|l| l.2)
+                        .map(|l| (RECT { left: l.0.left + ox, top: l.0.top + oy, right: l.0.right + ox, bottom: l.0.bottom + oy }, l.1 as f32 / 255.0))
+                        .collect();
+                    if rects.is_empty() {
+                        continue;
+                    }
+                    let first = verts.len() as u32;
+                    rect_quads(&rects, &mut verts);
+                    cmds.push(Cmd { srv: None, first, count: verts.len() as u32 - first, mode: MODE_SOLID, uvr: [0.0; 4], srcpx: [1.0, 1.0], radius: 0.0, back: [back, back, back, 1.0] });
+                }
+                _ => continue,
+            }
+            let b = anim_bounds(a.win, a.icon);
+            bounds = Some(match bounds {
+                Some(o) => Rf::new(o.l.min(b.l), o.t.min(b.t), o.r.max(b.r), o.b.max(b.b)),
+                None => b,
+            });
+        }
+        let Some(b) = bounds else {
+            self.draw.idle();
+            return false;
+        };
+        if !self.draw.ready(self.overlay) {
+            return false;
+        }
+        // область в координатах окна-приёмника, в его пределах
+        let (ox, oy, ow, oh) = self.place;
+        let area = RECT {
+            left: ((b.l.floor() as i32) - ox).clamp(0, ow),
+            top: ((b.t.floor() as i32) - oy).clamp(0, oh),
+            right: ((b.r.ceil() as i32) - ox).clamp(0, ow),
+            bottom: ((b.b.ceil() as i32) - oy).clamp(0, oh),
+        };
+        if area.right <= area.left || area.bottom <= area.top {
+            self.draw.idle();
+            return false;
+        }
+        let Draw { pipe, surf, .. } = &mut self.draw;
+        let (Some(pipe), Some(surf)) = (pipe.as_mut(), surf.as_mut()) else { return false };
+        let err = match surf.ensure(&pipe.d3d, area) {
+            Ok((rtv, r)) => {
+                let org = ((r.left + ox) as f32, (r.top + oy) as f32);
+                let (w, h) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
+                pipe.render(&rtv, w, h, org, &verts, &cmds)
+                    .and_then(|()| surf.present())
+                    .err()
+                    .map(|e| format!("джинн: кадр не показан: {e}"))
+            }
+            Err(e) => Some(format!("джинн: поверхность не создалась: {e}")),
+        };
+        if let Some(m) = err {
+            self.draw.warn(&m);
+            return false;
+        }
+        true
+    }
+}
+
+fn physical_thumbnail_size(h: isize, seen: Seen, raw: SIZE) -> Option<SIZE> {
+    // У DPI-aware окон миниатюра уже в физических пикселях. У остальных учитываем масштаб монитора.
+    let dpi = dpi_ratio(hwnd_of(h), &seen.full);
+    [seen.full, seen.frame].into_iter().map(|r| SIZE { cx: r.right - r.left, cy: r.bottom - r.top })
+        .map(|sz| {
+            let k = pick_k(sz.cx, raw.cx, dpi);
+            let error = (sz.cx as f32 - raw.cx as f32 * k).abs() + (sz.cy as f32 - raw.cy as f32 * k).abs();
+            (error, sz)
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .filter(|(error, _)| *error <= 6.0)
+        .map(|(_, sz)| sz)
+}
+
+/// Сколько полос-миниатюр уже занято анимациями запасного пути.
+fn anims_strips(anims: &[Anim]) -> usize {
+    anims.iter().filter(|a| matches!(a.source, Src::Strips)).map(|a| a.thumbs.len()).sum()
+}
+
+/// Тень и окно на сетке из строк rows (картинка окна shot, видимая часть a.src кадра DWM).
+fn tex_cmds(rows: &[Row], a: &Anim, shot: &Shot, p: f32, back: f32, verts: &mut Vec<Vtx>, cmds: &mut Vec<Cmd>) {
+    // часть кадра DWM без невидимых рамок, в долях (кадр мог прийти другого размера)
+    let (sw, sh) = (a.sz.cx.max(1) as f32, a.sz.cy.max(1) as f32);
+    let uv = [a.src.left as f32 / sw, a.src.top as f32 / sh, a.src.right as f32 / sw, a.src.bottom as f32 / sh];
+    let srcpx = [(uv[2] - uv[0]) * shot.w as f32, (uv[3] - uv[1]) * shot.h as f32];
+    let radius = a.radius * shot.w as f32 / sw;
+    // тень уходит, пока окно гнётся
+    let sk = SHADOW_A * (1.0 - smooth(p / 0.55));
+    if sk > 0.004 {
+        let first = verts.len() as u32;
+        build_mesh(rows, uv, SHADOW_F, 0.0, SHADOW_DY, sk, verts);
+        cmds.push(Cmd { srv: None, first, count: verts.len() as u32 - first, mode: MODE_SHADOW, uvr: uv, srcpx, radius, back: [0.0; 4] });
+    }
+    let first = verts.len() as u32;
+    build_mesh(rows, uv, EDGE_F, 0.0, 0.0, 1.0, verts);
+    cmds.push(Cmd { srv: Some(shot.srv.clone()), first, count: verts.len() as u32 - first, mode: MODE_TEX, uvr: uv, srcpx, radius, back: [back, back, back, 1.0] });
 }
 
 enum Deferred {
     Show((i32, i32, i32, i32)),
     Hide,
     Activate(isize),
+    Minimize(isize),
 }
 
 fn apply(overlay: HWND, acts: Vec<Deferred>) {
@@ -956,9 +1381,29 @@ fn apply(overlay: HWND, acts: Vec<Deferred>) {
                     // ShowWindowAsync(SW_RESTORE) и SetForegroundWindow (с запасным путём через AttachThreadInput)
                     crate::winlist::activate(h);
                 }
+                Deferred::Minimize(h) => {
+                    OWN_MINIMIZE.with(|m| {
+                        let mut m = m.borrow_mut();
+                        m.retain(|_, t| t.elapsed() < MINIMIZE_WAIT);
+                        m.insert(h, Instant::now());
+                    });
+                    if !crate::winlist::minimize_now(h) {
+                        OWN_MINIMIZE.with(|m| m.borrow_mut().remove(&h));
+                        crate::log(&format!("джинн: сворачивание окна {h:#x} отклонено"));
+                    }
+                }
             }
         }
     }
+}
+
+/// Запрос из дока или строки меню. Обрабатывается в кадре после освобождения состояния дока.
+pub fn request_minimize(h: isize) -> bool {
+    let enabled = STATE.with(|s| s.try_borrow().ok().is_some_and(|g| g.as_ref().is_some_and(|st| st.mode != Mode::System)));
+    if enabled {
+        enqueue_minimize(h, Minimize::Request);
+    }
+    enabled
 }
 
 // ---------------- интерфейс ----------------
@@ -972,7 +1417,11 @@ pub fn start(hinst: HINSTANCE) {
         return;
     };
     OVERLAY.with(|c| c.set(overlay.0 as isize));
-    let mut st = St { overlay, gfx: None, place: virtual_screen(), shown: false, mode, dur: read_dur(), hooks: Vec::new(), anims: Vec::new() };
+    // шейдеры собираются в фоне, поверхность DirectComposition создаём сразу (без видеопамяти):
+    // первая анимация не ждёт ни компилятор, ни создание устройства
+    crate::genie_draw::prewarm();
+    let surf = crate::gfx::shared_device().and_then(|(d, _)| Surface::new(overlay, &d)).ok();
+    let mut st = St { overlay, draw: Draw { pipe: None, surf, warned: false }, place: virtual_screen(), shown: false, mode, dur: read_dur(), hooks: Vec::new(), anims: Vec::new() };
     if mode == Mode::System {
         // после падения могла остаться выключенной
         sys_anim_give_back();
@@ -985,6 +1434,8 @@ pub fn start(hinst: HINSTANCE) {
 
 pub fn wants_frames() -> bool {
     SPI_DIRTY.with(|c| c.get())
+        || PRE_EXPIRE.with(|c| c.get())
+        || PREFETCH.with(|p| p.try_borrow().map(|p| p.iter().any(|e| matches!(e.1, Pre::Grab(_)))).unwrap_or(false))
         || PENDING.with(|p| p.try_borrow().map(|p| !p.is_empty()).unwrap_or(false))
         || STATE.with(|s| s.try_borrow().map(|g| g.as_ref().map(|st| !st.anims.is_empty()).unwrap_or(false)).unwrap_or(false))
 }
@@ -1016,15 +1467,16 @@ pub fn frame() {
 }
 
 fn frame_inner() {
+    service_prefetch();
     if SPI_DIRTY.with(|c| c.replace(false)) {
         let ours = STATE.with(|s| s.try_borrow().ok().and_then(|g| g.as_ref().map(|st| st.mode != Mode::System)).unwrap_or(false));
         if ours {
             sys_anim_user_changed();
         }
     }
-    let pending: Vec<isize> = PENDING.with(|p| p.try_borrow_mut().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default());
+    let pending = PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
     // значки дока узнаём до заимствования своего состояния (док сам в джинн не ходит, но порядок проще)
-    let icons: Vec<(isize, Option<Rf>)> = pending.iter().map(|&h| (h, crate::dock::icon_rect_for_window(h).map(Rf::from_rect))).collect();
+    let icons: Vec<_> = pending.iter().map(|&(h, reason)| (h, reason, icon_for_minimize(h))).collect();
     let mut acts = Vec::new();
     let mut overlay = HWND::default();
     STATE.with(|s| {
@@ -1039,18 +1491,41 @@ fn frame_inner() {
         };
         let Some(st) = g.as_mut() else { return };
         overlay = st.overlay;
-        if st.mode != Mode::System {
-            for (h, icon) in icons {
-                if st.anims.iter().any(|a| a.hwnd == h) {
-                    continue;
+        for (h, reason, icon) in icons {
+            if st.anims.iter().any(|a| a.hwnd == h) {
+                continue;
+            }
+            let hw = hwnd_of(h);
+            if !unsafe { IsWindow(Some(hw)).as_bool() } {
+                continue;
+            }
+            match reason {
+                Minimize::Request => {
+                    if unsafe { IsIconic(hw).as_bool() || !IsWindowVisible(hw).as_bool() || !IsWindowEnabled(hw).as_bool() }
+                        || !crate::winlist::is_on_current_desktop(hw)
+                    {
+                        continue;
+                    }
+                    if let Some(anim) = (st.mode != Mode::System).then(|| st.make_live_anim(h, icon)).flatten() {
+                        st.anims.push(anim);
+                    } else {
+                        acts.push(Deferred::Minimize(h));
+                    }
                 }
-                match st.make_anim(h, icon, false) {
-                    Some(a) => st.anims.push(a),
-                    None => crate::log(&format!("джинн: окно {h:#x} без анимации")),
+                Minimize::WinEvent(t) if st.mode != Mode::System => {
+                    if unsafe { IsIconic(hw).as_bool() } {
+                        if let Some(anim) = st.make_anim(h, icon, false, None) {
+                            st.anims.push(anim);
+                        }
+                    } else if t.elapsed() < Duration::from_millis(120) {
+                        PENDING.with(|p| p.borrow_mut().push((h, reason)));
+                    }
                 }
+                _ => {}
             }
         }
         if st.anims.is_empty() {
+            st.draw.idle();
             if st.shown {
                 st.shown = false;
                 acts.push(Deferred::Hide);
@@ -1068,23 +1543,111 @@ fn frame_inner() {
         }
         let now = Instant::now();
         let mut anims = std::mem::take(&mut st.anims);
+        let mut strips_used = anims_strips(&anims);
         for a in anims.iter_mut() {
             let hw = hwnd_of(a.hwnd);
             let alive = unsafe { IsWindow(Some(hw)).as_bool() };
             let iconic = alive && unsafe { IsIconic(hw).as_bool() };
+            if !alive || a.live.as_ref().is_some_and(|live| pid_of(a.hwnd) != live.pid) {
+                a.phase = Phase::Done;
+                continue;
+            }
+            if let Phase::Minimizing(since) = a.phase {
+                if iconic || since.elapsed() >= MINIMIZE_WAIT {
+                    if !iconic {
+                        crate::log(&format!("джинн: окно {:#x} не свернулось вовремя", a.hwnd));
+                    }
+                    a.phase = Phase::Done;
+                }
+                continue;
+            }
+            if a.live.is_some() && iconic {
+                a.phase = Phase::Done;
+                continue;
+            }
+            // кадр окна: пришёл (часы анимации с этого кадра) или ждать хватит (запасной путь)
+            if let Src::Wait(g) = &mut a.source {
+                let waited = g.t0.elapsed().as_secs_f32();
+                let shot = crate::gfx::shared_device().ok().and_then(|(d, c)| g.poll(&d, &c));
+                if let Some(shot) = shot {
+                    let ms = g.t0.elapsed().as_millis();
+                    if ms > 80 {
+                        crate::log(&format!("джинн: кадр окна через {ms} мс"));
+                    }
+                    if !a.live_frame(&shot) {
+                        a.phase = Phase::Done;
+                        acts.push(Deferred::Minimize(a.hwnd));
+                        continue;
+                    }
+                    a.source = Src::Tex(shot);
+                    a.t0 = now;
+                } else if waited > WAIT_MAX || g.failed() {
+                    if let Some(live) = &a.live {
+                        if g.is_direct() && visible_geometry(a.hwnd) == Some(live.seen) {
+                            if let Ok(grab) = crate::gfx::shared_device().and_then(|(d, _)| {
+                                Grab::start_at_size(a.hwnd, &d, |raw| physical_thumbnail_size(a.hwnd, live.seen, raw))
+                            }) {
+                                a.source = Src::Wait(grab);
+                                continue;
+                            }
+                        }
+                        a.phase = Phase::Done;
+                        acts.push(Deferred::Minimize(a.hwnd));
+                        continue;
+                    }
+                    crate::log(&format!("джинн: кадр окна {:#x} не пришёл, полосы DWM", a.hwnd));
+                    a.source = Src::Strips;
+                    a.t0 = now;
+                    if st.add_strips(&mut a.thumbs, hw, a.win.h(), strips_used) {
+                        strips_used += a.thumbs.len();
+                        a.splits = splits_for(a.src, a.thumbs.len());
+                        a.last = vec![None; a.thumbs.len()];
+                    } else {
+                        a.phase = Phase::Done;
+                    }
+                }
+            }
+            if let Some(live) = a.live.as_mut().filter(|live| live.cloak.is_none()) {
+                if a.mesh_presented {
+                    if visible_geometry(a.hwnd) == Some(live.seen) && unsafe { IsWindowEnabled(hw).as_bool() } {
+                        match Cloak::set(a.hwnd, live.pid) {
+                            Ok(cloak) => {
+                                live.cloak = Some(cloak);
+                                a.t0 = now;
+                            }
+                            Err(e) => crate::log(&format!("джинн: DWM не скрыл окно: {e}")),
+                        }
+                    }
+                    if live.cloak.is_none() {
+                        a.phase = Phase::Done;
+                        acts.push(Deferred::Minimize(a.hwnd));
+                        continue;
+                    }
+                } else if matches!(a.source, Src::Tex(_)) && now.duration_since(a.t0).as_secs_f32() > WAIT_MAX {
+                    a.phase = Phase::Done;
+                    acts.push(Deferred::Minimize(a.hwnd));
+                    continue;
+                }
+            }
+            if a.mesh_presented && matches!(a.source, Src::Tex(_)) && !a.thumbs.is_empty() {
+                a.release();
+                a.t0 = now;
+            }
             let (p, finished) = a.progress(now);
             match a.phase {
                 Phase::Running => {
                     // окно развернули другим способом посреди сворачивания: сразу убираем
-                    let restored_elsewhere = !a.restoring() && !iconic && now.duration_since(a.t0).as_secs_f32() > 0.1;
-                    if !alive || restored_elsewhere {
-                        a.phase = Phase::Done;
-                    } else if !st.place_thumbs(a, p) {
+                    let restored_elsewhere = a.live.is_none() && !a.restoring() && !iconic;
+                    let thumbs_ok = matches!(a.source, Src::Tex(_)) || st.place_thumbs(a, p);
+                    if restored_elsewhere || !thumbs_ok {
                         a.phase = Phase::Done;
                     } else if finished {
                         if a.restoring() {
                             a.phase = Phase::Activated(now, 0);
                             acts.push(Deferred::Activate(a.hwnd));
+                        } else if a.live.is_some() {
+                            a.phase = Phase::Minimizing(now);
+                            acts.push(Deferred::Minimize(a.hwnd));
                         } else {
                             a.phase = Phase::Done;
                         }
@@ -1093,15 +1656,21 @@ fn frame_inner() {
                 Phase::Activated(t, n) => {
                     // последний кадр совпадает с окном: держим его, пока окно не покажется (пара кадров)
                     let n = if iconic { 0 } else { n + 1 };
-                    a.phase = if !alive || n >= 3 || now.duration_since(t).as_secs_f32() > 0.4 { Phase::Done } else { Phase::Activated(t, n) };
+                    a.phase = if n >= 3 || now.duration_since(t).as_secs_f32() > 0.4 { Phase::Done } else { Phase::Activated(t, n) };
                 }
-                Phase::Done => {}
+                Phase::Minimizing(_) | Phase::Done => {}
             }
         }
         // Drop отпускает миниатюры
         anims.retain(|a| a.phase != Phase::Done);
         st.anims = anims;
-        st.draw_backing();
+        if st.render(now) {
+            for a in &mut st.anims {
+                if matches!(a.source, Src::Tex(_)) && a.phase == Phase::Running {
+                    a.mesh_presented = true;
+                }
+            }
+        }
         if st.anims.is_empty() {
             if st.shown {
                 st.shown = false;
@@ -1117,10 +1686,91 @@ fn frame_inner() {
     }
 }
 
+/// Нажали на значок в доке: если окно свёрнуто, начать готовить его картинку уже сейчас (кадр приходит
+/// через 45..65 мс, клик обычно дольше), тогда разворачивание начнётся без задержки. Не пригодилась:
+/// через PREFETCH_TTL заготовка отпускается.
+pub fn prefetch(hwnd: isize) {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ours = STATE.with(|s| s.try_borrow().ok().and_then(|g| g.as_ref().map(|st| st.mode != Mode::System)).unwrap_or(false));
+        let hw = hwnd_of(hwnd);
+        if !ours || !unsafe { IsWindow(Some(hw)).as_bool() && IsIconic(hw).as_bool() && !IsHungAppWindow(hw).as_bool() } {
+            return;
+        }
+        let started = PREFETCH.with(|p| {
+            let Ok(mut p) = p.try_borrow_mut() else { return false };
+            p.retain(|e| e.2.elapsed().as_secs_f32() < PREFETCH_TTL);
+            if p.iter().any(|e| e.0 == hwnd) || p.len() >= 3 {
+                return false;
+            }
+            match crate::gfx::shared_device().and_then(|(d, _)| Grab::start(hwnd, &d)) {
+                Ok(g) => {
+                    p.push((hwnd, Pre::Grab(g), Instant::now()));
+                    true
+                }
+                Err(_) => false,
+            }
+        });
+        if started {
+            arm_prefetch_timer();
+            wake();
+        }
+    }));
+    if r.is_err() {
+        crate::log("джинн: паника в prefetch");
+    }
+}
+
+fn arm_prefetch_timer() {
+    let o = OVERLAY.with(|c| c.get());
+    if o != 0 {
+        unsafe {
+            SetTimer(Some(hwnd_of(o)), T_PREFETCH, (PREFETCH_TTL * 1000.0) as u32 + 100, None);
+        }
+    }
+}
+
+/// Заготовки: опросить идущие захваты, выбросить старые и неудачные.
+fn service_prefetch() {
+    PRE_EXPIRE.with(|c| c.set(false));
+    let left = PREFETCH.with(|p| {
+        let Ok(mut p) = p.try_borrow_mut() else { return false };
+        p.retain(|e| e.2.elapsed().as_secs_f32() < PREFETCH_TTL);
+        if p.iter().any(|e| matches!(e.1, Pre::Grab(_))) {
+            if let Ok((d, c)) = crate::gfx::shared_device() {
+                for e in p.iter_mut() {
+                    if let Pre::Grab(g) = &mut e.1 {
+                        if let Some(s) = g.poll(&d, &c) {
+                            e.1 = Pre::Shot(s);
+                        }
+                    }
+                }
+            }
+            p.retain(|e| !matches!(&e.1, Pre::Grab(g) if g.failed() || g.t0.elapsed().as_secs_f32() > 2.0 * WAIT_MAX));
+        }
+        !p.is_empty()
+    });
+    if left {
+        arm_prefetch_timer();
+    }
+}
+
+/// Заготовка для окна: готовый кадр или идущий захват.
+fn take_prefetch(hwnd: isize) -> Option<Src> {
+    PREFETCH.with(|p| {
+        let mut p = p.try_borrow_mut().ok()?;
+        let i = p.iter().position(|e| e.0 == hwnd && e.2.elapsed().as_secs_f32() < PREFETCH_TTL)?;
+        Some(match p.remove(i).1 {
+            Pre::Grab(g) => Src::Wait(g),
+            Pre::Shot(s) => Src::Tex(s),
+        })
+    })
+}
+
 /// Развернуть свёрнутое окно обратным джинном из значка icon (экранные координаты). В конце
 /// ShowWindow(SW_RESTORE) и SetForegroundWindow. false: анимации не будет, разворачивайте как обычно.
 pub fn restore(hwnd: isize, icon: RECT) -> bool {
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut pre = take_prefetch(hwnd);
         STATE.with(|s| {
             let Ok(mut g) = s.try_borrow_mut() else { return false };
             let Some(st) = g.as_mut() else { return false };
@@ -1128,6 +1778,15 @@ pub fn restore(hwnd: isize, icon: RECT) -> bool {
                 return false;
             }
             let now = Instant::now();
+            if let Some(i) = st.anims.iter().position(|a| a.hwnd == hwnd && !a.restoring()) {
+                if st.anims[i].live.is_some() {
+                    // Окно уже свёрнуто, можно снять скрытие и запустить обычное разворачивание.
+                    st.anims.remove(i);
+                } else if matches!(st.anims[i].source, Src::Wait(_)) {
+                    st.anims.remove(i);
+                    return false;
+                }
+            }
             // окно ещё сворачивается: разворачиваем с того же места
             if let Some(a) = st.anims.iter_mut().find(|a| a.hwnd == hwnd) {
                 if a.restoring() || a.phase != Phase::Running {
@@ -1140,8 +1799,13 @@ pub fn restore(hwnd: isize, icon: RECT) -> bool {
                 a.t0 = now;
                 return true;
             }
-            match st.make_anim(hwnd, Some(Rf::from_rect(icon)), true) {
+            match st.make_anim(hwnd, Some(Rf::from_rect(icon)), true, pre.take()) {
                 Some(a) => {
+                    // одна строка на разворачивание: откуда и куда летит (проверка значка на втором экране)
+                    crate::log(&format!(
+                        "джинн: разворачиваю {hwnd:#x} из значка ({}, {}, {}, {}) в окно ({:.0}, {:.0}, {:.0}, {:.0})",
+                        icon.left, icon.top, icon.right, icon.bottom, a.win.l, a.win.t, a.win.r, a.win.b
+                    ));
                     st.anims.push(a);
                     true
                 }
@@ -1172,6 +1836,11 @@ pub fn shutdown() {
     // всегда, даже если состояние недоступно: в режиме «Системная» запомненного значения нет и шаг пустой
     sys_anim_give_back();
     PENDING.with(|p| {
+        if let Ok(mut v) = p.try_borrow_mut() {
+            v.clear();
+        }
+    });
+    PREFETCH.with(|p| {
         if let Ok(mut v) = p.try_borrow_mut() {
             v.clear();
         }
@@ -1234,8 +1903,8 @@ mod tests {
 
     #[test]
     fn genie_first_frame_is_window() {
-        let n = band_count(win().h());
-        assert!((40..=64).contains(&n));
+        let n = strip_count(win().h());
+        assert!((64..=256).contains(&n));
         let sp = splits_for(src(), n);
         // и окно, которое уже заходит за верх значка (спрятанный док, развёрнутое окно)
         for (w, i) in [(win(), icon()), (Rf::new(0.0, 0.0, 1920.0, 1080.0), Rf::new(900.0, 1077.0, 912.0, 1080.0))] {
@@ -1254,7 +1923,7 @@ mod tests {
     #[test]
     fn genie_bands_do_not_overlap() {
         for (w, i) in [(win(), icon()), (Rf::new(0.0, 0.0, 2560.0, 1380.0), Rf::new(40.0, 1390.0, 90.0, 1440.0)), (win(), Rf::new(700.0, 1436.0, 712.0, 1440.0))] {
-            let n = band_count(w.h());
+            let n = strip_count(w.h());
             let s = RECT { left: 0, top: 0, right: w.w() as i32, bottom: w.h() as i32 };
             let sp = splits_for(s, n);
             for step in 0..=50 {
@@ -1373,6 +2042,7 @@ mod tests {
         // DWM отдал экранный размер: остаётся 1
         assert_eq!(pick_k(1200, 1200, 1.5), 1.0);
         assert_eq!(pick_k(1200, 1199, 1.0), 1.0);
+        assert_eq!(pick_k(960, 1200, 0.8), 0.8);
     }
 
     // ---------------- диафильм в PNG ----------------
@@ -1443,9 +2113,9 @@ mod tests {
         px
     }
 
-    /// Нарисовать кадры джинна (и масштаба) через D2D в текстуру и сохранить диафильм genie_strip.png.
+    /// Запасной путь (полосы-миниатюры 3 px): кадры через D2D в текстуру, диафильм genie_strips.png.
     #[test]
-    fn genie_strip_png() {
+    fn genie_strips_png() {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let mut d3d: Option<ID3D11Device> = None;
@@ -1505,7 +2175,7 @@ mod tests {
                             parts.push((src_rc, round_bands(&[r])[0], a));
                         }
                         _ => {
-                            let n = band_count(w.h() * 4.0);
+                            let n = strip_count(w.h());
                             let sp = splits_for(src_rc, n);
                             let b = genie_frame(w, i, p, &sp);
                             let rects: Vec<Rf> = b.iter().map(|x| x.0).collect();
@@ -1536,9 +2206,372 @@ mod tests {
             }
             cpu.Unmap().expect("unmap");
             let dir = std::env::var("GENIE_PNG_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_string());
-            let path = format!("{dir}\\genie_strip.png");
+            let path = format!("{dir}\\genie_strips.png");
             save_png(&out, iw, ih, &path);
             println!("диафильм: {path}");
+        }
+    }
+
+    // ---------------- сетка D3D ----------------
+
+    #[test]
+    fn rows_first_frame_is_window() {
+        for (w, i) in [(win(), icon()), (Rf::new(0.0, 0.0, 1920.0, 1080.0), Rf::new(900.0, 1077.0, 912.0, 1080.0))] {
+            let n = row_count(w.h());
+            assert!((96..=160).contains(&n));
+            let r = genie_rows(w, i, 0.0, n);
+            assert_eq!(r.len(), n + 1);
+            assert!((r[0].y - w.t).abs() < 1e-3 && (r[n].y - w.b).abs() < 1e-3);
+            for x in &r {
+                assert!((x.l - w.l).abs() < 1e-3 && (x.r - w.r).abs() < 1e-3 && x.a == 1.0, "{x:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rows_monotonic_and_converge() {
+        for (w, i) in [(win(), icon()), (Rf::new(1360.0, -105.0, 2640.0, 919.0), Rf::new(1900.0, 860.0, 1950.0, 910.0)), (win(), Rf::new(700.0, 1436.0, 712.0, 1440.0))] {
+            for step in 0..=60 {
+                let p = step as f32 / 60.0;
+                let r = genie_rows(w, i, p, 128);
+                for k in 0..r.len() - 1 {
+                    assert!(r[k].y <= r[k + 1].y + 1e-3, "p {p} k {k}");
+                    assert!(r[k].v < r[k + 1].v);
+                }
+                for x in &r {
+                    assert!(x.y.is_finite() && x.l.is_finite() && x.r.is_finite() && x.r >= x.l - 1e-3 && (0.0..=1.0).contains(&x.a));
+                }
+                // кадр в пределах области поверхности (вместе с тенью и растушёвкой)
+                let b = anim_bounds(w, i);
+                let mut v = Vec::new();
+                build_mesh(&r, [0.0, 0.0, 1.0, 1.0], SHADOW_F, 0.0, SHADOW_DY, 0.3, &mut v);
+                build_mesh(&r, [0.0, 0.0, 1.0, 1.0], EDGE_F, 0.0, 0.0, 1.0, &mut v);
+                for x in &v {
+                    assert!(x.x >= b.l && x.x <= b.r && x.y >= b.t && x.y <= b.b, "p {p}: {x:?} вне {b:?}");
+                }
+            }
+            let end = genie_rows(w, i, 1.0, 128);
+            for x in &end {
+                assert!(x.a < 0.01);
+                assert!(x.l >= i.l - 0.5 && x.r <= i.r + 0.5 && x.y >= i.t - 0.5 && x.y <= i.b + 0.5, "{x:?}");
+            }
+        }
+        // по пути: верх широкий и наверху, низ узкий и уже в значке
+        let m = genie_rows(win(), icon(), 0.45, 128);
+        assert!(m[128].r - m[128].l < (m[0].r - m[0].l) * 0.5);
+        assert!(m[128].y > icon().t && m[0].y < icon().t - 300.0);
+    }
+
+    #[test]
+    fn mesh_has_smooth_fringe() {
+        let rows = genie_rows(win(), icon(), 0.3, 100);
+        let mut v = Vec::new();
+        build_mesh(&rows, [0.1, 0.0, 0.9, 1.0], 1.0, 0.0, 0.0, 1.0, &mut v);
+        assert_eq!(v.len() % 3, 0);
+        // на пару строк 3 полосы по 2 треугольника; ряды растушёвки сверху и снизу без пустых квадов по краям
+        assert!(v.len() <= (rows.len() + 1) * 18);
+        assert!(v.len() >= (rows.len() - 1) * 18);
+        // внешние вершины прозрачные, uv в пределах части кадра
+        assert!(v.iter().any(|x| x.a == 0.0) && v.iter().any(|x| x.a == 1.0));
+        for x in &v {
+            assert!((0.1..=0.9).contains(&x.u) && (0.0..=1.0).contains(&x.v));
+        }
+        // «Масштаб»: прямоугольник с растушёвкой
+        let s = scale_rows(win(), icon(), 0.5);
+        let mut v2 = Vec::new();
+        build_mesh(&s, [0.0, 0.0, 1.0, 1.0], 1.0, 0.0, 0.0, 1.0, &mut v2);
+        assert_eq!(v2.len(), 3 * 18);
+    }
+
+    #[test]
+    fn strips_budget() {
+        assert_eq!(strip_count(100.0), 64);
+        assert_eq!(strip_count(600.0), 200);
+        assert_eq!(strip_count(1400.0), 256);
+    }
+
+    /// Окно с прозрачной серединой (как «Слюда» без фона) и скруглением: подложка и маска углов.
+    fn render_frames(path: &str, iw: u32, ih: u32, scenes: &[(Rf, Rf, Mode, f32, bool, Rf)], tex: (u32, u32)) {
+        use crate::genie_capture::shot_from_pixels;
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let (d3d, ctx) = crate::gfx::shared_device().expect("d3d");
+            let (tw, th) = tex;
+            let mut px = test_window(tw, th);
+            // прозрачная полоса посередине: там должна быть видна подложка
+            for y in th / 2..th / 2 + 12 {
+                for x in 0..tw {
+                    let i = ((y * tw + x) * 4) as usize;
+                    px[i..i + 4].copy_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+            let shot = shot_from_pixels(&d3d, &ctx, &px, tw, th).expect("shot");
+            let mut pipe = Pipe::new(d3d.clone(), ctx.clone()).expect("pipe");
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: iw,
+                Height: ih,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut target: Option<ID3D11Texture2D> = None;
+            d3d.CreateTexture2D(&desc, None, Some(&mut target)).expect("target");
+            let target = target.unwrap();
+            let mut rtv: Option<ID3D11RenderTargetView> = None;
+            d3d.CreateRenderTargetView(&target, None, Some(&mut rtv)).expect("rtv");
+            let rtv = rtv.unwrap();
+            let mut verts = Vec::new();
+            let mut cmds = Vec::new();
+            let solid = |verts: &mut Vec<Vtx>, cmds: &mut Vec<Cmd>, r: Rf, c: [f32; 3]| {
+                let first = verts.len() as u32;
+                rect_quads(&[(RECT { left: r.l as i32, top: r.t as i32, right: r.r as i32, bottom: r.b as i32 }, 1.0)], verts);
+                cmds.push(Cmd { srv: None, first, count: verts.len() as u32 - first, mode: MODE_SOLID, uvr: [0.0; 4], srcpx: [1.0, 1.0], radius: 0.0, back: [c[0], c[1], c[2], 1.0] });
+            };
+            solid(&mut verts, &mut cmds, Rf::new(0.0, 0.0, iw as f32, ih as f32), [0.13, 0.14, 0.17]);
+            let t0 = Instant::now();
+            for (w, i, mode, p, dark, dock) in scenes {
+                // док и значок под кадром
+                solid(&mut verts, &mut cmds, *dock, [0.25, 0.26, 0.3]);
+                solid(&mut verts, &mut cmds, *i, [0.95, 0.55, 0.2]);
+                let a = Anim {
+                    hwnd: 0,
+                    mode: *mode,
+                    win: *w,
+                    src: RECT { left: 0, top: 0, right: tw as i32, bottom: th as i32 },
+                    sz: SIZE { cx: tw as i32, cy: th as i32 },
+                    icon: *i,
+                    from: 0.0,
+                    to: 1.0,
+                    t0: Instant::now(),
+                    dur: 0.5,
+                    thumbs: Vec::new(),
+                    splits: Vec::new(),
+                    last: Vec::new(),
+                    phase: Phase::Running,
+                    dark: *dark,
+                    radius: 8.0,
+                    source: Src::Strips,
+                    mesh_presented: false,
+                    live: None,
+                };
+                let rows = match mode {
+                    Mode::Scale => scale_rows(*w, *i, *p),
+                    _ => genie_rows(*w, *i, *p, row_count(w.h())),
+                };
+                let back = if *dark { 0x20 as f32 / 255.0 } else { 0xF3 as f32 / 255.0 };
+                tex_cmds(&rows, &a, &shot, *p, back, &mut verts, &mut cmds);
+            }
+            let build = t0.elapsed();
+            let t1 = Instant::now();
+            pipe.render(&rtv, iw, ih, (0.0, 0.0), &verts, &cmds).expect("render");
+            ctx.Flush();
+            let st_desc = D3D11_TEXTURE2D_DESC { Usage: D3D11_USAGE_STAGING, BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..desc };
+            let mut st: Option<ID3D11Texture2D> = None;
+            d3d.CreateTexture2D(&st_desc, None, Some(&mut st)).expect("staging");
+            let st = st.unwrap();
+            ctx.CopyResource(&st, &target);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m)).expect("map");
+            let gpu = t1.elapsed();
+            let row = (iw * 4) as usize;
+            let mut out = vec![0u8; row * ih as usize];
+            for y in 0..ih as usize {
+                let s = std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), row);
+                out[y * row..(y + 1) * row].copy_from_slice(s);
+            }
+            ctx.Unmap(&st, 0);
+            println!("{} кадров: сетка {:?}, рисование и чтение {:?}, вершин {}", scenes.len(), build, gpu, verts.len());
+            // фон непрозрачный: картинка целиком закрашена
+            assert!(out.chunks(4).all(|p| p[3] == 255));
+            save_png(&out, iw, ih, path);
+            println!("кадры: {path}");
+        }
+    }
+
+    fn png_dir() -> String {
+        std::env::var("GENIE_PNG_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_string())
+    }
+
+    /// Диафильм сетки: 8 кадров в ряд; джинн большого окна, маленького окна (светлая тема), разворачивание
+    /// на втором экране (значок ниже, другой край), «Масштаб». Рендер в текстуру, на экран ничего.
+    #[test]
+    fn genie_mesh_png() {
+        const FW: f32 = 300.0;
+        const FH: f32 = 330.0;
+        const COLS: usize = 8;
+        let rows: [(Rf, Rf, Mode, bool, bool); 4] = [
+            (Rf::new(30.0, 24.0, 270.0, 204.0), Rf::new(196.0, 282.0, 232.0, 318.0), Mode::Genie, true, false),
+            (Rf::new(10.0, 30.0, 150.0, 140.0), Rf::new(226.0, 282.0, 262.0, 318.0), Mode::Genie, false, false),
+            (Rf::new(40.0, 10.0, 290.0, 230.0), Rf::new(40.0, 282.0, 76.0, 318.0), Mode::Genie, true, true),
+            (Rf::new(30.0, 24.0, 270.0, 204.0), Rf::new(196.0, 282.0, 232.0, 318.0), Mode::Scale, true, false),
+        ];
+        let mut scenes = Vec::new();
+        for (r, (w0, i0, mode, dark, back)) in rows.iter().enumerate() {
+            for c in 0..COLS {
+                let mut p = c as f32 / (COLS - 1) as f32;
+                if *back {
+                    p = 1.0 - p;
+                }
+                let (ox, oy) = (c as f32 * FW, r as f32 * FH);
+                let off = |q: Rf| Rf::new(q.l + ox, q.t + oy, q.r + ox, q.b + oy);
+                let dock = Rf::new(ox + 20.0, i0.t + oy - 8.0, ox + FW - 20.0, i0.b + oy + 8.0);
+                scenes.push((off(*w0), off(*i0), *mode, p, *dark, dock));
+            }
+        }
+        render_frames(&format!("{}\\genie_mesh.png", png_dir()), (FW as usize * COLS) as u32, (FH as usize * rows.len()) as u32, &scenes, (240, 180));
+    }
+
+    /// Крупный кадр 1:1 (окно 640x420, середина пути): видно, что края гладкие, полос нет.
+    #[test]
+    fn genie_mesh_big_png() {
+        let w = Rf::new(40.0, 30.0, 680.0, 450.0);
+        let i = Rf::new(560.0, 640.0, 616.0, 696.0);
+        let scenes: Vec<_> = [0.18f32, 0.32, 0.5].iter().enumerate().map(|(k, p)| {
+            let ox = k as f32 * 720.0;
+            (Rf::new(w.l + ox, w.t, w.r + ox, w.b), Rf::new(i.l + ox, i.t, i.r + ox, i.b), Mode::Genie, *p, true, Rf::new(ox + 300.0, i.t - 8.0, ox + 700.0, i.b + 8.0))
+        }).collect();
+        render_frames(&format!("{}\\genie_mesh_big.png", png_dir()), 2160, 720, &scenes, (640, 420));
+    }
+
+    /// Захват последнего кадра свёрнутого окна (настоящего, из EnumWindows): время и размер. На экране
+    /// ничего: станция за экраном и спрятана DWMWA_CLOAK. Нет свёрнутых окон: тест ничего не делает.
+    #[test]
+    #[ignore]
+    fn grab_minimized_window() {
+        unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
+            let v = &mut *(l.0 as *mut Vec<HWND>);
+            if IsIconic(h).as_bool() && IsWindowVisible(h).as_bool() && GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 == 0 {
+                v.push(h);
+            }
+            BOOL(1)
+        }
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let mut v: Vec<HWND> = Vec::new();
+            let _ = EnumWindows(Some(cb), LPARAM(&mut v as *mut _ as isize));
+            let (d3d, ctx) = crate::gfx::shared_device().expect("d3d");
+            for h in v.into_iter().take(4) {
+                let t0 = Instant::now();
+                let mut g = match Grab::start(h.0 as isize, &d3d) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        println!("{h:?}: захват не начался: {e}");
+                        continue;
+                    }
+                };
+                let setup = t0.elapsed();
+                let mut got = None;
+                while t0.elapsed().as_secs_f32() < 0.5 {
+                    if let Some(s) = g.poll(&d3d, &ctx) {
+                        got = Some(s);
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                match got {
+                    Some(s) => println!("{h:?}: поток интерфейса {:?}, кадр через {:?}, {}x{}, текстура с мипами {:.1} МБ", setup, t0.elapsed(), s.w, s.h, s.w as f32 * s.h as f32 * 4.0 * 1.334 / 1048576.0),
+                    None => println!("{h:?}: кадра нет за 500 мс"),
+                }
+            }
+        }
+    }
+
+    unsafe fn query_done(ctx: &ID3D11DeviceContext, q: &ID3D11Query) -> bool {
+        let mut done: BOOL = BOOL(0);
+        ctx.GetData(q, Some(&mut done as *mut BOOL as *mut c_void), 4, 0).is_ok() && done.as_bool()
+    }
+
+    /// Стоимость кадра сетки на поверхности 1400x800 (окно 1360x704 летит в док): CPU на сборку и отправку,
+    /// и полное время до готовности GPU (запрос события).
+    #[test]
+    fn mesh_frame_cost() {
+        use crate::genie_capture::shot_from_pixels;
+        unsafe {
+            let (d3d, ctx) = crate::gfx::shared_device().expect("d3d");
+            let (tw, th) = (1360u32, 704u32);
+            let px = test_window(tw, th);
+            let shot = shot_from_pixels(&d3d, &ctx, &px, tw, th).expect("shot");
+            let mut pipe = Pipe::new(d3d.clone(), ctx.clone()).expect("pipe");
+            let (iw, ih) = (1400u32, 800u32);
+            let desc = D3D11_TEXTURE2D_DESC { Width: iw, Height: ih, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32, CPUAccessFlags: 0, MiscFlags: 0 };
+            let mut target: Option<ID3D11Texture2D> = None;
+            d3d.CreateTexture2D(&desc, None, Some(&mut target)).expect("target");
+            let mut rtv: Option<ID3D11RenderTargetView> = None;
+            d3d.CreateRenderTargetView(target.as_ref().unwrap(), None, Some(&mut rtv)).expect("rtv");
+            let rtv = rtv.unwrap();
+            let qd = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
+            let mut q: Option<ID3D11Query> = None;
+            d3d.CreateQuery(&qd, Some(&mut q)).expect("query");
+            let q = q.unwrap();
+            let w = Rf::new(20.0, 10.0, 1380.0, 714.0);
+            let i = Rf::new(700.0, 736.0, 756.0, 792.0);
+            let a = Anim { hwnd: 0, mode: Mode::Genie, win: w, src: RECT { left: 0, top: 0, right: tw as i32, bottom: th as i32 }, sz: SIZE { cx: tw as i32, cy: th as i32 }, icon: i, from: 0.0, to: 1.0, t0: Instant::now(), dur: 0.5, thumbs: Vec::new(), splits: Vec::new(), last: Vec::new(), phase: Phase::Running, dark: true, radius: 8.0, source: Src::Strips, mesh_presented: false, live: None };
+            let (mut cpu, mut total) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+            let n = 60;
+            for f in 0..n {
+                let t0 = Instant::now();
+                let p = f as f32 / (n - 1) as f32;
+                let rows = genie_rows(w, i, p, row_count(w.h()));
+                let (mut verts, mut cmds) = (Vec::new(), Vec::new());
+                tex_cmds(&rows, &a, &shot, p, 0.125, &mut verts, &mut cmds);
+                pipe.render(&rtv, iw, ih, (0.0, 0.0), &verts, &cmds).expect("render");
+                ctx.End(&q);
+                ctx.Flush();
+                cpu += t0.elapsed();
+                while ctx.GetData(&q, None, 0, 0).is_err() || !query_done(&ctx, &q) {
+                    std::hint::spin_loop();
+                }
+                total += t0.elapsed();
+            }
+            println!("кадр сетки: CPU {:?}, до готовности GPU {:?} (в среднем за {n} кадров)", cpu / n, total / n);
+            assert!(cpu / n < std::time::Duration::from_millis(4));
+        }
+    }
+
+    /// Поверхность на окне-приёмнике (скрытом: на экране ничего): создание заранее, swapchain по области
+    /// анимации на втором экране (отрицательный Y), в покое отпущен. Время каждого шага в выводе.
+    #[test]
+    fn surface_lifecycle() {
+        unsafe {
+            let hinst: HINSTANCE = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap().into();
+            let ov = create_overlay_with(hinst, true).expect("окно");
+            let (d3d, ctx) = crate::gfx::shared_device().expect("d3d");
+            let t0 = Instant::now();
+            let mut surf = Surface::new(ov, &d3d).expect("surface");
+            let t_new = t0.elapsed();
+            let mut pipe = Pipe::new(d3d.clone(), ctx).expect("pipe");
+            // окно на втором экране: x 1360..2640, y -105..919; окно-приёмник с левого верхнего угла (0, -105)
+            let place = (0, -105);
+            let w = Rf::new(1400.0, -60.0, 2200.0, 560.0);
+            let i = Rf::new(1900.0, 860.0, 1950.0, 910.0);
+            let b = anim_bounds(w, i);
+            let area = RECT { left: b.l as i32 - place.0, top: b.t as i32 - place.1, right: b.r as i32 - place.0, bottom: b.b as i32 - place.1 };
+            let t1 = Instant::now();
+            let (rtv, r) = surf.ensure(&d3d, area).expect("swap");
+            let t_swap = t1.elapsed();
+            assert!(surf.has_swap());
+            let rows = genie_rows(w, i, 0.3, 128);
+            let mut v = Vec::new();
+            build_mesh(&rows, [0.0, 0.0, 1.0, 1.0], 1.0, 0.0, 0.0, 1.0, &mut v);
+            let cmds = [Cmd { srv: None, first: 0, count: v.len() as u32, mode: MODE_SHADOW, uvr: [0.0, 0.0, 1.0, 1.0], srcpx: [1.0, 1.0], radius: 0.0, back: [0.0; 4] }];
+            let t2 = Instant::now();
+            pipe.render(&rtv, (r.right - r.left) as u32, (r.bottom - r.top) as u32, ((r.left + place.0) as f32, (r.top + place.1) as f32), &v, &cmds).expect("render");
+            surf.present().expect("показ кадра");
+            let t_draw = t2.elapsed();
+            // та же область: поверхность не пересоздаётся
+            let (_, r2) = surf.ensure(&d3d, area).expect("swap");
+            assert_eq!((r.left, r.top, r.right, r.bottom), (r2.left, r2.top, r2.right, r2.bottom));
+            surf.release();
+            pipe.release();
+            assert!(!surf.has_swap());
+            println!("поверхность: создание {t_new:?}, swapchain {}x{} {t_swap:?}, первый кадр {t_draw:?}", r.right - r.left, r.bottom - r.top);
+            drop(surf);
+            let _ = DestroyWindow(ov);
         }
     }
 }
