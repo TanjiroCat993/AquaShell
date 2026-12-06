@@ -4,8 +4,7 @@
 //! приходит фон или двигается мышь.
 //!
 //! Открытие за один кадр: устройство D3D общее на поток (gfx), шейдеры стекла из кэша процесса
-//! (dockglass), первый фон берём снимком экрана под ещё скрытым окном, первый кадр рисуем до показа
-//! и уже видимым (анимация появления стартует не с нуля). Захват WGC (Backdrop) запускается после
+//! (dockglass), первый кадр с нейтральным фоном рисуем до показа. Захват WGC (Backdrop) запускается после
 //! анимации появления, чтобы ожидание разрешения на захват не задерживало и не дёргало окно.
 //!
 //! Каждая запись настройки сразу зовёт crate::settings_changed(): модули перечитывают ключи на лету.
@@ -68,6 +67,7 @@ const CR: f32 = PW - 22.0;
 const VIEW_TOP: f32 = 52.0;
 const ROW_H: f32 = 44.0;
 const ROW_CAP_H: f32 = 56.0;
+const ROW_CAPTURE_H: f32 = 80.0;
 const PADX: f32 = 14.0;
 const GROUP_GAP: f32 = 20.0;
 const SL_W: f32 = 172.0;
@@ -92,7 +92,6 @@ const POP_CHECK_W: f32 = 24.0;
 const SB_X0: f32 = PW - 13.0;
 const SB_X1: f32 = PW - 3.0;
 /// «жидкость» стекла: матовое, но живое
-const LIQUID: f32 = 0.32;
 
 const BLUE: (f32, f32, f32) = (0.039, 0.518, 1.0);
 const RED: (f32, f32, f32) = (1.0, 0.271, 0.227);
@@ -126,6 +125,66 @@ thread_local! {
 }
 
 // ---------------- ключи и значения ----------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GlassStyle {
+    Liquid,
+    Frosted,
+    Plain,
+}
+
+const GLASS_MODE_KEY: &str = "glass_mode";
+
+impl GlassStyle {
+    fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "liquid" => Some(Self::Liquid),
+            "frosted" => Some(Self::Frosted),
+            "plain" => Some(Self::Plain),
+            _ => None,
+        }
+    }
+
+    fn choice(self) -> usize {
+        match self {
+            Self::Liquid => 0,
+            Self::Frosted => 1,
+            Self::Plain => 2,
+        }
+    }
+}
+
+fn legacy_glass_mode(get: &dyn Fn(&str) -> Option<String>) -> Option<GlassStyle> {
+    let frosted = get("glass_frosted");
+    if frosted.as_deref() == Some("1") {
+        return Some(GlassStyle::Frosted);
+    }
+    match get("glass_everywhere").as_deref() {
+        Some("0") => Some(GlassStyle::Plain),
+        Some(_) => Some(GlassStyle::Liquid),
+        None => frosted.map(|_| GlassStyle::Liquid),
+    }
+}
+
+fn glass_mode(get: &dyn Fn(&str) -> Option<String>) -> GlassStyle {
+    get(GLASS_MODE_KEY).as_deref().and_then(GlassStyle::from_key)
+        .or_else(|| legacy_glass_mode(get))
+        .unwrap_or(GlassStyle::Liquid)
+}
+
+fn migrate_glass_mode() {
+    if store_get(GLASS_MODE_KEY).is_none() {
+        if let Some(style) = legacy_glass_mode(&store_get) {
+            store_set(GLASS_MODE_KEY, GLASS_MODES[style.choice()].val);
+        }
+    }
+}
+
+/// Стиль стекла для элемента: "menus", "preview", "settings", "about", "calendar", "sound", "ccenter", "mixer", "notify", "dialog".
+pub fn glass_style(elem: &str) -> GlassStyle {
+    store_get(&format!("glass_{elem}")).as_deref().and_then(GlassStyle::from_key)
+        .unwrap_or_else(|| glass_mode(&store_get))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Id {
@@ -171,6 +230,19 @@ enum Id {
     DockVisible,
     DockLiquid,
     Accent,
+    GlassMode,
+    GlassWindowsVisible,
+    GlassMenus,
+    GlassPreview,
+    GlassSettings,
+    GlassAbout,
+    GlassCalendar,
+    GlassSound,
+    GlassCcenter,
+    GlassMixer,
+    GlassNotify,
+    GlassDialog,
+    TrafficLights,
     Lockscreen,
     LockSounds,
     StartupSound,
@@ -181,15 +253,16 @@ enum Id {
     Exit,
     BannerRestart,
 }
-const N_ID: usize = 51;
-const _: () = assert!(Id::BannerRestart as usize == N_ID - 1);
+const N_ID: usize = Id::BannerRestart as usize + 1;
 
 const ALL: [Id; N_ID] = {
     use Id::*;
     [
         NotchSize, NotchHover, NotchVolume, NotchVolumeMs, NotchWings, NotchAllScreens, NotchClick, NotchStyle, NotchWidth, NotchCalls, NotchMic, NotchOut, NotchLeave, Autostart, Menubar, MenubarAppMenus, MenubarReserve, DockSize, MagOn, DockMag,
         DockMode, DockSpacing, DockMargin, DockHideMode, DockHideAnim, DockHideDelay, DockMinAnim, DockMinAnimMs, DockLabels, DockBounce, DockDots, DockRunning, DockLock, DockPreview, DockPreviewSize, DockPreviewDelay,
-        DockReserve, DockReservePx, DockHideTaskbar, DockVisible, DockLiquid, Accent, Lockscreen, LockSounds, StartupSound, VolumeTick, LockscreenPreview, OpenFolder, Restart, Exit, BannerRestart,
+        DockReserve, DockReservePx, DockHideTaskbar, DockVisible, DockLiquid, Accent, GlassMode, GlassWindowsVisible,
+        GlassMenus, GlassPreview, GlassSettings, GlassAbout, GlassCalendar, GlassSound, GlassCcenter, GlassMixer, GlassNotify, GlassDialog,
+        TrafficLights, Lockscreen, LockSounds, StartupSound, VolumeTick, LockscreenPreview, OpenFolder, Restart, Exit, BannerRestart,
     ]
 };
 
@@ -236,6 +309,16 @@ const HIDE_MODES: [Opt; 3] = [
 const HIDE_ANIMS: [Opt; 2] = [opt("slide", "Выезд", "Выезд"), opt("fade", "Растворение", "Растворение")];
 const MIN_ANIMS: [Opt; 3] = [opt("genie", "Джинн", "Джинн"), opt("scale", "Масштаб", "Масштаб"), opt("system", "Системная", "Системная")];
 const MIN_ANIM_SYSTEM: usize = 2;
+
+const GLASS_MODES: [Opt; 3] = [
+    opt("liquid", "Liquid Glass", "Liquid Glass"),
+    opt("frosted", "Матовое", "Матовое"),
+    opt("plain", "Без стекла", "Без стекла"),
+];
+const GLASS_STYLES: [Opt; 4] = [
+    opt("auto", "Как выбрано выше", "Как выбрано выше"),
+    GLASS_MODES[0], GLASS_MODES[1], GLASS_MODES[2],
+];
 
 /// Цвета акцента как в macOS (тёмная тема): значение в файле, название, цвет. Порядок как в «Оформлении» macOS.
 const ACCENTS: [(&str, &str, (f32, f32, f32)); 9] = [
@@ -336,6 +419,19 @@ fn spec(id: Id) -> Spec {
         DockVisible => tg("dock_visible", false),
         DockLiquid => tg("dock_liquid", true),
         Accent => Spec { key: "ui_accent", kind: Kind::Accent, restart: false },
+        GlassMode => ch(GLASS_MODE_KEY, &GLASS_MODES, 0),
+        GlassWindowsVisible => tg("glass_windows_visible", false),
+        GlassMenus => ch("glass_menus", &GLASS_STYLES, 0),
+        GlassPreview => ch("glass_preview", &GLASS_STYLES, 0),
+        GlassSettings => ch("glass_settings", &GLASS_STYLES, 0),
+        GlassAbout => ch("glass_about", &GLASS_STYLES, 0),
+        GlassCalendar => ch("glass_calendar", &GLASS_STYLES, 0),
+        GlassSound => ch("glass_sound", &GLASS_STYLES, 0),
+        GlassCcenter => ch("glass_ccenter", &GLASS_STYLES, 0),
+        GlassMixer => ch("glass_mixer", &GLASS_STYLES, 0),
+        GlassNotify => ch("glass_notify", &GLASS_STYLES, 0),
+        GlassDialog => ch("glass_dialog", &GLASS_STYLES, 0),
+        TrafficLights => tg("traffic_lights", false),
         Lockscreen => tg(crate::lockscreen::ENABLED, true),
         LockSounds => tg(crate::lockscreen::LOCK_SOUNDS, true),
         StartupSound => tg(crate::lockscreen::STARTUP_SOUND, true),
@@ -379,6 +475,7 @@ impl Values {
                 Kind::Toggle(_) if id == Id::Autostart => autostart as i32 as f32,
                 Kind::Toggle(d) => flag(sp.key, d) as i32 as f32,
                 Kind::Slider { lo, hi, def, .. } => num(sp.key).unwrap_or(def).clamp(lo, hi),
+                Kind::Choice(..) if id == Id::GlassMode => glass_mode(get).choice() as f32,
                 Kind::Choice(opts, d) => {
                     // старый ключ «dock» тоже понимаем
                     let raw = if id == Id::DockMode { get("dock_mode").or_else(|| get("dock")) } else { get(sp.key) };
@@ -810,7 +907,11 @@ impl Builder {
         self.start = self.y;
     }
     fn row(&mut self, label: &'static str, caption: Option<&'static str>, ctl: Ctl) {
-        let h = if caption.is_some() { ROW_CAP_H } else { ROW_H };
+        let h = match ctl {
+            Ctl::Toggle(Id::GlassWindowsVisible) => ROW_CAPTURE_H,
+            _ if caption.is_some() => ROW_CAP_H,
+            _ => ROW_H,
+        };
         self.lay.rows.push(Row { y: self.y, h, label, caption, ctl });
         self.y += h;
     }
@@ -861,6 +962,10 @@ fn layout(section: usize) -> Lay {
             b.end();
         }
         SECTION_DOCK => {
+            b.card(Some("Сворачивание окон"));
+            b.row("Анимация сворачивания", Some("Как окно сворачивается в док"), Ctl::Drop(DockMinAnim));
+            b.row("Длительность", None, Ctl::Slider(DockMinAnimMs));
+            b.end();
             b.card(None);
             b.row("Размер значков в доке", None, Ctl::Slider(DockSize));
             b.row("Увеличение под курсором", None, Ctl::Toggle(MagOn));
@@ -876,10 +981,6 @@ fn layout(section: usize) -> Lay {
             b.row("Скрывать док", None, Ctl::Drop(DockHideMode));
             b.row("Анимация", None, Ctl::Seg(DockHideAnim));
             b.row("Задержка скрытия", None, Ctl::Slider(DockHideDelay));
-            b.end();
-            b.card(Some("Сворачивание окон"));
-            b.row("Анимация сворачивания", Some("Окно улетает в свой значок в доке"), Ctl::Drop(DockMinAnim));
-            b.row("Длительность", None, Ctl::Slider(DockMinAnimMs));
             b.end();
             b.card(Some("Значки"));
             b.row("Подписи при наведении", Some("Название программы над значком"), Ctl::Toggle(DockLabels));
@@ -914,6 +1015,29 @@ fn layout(section: usize) -> Lay {
             b.row("Цвет акцента", Some(""), Ctl::Accent(Accent));
             b.end();
             b.note("Цвет переключателей, ползунков и выделения");
+            b.card(None);
+            b.row("Стекло", None, Ctl::Drop(GlassMode));
+            b.row(
+                "Разрешить снимки экрана окон AquaShell",
+                Some("Сейчас окна настроек скрыты от скриншотов и записи экрана, чтобы стекло преломляло живой фон. Включите, чтобы их можно было сфотографировать: стекло будет брать фон из обоев"),
+                Ctl::Toggle(GlassWindowsVisible),
+            );
+            b.end();
+            b.card(Some("Окна"));
+            b.row("Светофоры (экспериментально)", None, Ctl::Toggle(TrafficLights));
+            b.end();
+            b.card(Some("Подробно"));
+            b.row("Контекстные меню", None, Ctl::Drop(GlassMenus));
+            b.row("Превью окон в доке", None, Ctl::Drop(GlassPreview));
+            b.row("Окно настроек", None, Ctl::Drop(GlassSettings));
+            b.row("Об этом ПК", None, Ctl::Drop(GlassAbout));
+            b.row("Календарь", None, Ctl::Drop(GlassCalendar));
+            b.row("Панель звука", None, Ctl::Drop(GlassSound));
+            b.row("Центр управления", None, Ctl::Drop(GlassCcenter));
+            b.row("Микшер громкости", None, Ctl::Drop(GlassMixer));
+            b.row("Уведомления", None, Ctl::Drop(GlassNotify));
+            b.row("Окна сообщений (обновления)", None, Ctl::Drop(GlassDialog));
+            b.end();
         }
         _ => {
             b.card(None);
@@ -1014,7 +1138,7 @@ fn is_caption(x: f32, y: f32) -> bool {
     x >= 0.0 && x < PW && y >= 0.0 && y < HEADER && !inside(lights_zone(), x, y)
 }
 
-fn hit_test(lay: &Lay, x: f32, y: f32, scroll: f32, bw: &[f32; N_ID], banner: Option<D2D_RECT_F>, whole_slider_row: bool) -> Option<Hit> {
+fn hit_test(lay: &Lay, x: f32, y: f32, scroll: f32, bw: &[f32; N_ID], banner: Option<D2D_RECT_F>, wheel: bool) -> Option<Hit> {
     if let Some(b) = banner {
         if inside(b, x, y) {
             let br = banner_button(b, bw);
@@ -1052,7 +1176,7 @@ fn hit_test(lay: &Lay, x: f32, y: f32, scroll: f32, bw: &[f32; N_ID], banner: Op
         let zone = match row.ctl {
             // переключатель: вся строка
             Ctl::Toggle(_) => rect(CL, row.y, CR, row.y + row.h),
-            Ctl::Slider(_) if whole_slider_row => rect(CL, row.y, CR, row.y + row.h),
+            Ctl::Slider(_) if wheel => rc,
             Ctl::Slider(_) => rect(rc.left - 10.0, rc.top - 12.0, rc.right + 10.0, rc.bottom + 12.0),
             Ctl::Accent(_) => inflate(rc, 2.0, 0.0),
             _ => inflate(rc, 2.0, 2.0),
@@ -1133,6 +1257,7 @@ struct Fonts {
     text: IDWriteTextFormat,
     text_r: IDWriteTextFormat,
     small: IDWriteTextFormat,
+    caption_wrap: IDWriteTextFormat,
     small_b: IDWriteTextFormat,
     seg: IDWriteTextFormat,
     btn: IDWriteTextFormat,
@@ -1143,10 +1268,101 @@ struct Fonts {
 /// Фон первого кадра.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Bg {
-    /// снимок экрана под (ещё скрытым) окном: совпадает с тем, что потом даст захват
+    Pending,
+    #[cfg(test)]
     Screen,
-    /// обои монитора (режим «видно на скриншотах», пересборка, превью)
+    #[cfg(test)]
     Wallpaper,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GlassAppearance {
+    pub style: GlassStyle,
+    pub windows_visible: bool,
+}
+
+impl GlassAppearance {
+    pub(crate) fn load(elem: &str) -> Self {
+        Self {
+            style: glass_style(elem),
+            windows_visible: store_get("glass_windows_visible").as_deref() == Some("1"),
+        }
+    }
+
+    pub(crate) fn live(self) -> bool {
+        self.style != GlassStyle::Plain && !self.windows_visible
+    }
+
+    pub(crate) fn wallpaper(self) -> bool {
+        self.style != GlassStyle::Plain && self.windows_visible
+    }
+
+    pub(crate) fn source_changed(self, next: Self) -> bool {
+        self.live() != next.live() || self.wallpaper() != next.wallpaper()
+    }
+}
+
+pub(crate) struct WindowGlass {
+    shader: Option<DockGlass>,
+    capture: Option<Backdrop>,
+    pub ready: bool,
+}
+
+impl WindowGlass {
+    pub(crate) fn new(g: &Gfx, name: &str) -> Self {
+        let shader = DockGlass::new(g).inspect_err(|e| crate::log(&format!("{name}: стекло недоступно: {e}"))).ok();
+        Self { shader, capture: None, ready: false }
+    }
+
+    pub(crate) fn available(&self) -> bool {
+        self.shader.is_some()
+    }
+
+    pub(crate) fn capturing(&self) -> bool {
+        self.capture.is_some()
+    }
+
+    pub(crate) fn start(&mut self, g: &Gfx, hmon: HMONITOR, mon: RECT, hwnd: HWND, fps: u32) -> Result<()> {
+        self.ready = false;
+        let capture = Backdrop::start(g, hmon, mon, hwnd)?;
+        capture.set_fps(fps);
+        self.capture = Some(capture);
+        Ok(())
+    }
+
+    pub(crate) fn take_capture(&mut self) -> Option<Backdrop> {
+        self.capture.take()
+    }
+
+    pub(crate) fn set_fps(&self, fps: u32) {
+        if let Some(capture) = &self.capture {
+            capture.set_fps(fps);
+        }
+    }
+
+    pub(crate) fn pull(&mut self, g: &Gfx, window: RECT) {
+        if let (Some(capture), Some(shader)) = (&mut self.capture, &self.shader) {
+            self.ready |= capture.pull(g, shader, window.left, window.top);
+        }
+    }
+
+    pub(crate) fn pull_wallpaper(&mut self, g: &Gfx, hwnd: HWND, window: RECT) {
+        let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        self.load_wallpaper(g, monitor_info(hmon).0, window);
+    }
+
+    pub(crate) fn draw(&self, g: &Gfx, params: &DockParams, style: GlassStyle) {
+        if let Some(shader) = &self.shader {
+            let mix = if self.ready { 1.0 } else { 0.0 };
+            shader.draw_popup(g, params, style, mix);
+        }
+    }
+
+    pub(crate) fn load_wallpaper(&mut self, g: &Gfx, mon: RECT, window: RECT) {
+        if let Some(shader) = &self.shader {
+            self.ready = shader.backdrop_from_wallpaper(g, mon, window);
+        }
+    }
 }
 
 /// Замеры открытия, мс.
@@ -1165,8 +1381,8 @@ fn ms_since(t: Instant) -> f64 {
 
 struct Res {
     g: Gfx,
-    glass: Option<DockGlass>,
-    backdrop: Option<Backdrop>,
+    glass: WindowGlass,
+    outside_panel: ID2D1PathGeometry1,
     brush: ID2D1SolidColorBrush,
     /// кромка и блик: белый сверху ярче, снизу слабее (точки ставим под элемент)
     rim: ID2D1LinearGradientBrush,
@@ -1291,26 +1507,24 @@ const LIGHT_COLORS: [((f32, f32, f32), (f32, f32, f32), (f32, f32, f32)); 3] = [
 
 impl Res {
     /// Графика окна и фон первого кадра. Захват (Backdrop) здесь не запускается: см. start_backdrop.
-    fn new(hwnd: HWND, s: f32, mon: RECT, bg: Bg, t: &mut Times) -> Result<Res> {
+    fn new(hwnd: HWND, s: f32, _mon: RECT, _bg: Bg, t: &mut Times) -> Result<Res> {
         let (w, h) = win_size(s);
         let t0 = Instant::now();
         let g = Gfx::new(hwnd, w as u32, h as u32)?;
         t.gfx = ms_since(t0);
         let t0 = Instant::now();
-        let glass = match DockGlass::new(&g) {
-            Ok(gl) => Some(gl),
-            Err(e) => {
-                crate::log(&format!("настройки: стекло недоступно, рисую простую панель: {e}"));
-                None
-            }
-        };
+        #[allow(unused_mut)]
+        let mut glass = WindowGlass::new(&g, "настройки");
         t.glass = ms_since(t0);
         let t0 = Instant::now();
-        if let Some(gl) = &glass {
+        #[cfg(test)]
+        if _bg != Bg::Pending {
             let wr = window_rect(hwnd);
-            let ok = bg == Bg::Screen && gl.backdrop_from_screen(&g, wr.left, wr.top);
-            if !ok {
-                gl.backdrop_from_wallpaper(&g, mon, wr);
+            if _bg == Bg::Screen {
+                glass.ready = glass.shader.as_ref().is_some_and(|shader| shader.backdrop_from_screen(&g, wr.left, wr.top));
+            }
+            if !glass.ready {
+                glass.load_wallpaper(&g, _mon, wr);
             }
         }
         t.bg = ms_since(t0);
@@ -1352,16 +1566,31 @@ impl Res {
         )?
         .cast()?;
         let panel = squircle(&g.d2d_factory, rect(0.0, 0.0, PW, PH), RADIUS)?;
+        let outside_panel = unsafe {
+            let factory = &g.d2d_factory;
+            let bounds = factory.CreateRectangleGeometry(&rect(-PW, -PH, 2.0 * PW, 2.0 * PH))?;
+            let outside = factory.CreatePathGeometry()?;
+            let sink = outside.Open()?;
+            bounds.CombineWithGeometry(&panel, D2D1_COMBINE_MODE_EXCLUDE, None, 0.1, &sink)?;
+            sink.Close()?;
+            outside
+        };
         let dw = &g.dwrite;
         let text = w!("Segoe UI Variable Text");
         let icons = icon_family();
         let lead = DWRITE_TEXT_ALIGNMENT_LEADING;
         let center = DWRITE_TEXT_ALIGNMENT_CENTER;
+        let caption_wrap = text_format(dw, text, DWRITE_FONT_WEIGHT_NORMAL, 11.0, lead)?;
+        unsafe {
+            caption_wrap.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            caption_wrap.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+        }
         let f = Fonts {
             title: text_format(dw, w!("Segoe UI Variable Display"), DWRITE_FONT_WEIGHT_SEMI_BOLD, 20.0, lead)?,
             text: text_format(dw, text, DWRITE_FONT_WEIGHT_NORMAL, 13.0, lead)?,
             text_r: text_format(dw, text, DWRITE_FONT_WEIGHT_NORMAL, 13.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
             small: text_format(dw, text, DWRITE_FONT_WEIGHT_NORMAL, 11.0, lead)?,
+            caption_wrap,
             small_b: text_format(dw, text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.0, lead)?,
             seg: text_format(dw, text, DWRITE_FONT_WEIGHT_NORMAL, 12.0, center)?,
             btn: text_format(dw, text, DWRITE_FONT_WEIGHT_MEDIUM, 13.0, center)?,
@@ -1389,7 +1618,7 @@ impl Res {
         }
         let banner_tw = measure(dw, &f.text, BANNER_TEXT);
         t.res = ms_since(t0);
-        Ok(Res { g, glass, backdrop: None, brush, rim, lights, round, fade, panel, f, bw, pop_w, banner_tw })
+        Ok(Res { g, glass, outside_panel, brush, rim, lights, round, fade, panel, f, bw, pop_w, banner_tw })
     }
 
     fn color(&self, c: D2D1_COLOR_F) -> &ID2D1SolidColorBrush {
@@ -1539,6 +1768,16 @@ fn xform(sk: f32, ox: f32, oy: f32) -> Matrix3x2 {
     Matrix3x2 { m11: sk, m12: 0.0, m21: 0.0, m22: sk, m31: ox, m32: oy }
 }
 
+fn glass_panel(base: Matrix3x2, rc: D2D_RECT_F, radius: f32, params: &DockParams) -> DockParams {
+    let s = base.m11;
+    DockParams {
+        panel_center: [base.m31 + (rc.left + rc.right) * s / 2.0, base.m32 + (rc.top + rc.bottom) * s / 2.0],
+        panel_half: [(rc.right - rc.left) * s / 2.0, (rc.bottom - rc.top) * s / 2.0],
+        radius: radius * s,
+        ..*params
+    }
+}
+
 /// Пружина с новыми параметрами, но с той же позицией и скоростью (без рывка).
 fn retune(sp: &Spring, response: f32, damping: f32, target: f32) -> Spring {
     let mut n = Spring::unit(sp.value, response, damping);
@@ -1571,6 +1810,7 @@ struct Post {
     open_folder: bool,
     preview_lockscreen: bool,
     start_backdrop: bool,
+    stop_backdrop: bool,
     destroy: bool,
 }
 
@@ -1582,11 +1822,9 @@ struct St {
     win_w: i32,
     win_h: i32,
     res: Option<Res>,
-    visible_mode: bool,
+    appearance: GlassAppearance,
     /// захват фона ещё не запущен: запустим после анимации появления (или сразу при перемещении окна)
     backdrop_pending: bool,
-    /// захвата нет совсем: при перемещении фон из обоев
-    bg_wallpaper: bool,
     vals: Values,
     section: usize,
     lay: Lay,
@@ -1645,13 +1883,11 @@ impl St {
         let t0 = Instant::now();
         let cached = autostart_cached();
         let vals = Values::load(&store_get, cached.unwrap_or(false));
+        let appearance = GlassAppearance::load("settings");
         t.load = ms_since(t0);
-        let visible_mode = vals.on(Id::DockVisible);
-        let bg = if visible_mode { Bg::Wallpaper } else { bg };
         let res = Res::new(hwnd, s, mon, bg, t)?;
         let (win_w, win_h) = win_size(s);
         let section = section.min(N_SEC - 1);
-        let wr = window_rect(hwnd);
         let a = accent_rgb(vals.choice(Id::Accent));
         let mut st = St {
             hwnd,
@@ -1661,9 +1897,8 @@ impl St {
             win_w,
             win_h,
             res: Some(res),
-            visible_mode,
-            backdrop_pending: capture && !visible_mode,
-            bg_wallpaper: visible_mode || !capture,
+            appearance,
+            backdrop_pending: capture && appearance.live(),
             vals,
             section,
             lay: layout(section),
@@ -1704,7 +1939,7 @@ impl St {
             after: After::Nothing,
             need_frame: true,
             backdrop_fresh: true,
-            last_pos: (wr.left, wr.top),
+            last_pos: (i32::MIN, i32::MIN),
             last_frame: Instant::now(),
             opened: Instant::now(),
         };
@@ -1843,7 +2078,22 @@ impl St {
 
     /// Перечитать настройки (их могли поменять док или чёлка). Свои же записи ничего не меняют.
     fn reload(&mut self) {
-        if self.drag.is_some() || self.closing {
+        if self.closing {
+            return;
+        }
+        let appearance = GlassAppearance::load("settings");
+        if self.appearance != appearance {
+            if self.appearance.source_changed(appearance) {
+                self.backdrop_pending = appearance.live();
+                self.last_pos = (i32::MIN, i32::MIN);
+                if let Some(res) = &mut self.res {
+                    res.glass.ready = false;
+                }
+            }
+            self.appearance = appearance;
+            self.need_frame = true;
+        }
+        if self.drag.is_some() {
             return;
         }
         let nv = Values::load(&store_get, self.vals.on(Id::Autostart));
@@ -1892,7 +2142,7 @@ impl St {
 
     fn wants_frames(&self) -> bool {
         if self.minimized && !self.closing {
-            return false;
+            return !self.appearance.live() && self.res.as_ref().is_some_and(|r| r.glass.capturing());
         }
         self.need_frame || self.backdrop_fresh || self.closing || self.springs().any(|s| !s.settled())
     }
@@ -1907,7 +2157,7 @@ impl St {
         self.popup.map(|p| !p.closing).unwrap_or(false)
     }
 
-    fn hit(&self, x: f32, y: f32, whole_slider_row: bool) -> Option<Hit> {
+    fn hit(&self, x: f32, y: f32, wheel: bool) -> Option<Hit> {
         if let Some(p) = self.popup.filter(|p| !p.closing) {
             return Some(if inside(p.rc, x, y) { Hit::Pop(p.item_at(x, y)) } else { Hit::PopOut });
         }
@@ -1916,7 +2166,7 @@ impl St {
         if !on_banner && self.sb_geom().is_some() && (SB_X0 - 1.0..PW).contains(&x) && (VIEW_TOP..PH - 6.0).contains(&y) {
             return Some(Hit::Scrollbar);
         }
-        hit_test(&self.lay, x, y, self.scroll.value, &self.bw(), banner, whole_slider_row)
+        hit_test(&self.lay, x, y, self.scroll.value, &self.bw(), banner, wheel)
     }
 
     fn row_of(&self, id: Id) -> Option<&Row> {
@@ -2125,6 +2375,10 @@ impl St {
             self.popup = None;
             self.pop.snap(0.0);
         }
+        post.stop_backdrop = !self.appearance.live() && self.res.as_ref().is_some_and(|r| r.glass.capturing());
+        if self.minimized && !self.closing {
+            return;
+        }
         // захват фона: когда окно появилось (или его уже двигают)
         if self.backdrop_pending && (self.in_move || (self.op.settled() && self.sc.settled())) {
             self.backdrop_pending = false;
@@ -2146,18 +2400,14 @@ impl St {
     }
 
     fn pull_backdrop(&mut self) {
+        let Some(res) = self.res.as_mut() else { return };
         let wr = window_rect(self.hwnd);
         let moved = (wr.left, wr.top) != self.last_pos;
         self.last_pos = (wr.left, wr.top);
-        let Some(res) = self.res.as_mut() else { return };
-        let Some(gl) = res.glass.as_ref() else { return };
-        if let Some(b) = res.backdrop.as_mut() {
-            if self.backdrop_fresh || moved {
-                b.pull(&res.g, gl, wr.left, wr.top);
-            }
-        } else if moved && self.bg_wallpaper && !self.backdrop_pending {
-            // обои: вырезаем область под новым местом окна
-            gl.backdrop_from_wallpaper(&res.g, self.mon, wr);
+        if self.appearance.live() && (self.backdrop_fresh || moved) {
+            res.glass.pull(&res.g, wr);
+        } else if self.appearance.wallpaper() && moved {
+            res.glass.pull_wallpaper(&res.g, self.hwnd, wr);
         }
     }
 
@@ -2172,30 +2422,33 @@ impl St {
         let (cw, ch) = (res.g.w as f32, res.g.h as f32);
         let (cx, cy) = (cw / 2.0, ch / 2.0);
         let sk = s * k;
+        let base = xform(sk, cx - PW / 2.0 * sk, cy - PH / 2.0 * sk);
+        let use_glass = self.appearance.style != GlassStyle::Plain && res.glass.available();
+        let params = DockParams {
+            view_size: [cw, ch],
+            liquid: 1.0,
+            dpi: s,
+            mouse: self.mouse.map(|(x, y)| [base.m31 + x * sk, base.m32 + y * sk]).unwrap_or([-1.0, -1.0]),
+            opacity: op,
+            ..Default::default()
+        };
         res.g.clear();
-        if let (Some(gl), true) = (&res.glass, op > 0.003) {
-            let mouse = self.mouse.map(|(x, y)| [cx + (x - PW / 2.0) * sk, cy + (y - PH / 2.0) * sk]).unwrap_or([-1.0, -1.0]);
-            let p = DockParams {
-                view_size: [cw, ch],
-                panel_center: [cx, cy],
-                panel_half: [PW / 2.0 * sk, PH / 2.0 * sk],
-                radius: RADIUS * sk,
-                liquid: LIQUID,
-                time: 0.0,
-                dpi: s,
-                mouse,
-                opacity: op,
-                ..Default::default()
-            };
-            gl.draw(&res.g, &p);
+        if use_glass && op > 0.003 {
+            let panel = glass_panel(base, rect(0.0, 0.0, PW, PH), RADIUS, &params);
+            res.glass.draw(&res.g, &panel, self.appearance.style);
         }
         let d = &res.g.d2d;
         let r = unsafe {
             d.BeginDraw();
-            d.SetTransform(&Matrix3x2::identity());
             if op > 0.003 {
-                let base = xform(sk, cx - PW / 2.0 * sk, cy - PH / 2.0 * sk);
                 d.SetTransform(&base);
+                if use_glass {
+                    // Стираем тень шейдера за контуром окна перед отрисовкой интерфейса.
+                    let blend = d.GetPrimitiveBlend();
+                    d.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+                    d.FillGeometry(&res.outside_panel, res.color(color(0.0, 0.0, 0.0, 0.0)), None);
+                    d.SetPrimitiveBlend(blend);
+                }
                 let layered = op < 0.999;
                 if layered {
                     let lp = D2D1_LAYER_PARAMETERS1 {
@@ -2209,10 +2462,11 @@ impl St {
                     };
                     d.PushLayer(&lp, None);
                 }
-                self.draw_body(res, sk, base);
+                self.draw_body(res, sk, base, use_glass);
                 if layered {
                     d.PopLayer();
                 }
+                self.draw_popup(res, base, op, use_glass);
             }
             d.EndDraw(None, None)
         };
@@ -2226,19 +2480,18 @@ impl St {
         true
     }
 
-    fn draw_body(&self, res: &Res, sk: f32, base: Matrix3x2) {
+    fn draw_body(&self, res: &Res, sk: f32, base: Matrix3x2, use_glass: bool) {
         let d = &res.g.d2d;
         let lw = 1.0 / sk.max(0.1);
         unsafe {
-            if res.glass.is_some() {
-                // лёгкое затемнение поверх стекла: белый текст читается и на светлых обоях
-                d.FillGeometry(&res.panel, res.color(color(0.0, 0.0, 0.0, 0.14)), None);
-            } else {
-                d.FillGeometry(&res.panel, res.color(color(0.08, 0.08, 0.10, 0.94)), None);
+            if !use_glass {
+                d.FillGeometry(&res.panel, res.color(color(0.11, 0.11, 0.12, 0.96)), None);
+                d.DrawGeometry(&res.panel, res.color(white(0.10)), lw, None);
             }
-            d.DrawGeometry(&res.panel, res.color(white(0.10)), lw, None);
         }
-        self.draw_sidebar(res, lw);
+        // Тёмные карточки сохраняют читаемость поверх светлого фона Liquid Glass.
+        let liquid = use_glass && self.appearance.style == GlassStyle::Liquid;
+        self.draw_sidebar(res, lw, liquid);
         self.draw_lights(res, lw);
 
         // заголовок раздела
@@ -2261,18 +2514,18 @@ impl St {
             drop(ManuallyDrop::into_inner(opacityBrush));
             let dy = -self.scroll.value + (1.0 - ca) * 8.0;
             d.SetTransform(&xform(sk, base.m31, base.m32 + dy * sk));
-            self.draw_content(res, lw);
+            self.draw_content(res, lw, liquid);
             d.SetTransform(&base);
             d.PopLayer();
         }
         self.draw_scrollbar(res);
         self.draw_banner(res, lw);
-        self.draw_popup(res, sk, base, lw);
     }
 
-    fn draw_sidebar(&self, res: &Res, lw: f32) {
+    fn draw_sidebar(&self, res: &Res, lw: f32, liquid: bool) {
         let side = rect(8.0, 8.0, SIDE_R, PH - 8.0);
-        res.fill_rr(side, 16.0, white(0.045));
+        let fill = if liquid { color(0.08, 0.08, 0.10, 0.40) } else { white(0.045) };
+        res.fill_rr(side, 16.0, fill);
         res.rim_rr(side, 16.0, 0.75, lw);
 
         // выбранный пункт: пилюля цвета акцента переезжает пружиной (у неактивного окна серая)
@@ -2350,11 +2603,12 @@ impl St {
         }
     }
 
-    fn draw_content(&self, res: &Res, lw: f32) {
+    fn draw_content(&self, res: &Res, lw: f32, liquid: bool) {
         let lay = &self.lay;
+        let card = if liquid { color(0.08, 0.08, 0.10, 0.40) } else { white(0.055) };
         for &(y0, y1) in &lay.groups {
             let rc = rect(CL, y0, CR, y1);
-            res.fill_rr(rc, 12.0, white(0.055));
+            res.fill_rr(rc, 12.0, card);
             res.rim_rr(rc, 12.0, 0.55, lw);
         }
         for &(y, t) in &lay.heads {
@@ -2394,7 +2648,12 @@ impl St {
             };
             if let Some(cap) = caption {
                 res.text(row.label, &res.f.text, rect(CL + PADX, row.y + 9.0, label_r, row.y + 29.0), white(0.92 * am));
-                res.text(cap, &res.f.small, rect(CL + PADX, row.y + 28.0, label_r, row.y + 46.0), white(0.55 * am));
+                let (font, end) = if matches!(row.ctl, Ctl::Toggle(Id::GlassWindowsVisible)) {
+                    (&res.f.caption_wrap, bottom - 7.0)
+                } else {
+                    (&res.f.small, row.y + 46.0)
+                };
+                res.text(cap, font, rect(CL + PADX, row.y + 28.0, label_r, end), white(0.55 * am));
             } else {
                 res.text(row.label, &res.f.text, rect(CL + PADX, row.y, label_r, bottom), white(0.92 * am));
             }
@@ -2621,17 +2880,20 @@ impl St {
         res.text("Перезапустить", &res.f.btn, br, white(a));
     }
 
-    /// Стеклянное меню выпадающего списка: вырастает из капсулы, выбранный пункт с галочкой.
-    fn draw_popup(&self, res: &Res, sk: f32, base: Matrix3x2, lw: f32) {
+    /// Список вырастает из капсулы, выбранный пункт отмечен галочкой.
+    fn draw_popup(&self, res: &Res, base: Matrix3x2, opacity: f32, use_glass: bool) {
         let Some(p) = self.popup else { return };
-        let a = self.pop.value.clamp(0.0, 1.0);
+        let progress = self.pop.value.clamp(0.0, 1.0);
+        let a = opacity * progress;
         if a < 0.01 {
             return;
         }
         let Kind::Choice(opts, _) = spec(p.id).kind else { return };
         let d = &res.g.d2d;
-        let k = lerp(0.94, 1.0, a);
-        let m = Matrix3x2 { m11: sk * k, m12: 0.0, m21: 0.0, m22: sk * k, m31: base.m31 + sk * p.anchor.0 * (1.0 - k), m32: base.m32 + sk * p.anchor.1 * (1.0 - k) };
+        let sk = base.m11;
+        let k = lerp(0.94, 1.0, progress);
+        let m = xform(sk * k, base.m31 + sk * p.anchor.0 * (1.0 - k), base.m32 + sk * p.anchor.1 * (1.0 - k));
+        let rc = p.rc;
         unsafe {
             d.SetTransform(&m);
             let lp = D2D1_LAYER_PARAMETERS1 {
@@ -2645,13 +2907,15 @@ impl St {
             };
             d.PushLayer(&lp, None);
         }
-        let rc = p.rc;
-        res.shadow_rr(rc, POP_R, 1.4, 8, 5.0);
-        // стекло: тёмное полупрозрачное с бликом сверху и светлой кромкой
-        res.fill_rr(rc, POP_R, color(0.11, 0.11, 0.13, 0.90));
+        if use_glass {
+            res.fill_rr(rc, POP_R, color(0.11, 0.11, 0.13, 1.0));
+        } else {
+            res.shadow_rr(rc, POP_R, 1.4, 8, 5.0);
+            res.fill_rr(rc, POP_R, color(0.11, 0.11, 0.13, 0.90));
+        }
         res.fill_rr(rc, POP_R, white(0.06));
         res.sheen_rr(rc, POP_R, 0.30);
-        res.rim_rr(rc, POP_R, 1.0, lw);
+        res.rim_rr(rc, POP_R, 1.0, 1.0 / (sk * k).max(0.1));
         let ha = self.pop_hl_a.value.clamp(0.0, 1.0);
         if ha > 0.01 {
             let y = self.pop_hl_y.value;
@@ -2815,7 +3079,7 @@ impl St {
             WM_MOUSEWHEEL => {
                 let raw = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
                 let delta = raw as f32;
-                // Колесо над строкой доступного ползунка меняет значение, с Shift используется мелкий шаг.
+                // Колесо меняет значение только над дорожкой. Shift включает мелкий шаг.
                 if !self.popup_open() && self.drag.is_none() && self.sb_drag.is_none() {
                     let mut pt = POINT { x: client().0, y: client().1 };
                     unsafe {
@@ -2832,6 +3096,7 @@ impl St {
                 if self.popup_open() {
                     self.close_popup();
                 }
+                self.wheel = Default::default();
                 if self.max_scroll() > 0.0 {
                     let t = self.scroll.target - delta / 120.0 * 56.0;
                     self.scroll_to(t, false);
@@ -2952,8 +3217,8 @@ impl St {
                     self.backdrop_pending = false;
                     post.start_backdrop = true;
                 }
-                if let Some(b) = self.res.as_ref().and_then(|r| r.backdrop.as_ref()) {
-                    b.set_fps(DRAG_FPS);
+                if let Some(res) = &self.res {
+                    res.glass.set_fps(DRAG_FPS);
                 }
                 unsafe {
                     SetTimer(Some(self.hwnd), T_DRAG, 15, None);
@@ -2965,8 +3230,8 @@ impl St {
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), T_DRAG);
                 }
-                if let Some(b) = self.res.as_ref().and_then(|r| r.backdrop.as_ref()) {
-                    b.set_fps(IDLE_FPS);
+                if let Some(res) = &self.res {
+                    res.glass.set_fps(IDLE_FPS);
                 }
                 // перетащили на другой монитор: захват и масштаб под него
                 let hm = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
@@ -3139,6 +3404,7 @@ fn open_inner(hinst: HINSTANCE, section: usize) -> Result<()> {
     if !register_class(hinst) {
         return Ok(());
     }
+    migrate_glass_mode();
     unsafe {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -3164,7 +3430,7 @@ fn open_inner(hinst: HINSTANCE, section: usize) -> Result<()> {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as *const _, std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32);
         let t_win = ms_since(t0);
         let mut times = Times::default();
-        let st = match St::new(hwnd, s, hmon, mon, section, Bg::Screen, true, &mut times) {
+        let st = match St::new(hwnd, s, hmon, mon, section, Bg::Pending, true, &mut times) {
             Ok(st) => st,
             Err(e) => {
                 let _ = DestroyWindow(hwnd);
@@ -3220,7 +3486,8 @@ pub fn reload_settings() {
                 }
             }
             Err(_) => LOST_RELOAD.with(|l| l.set(true)),
-        })
+        });
+        crate::aboutpc::reload_appearance();
     }));
     if r.is_err() {
         crate::log("паника при перечитывании настроек");
@@ -3288,29 +3555,25 @@ fn kill_now() {
 fn start_backdrop(hwnd: HWND) {
     let taken = STATE.with(|c| {
         let mut g = c.try_borrow_mut().ok()?;
-        let st = g.as_mut().filter(|st| st.hwnd == hwnd)?;
+        let st = g.as_mut().filter(|st| st.hwnd == hwnd && st.appearance.live())?;
         let res = st.res.take()?;
         Some((res, st.hmon, st.mon, st.in_move))
     });
     let Some((mut res, hmon, mon, in_move)) = taken else { return };
-    if res.glass.is_some() && res.backdrop.is_none() {
+    if res.glass.available() && !res.glass.capturing() {
         let t = Instant::now();
-        match Backdrop::start(&res.g, hmon, mon, hwnd) {
-            Ok(b) => {
-                b.set_fps(if in_move { DRAG_FPS } else { IDLE_FPS });
-                res.backdrop = Some(b);
+        match res.glass.start(&res.g, hmon, mon, hwnd, if in_move { DRAG_FPS } else { IDLE_FPS }) {
+            Ok(()) => {
                 crate::log(&format!("настройки: захват фона запущен за {:.1} мс", ms_since(t)));
             }
-            Err(e) => crate::log(&format!("настройки: захват фона не работает, при перемещении беру обои: {e}")),
+            Err(e) => crate::log(&format!("настройки: захват фона недоступен: {e}")),
         }
     }
     let mut res = Some(res);
     STATE.with(|c| {
         if let Ok(mut g) = c.try_borrow_mut() {
             if let Some(st) = g.as_mut().filter(|st| st.hwnd == hwnd) {
-                let r = res.take();
-                st.bg_wallpaper = r.as_ref().map(|r| r.backdrop.is_none()).unwrap_or(true);
-                st.res = r;
+                st.res = res.take();
                 st.backdrop_fresh = true;
                 st.need_frame = true;
             }
@@ -3326,7 +3589,11 @@ fn rebuild(hwnd: HWND) {
         return;
     };
     // старые D3D/DComp ресурсы освобождаем до новых: у окна может быть только одна цель композиции
-    st.res = None;
+    if let Some(mut res) = st.res.take() {
+        if let Some(capture) = res.glass.take_capture() {
+            capture.stop();
+        }
+    }
     let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let (mon, work, s) = monitor_info(hmon);
     let (w, h) = win_size(s);
@@ -3338,9 +3605,8 @@ fn rebuild(hwnd: HWND) {
     unsafe {
         let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
     }
-    // окно видно: снимок экрана захватил бы его самого, поэтому до запуска захвата фон из обоев
     let mut times = Times::default();
-    match Res::new(hwnd, s, mon, Bg::Wallpaper, &mut times) {
+    match Res::new(hwnd, s, mon, Bg::Pending, &mut times) {
         Ok(res) => {
             st.res = Some(res);
             st.s = s;
@@ -3349,8 +3615,7 @@ fn rebuild(hwnd: HWND) {
             st.win_w = w;
             st.win_h = h;
             st.last_pos = (i32::MIN, i32::MIN);
-            st.backdrop_pending = !st.visible_mode;
-            st.bg_wallpaper = st.visible_mode;
+            st.backdrop_pending = st.appearance.live();
             st.backdrop_fresh = true;
             st.need_frame = true;
             STATE.with(|c| {
@@ -3390,6 +3655,16 @@ fn apply(hwnd: HWND, post: Post) {
         }
         if post.minimize {
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        }
+        if post.stop_backdrop && !post.destroy {
+            let capture = STATE.with(|c| {
+                let mut g = c.try_borrow_mut().ok()?;
+                let st = g.as_mut().filter(|st| st.hwnd == hwnd)?;
+                st.res.as_mut()?.glass.take_capture()
+            });
+            if let Some(capture) = capture {
+                capture.stop();
+            }
         }
         if post.start_backdrop && !post.destroy {
             start_backdrop(hwnd);
@@ -3526,6 +3801,8 @@ mod tests {
         assert_eq!(v.range(DockPreviewDelay), (0.0, 3000.0, 100.0));
         // оформление
         assert_eq!(ACCENTS[v.choice(Accent)].0, "blue");
+        assert_eq!(GLASS_MODES[v.choice(GlassMode)].val, "liquid");
+        assert!(!v.on(GlassWindowsVisible) && !v.on(TrafficLights));
         assert!(v.on(Lockscreen) && v.on(LockSounds) && v.on(StartupSound));
         // подписи значений
         assert_eq!(v.slider_text(NotchVolumeMs), "1,8 с");
@@ -3540,7 +3817,7 @@ mod tests {
         keys.sort();
         keys.dedup();
         assert_eq!(keys.len(), n, "ключи повторяются");
-        assert_eq!(n, 43);
+        assert_eq!(n, 59);
     }
 
     #[test]
@@ -3615,7 +3892,11 @@ mod tests {
         assert_eq!(store_get("ui_accent").as_deref(), Some("purple"));
 
         // переключатели
-        for (id, key, val) in [(DockVisible, "dock_visible", "1"), (DockReserve, "dock_reserve", "0"), (Menubar, "menubar", "0"), (NotchClick, "notch_clickthrough", "0"), (DockLiquid, "dock_liquid", "0")] {
+        for (id, key, val) in [
+            (DockVisible, "dock_visible", "1"), (DockReserve, "dock_reserve", "0"), (Menubar, "menubar", "0"),
+            (NotchClick, "notch_clickthrough", "0"), (DockLiquid, "dock_liquid", "0"),
+            (TrafficLights, "traffic_lights", "1"),
+        ] {
             let on = v2.on(id);
             v2.set_toggle(id, !on);
             persist(id, &v2);
@@ -3624,7 +3905,7 @@ mod tests {
         v2.set_toggle(Autostart, true);
         persist(Autostart, &v2);
         // каждая запись в файл сообщила модулям (автозапуск живёт в реестре: без сообщения)
-        assert_eq!(notified() - n0, 18);
+        assert_eq!(notified() - n0, 20);
 
         // перечитываем файл: всё сохранилось
         let r = Values::load(&store_get, autostart_get_test());
@@ -3653,6 +3934,53 @@ mod tests {
         assert_eq!(o.choice(Accent), ACCENT_DEFAULT);
         assert_eq!(o.get(NotchSize), 1.15);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn settings_glass_styles() {
+        use GlassStyle::*;
+        use Id::*;
+        let path = temp_store("glass");
+        let n0 = notified();
+        assert_eq!(glass_style("settings"), Liquid);
+        assert!(GlassAppearance::load("settings").live());
+
+        for (liquid, frosted, expected) in [(false, false, Plain), (false, true, Frosted), (true, false, Liquid), (true, true, Frosted)] {
+            store_set("glass_everywhere", flag_str(liquid));
+            store_set("glass_frosted", flag_str(frosted));
+            assert_eq!(glass_style("settings"), expected);
+            assert_eq!(Values::load(&store_get, false).choice(GlassMode), expected.choice());
+        }
+        migrate_glass_mode();
+        assert_eq!(store_get(GLASS_MODE_KEY).as_deref(), Some("frosted"));
+        let mut v = Values::load(&store_get, false);
+        for (value, expected) in [("plain", Plain), ("frosted", Frosted), ("liquid", Liquid)] {
+            assert!(v.set_choice(GlassMode, expected.choice()));
+            persist(GlassMode, &v);
+            migrate_glass_mode();
+            assert_eq!(store_get(GLASS_MODE_KEY).as_deref(), Some(value));
+            assert_eq!(glass_style("settings"), expected);
+        }
+
+        for (index, stored, expected) in [(2, "frosted", Frosted), (3, "plain", Plain), (1, "liquid", Liquid), (0, "auto", Liquid)] {
+            assert!(v.set_choice(GlassSettings, index));
+            persist(GlassSettings, &v);
+            assert_eq!(store_get("glass_settings").as_deref(), Some(stored));
+            assert_eq!(glass_style("settings"), expected);
+            assert_eq!(glass_style("about"), Liquid);
+        }
+
+        v.set_toggle(GlassWindowsVisible, true);
+        persist(GlassWindowsVisible, &v);
+        assert!(v.set_choice(GlassAbout, 3));
+        persist(GlassAbout, &v);
+        assert!(GlassAppearance::load("settings").wallpaper());
+        let about = GlassAppearance::load("about");
+        assert_eq!(about.style, Plain);
+        assert!(!about.live() && !about.wallpaper());
+        assert_eq!(Values::load(&store_get, false), v);
+        assert_eq!(notified() - n0, 9);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -3693,6 +4021,7 @@ mod tests {
             assert_eq!(lay.rows.iter().filter(|r| r.ctl.id() == Some(*id)).count(), 1, "{id:?}");
         }
         assert_eq!(row(Id::DockMode).ctl, Ctl::Drop(Id::DockMode));
+        assert_eq!(lay.rows.first().map(|row| row.ctl), Some(Ctl::Drop(Id::DockMinAnim)));
         assert_eq!(row(Id::DockHideMode).ctl, Ctl::Drop(Id::DockHideMode));
         assert_eq!(row(Id::DockHideAnim).ctl, Ctl::Seg(Id::DockHideAnim));
         // карточки с подзаголовками, строки не налезают друг на друга и не выходят из карточек
@@ -3716,12 +4045,13 @@ mod tests {
         let (x, y) = center(rc);
         assert_eq!(hit_test(&lay, x, y + 8.0, 0.0, &bw, None, false), Some(Hit::Ctl(Id::DockSize)));
         assert_eq!(hit_test(&lay, CL + 30.0, y, 0.0, &bw, None, false), None);
-        // Колесо работает над подписью, дорожкой и числом при прокрутке содержимого.
+        // Колесо работает только над видимой дорожкой с учётом прокрутки.
         let scroll = 20.0;
-        for wheel_x in [CL + 30.0, x, rc.right + VAL_W / 2.0] {
-            assert_eq!(hit_test(&lay, wheel_x, y - scroll, scroll, &bw, None, true), Some(Hit::Ctl(Id::DockSize)));
+        assert_eq!(hit_test(&lay, x, y - scroll, scroll, &bw, None, true), Some(Hit::Ctl(Id::DockSize)));
+        for (wheel_x, wheel_y) in [(CL + 30.0, y), (rc.right + VAL_W / 2.0, y), (x, y + 8.0)] {
+            assert_eq!(hit_test(&lay, wheel_x, wheel_y - scroll, scroll, &bw, None, true), None);
         }
-        assert_eq!(hit_test(&lay, CL + 30.0, VIEW_TOP - 1.0, y - VIEW_TOP + 1.0, &bw, None, true), None);
+        assert_eq!(hit_test(&lay, x, VIEW_TOP - 1.0, y - VIEW_TOP + 1.0, &bw, None, true), None);
         let mut v = Values::load(&|_| None, false);
         v.set_slider_t(Id::DockSize, 0.0);
         assert_eq!(v.get(Id::DockSize), 20.0);
@@ -3999,6 +4329,9 @@ mod tests {
                 let at = |x: u32, y: u32| px[((y * cw + x) * 4 + 3) as usize];
                 assert!(at(cw / 2, ch / 2) > 240, "центр панели alpha {}", at(cw / 2, ch / 2));
                 assert!(at(1, 1) < 8, "угол окна должен быть прозрачным");
+                let top = (ch as f32 - PH * st.s * st.sc.value) / 2.0;
+                let outside = (top - 4.0 * st.s).max(0.0) as u32;
+                assert!(at(cw / 2, outside) < 8, "над краем стекла должно быть прозрачно");
                 save_png(&px, cw, ch, &format!("{dir}\\{name}"));
             };
             fn settle(st: &mut St) {

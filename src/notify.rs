@@ -17,6 +17,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -24,8 +25,10 @@ use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectComposition::IDCompositionEffectGroup;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Dxgi::DXGI_PRESENT;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
@@ -35,13 +38,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::UI::Notifications::Management::{UserNotificationListener, UserNotificationListenerAccessStatus};
 use windows::UI::Notifications::NotificationKinds;
-use windows_numerics::Matrix3x2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::anim::Spring;
 use crate::dockglass::{DockGlass, DockParams};
 use crate::gfx::{color, rect, Gfx};
+use crate::settings::{glass_style, GlassStyle};
 
 const CLASS: PCWSTR = w!("AquaShellNotify");
+const DIALOG_CLASS: PCWSTR = w!("AquaShellUpdateDialog");
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 // ---- раскладка (логические пиксели, умножаются на масштаб монитора) ----
@@ -61,8 +66,8 @@ const TOP_GAP: f32 = 6.0;
 const MAXN: usize = 4;
 /// сколько секунд висит баннер без наведения
 const HOLD_S: f32 = 5.0;
-const RADIUS: f32 = 20.0;
-const ICON: f32 = 38.0;
+const RADIUS: f32 = 16.0;
+const ICON: f32 = 36.0;
 
 // ---------------- слушатель уведомлений (свой поток) ----------------
 
@@ -220,12 +225,110 @@ struct Fonts {
     title: IDWriteTextFormat,
     body: IDWriteTextFormat,
     time: IDWriteTextFormat,
+    initial: IDWriteTextFormat,
+}
+
+struct PanelGlass {
+    style: GlassStyle,
+    backdrop: Option<DockGlass>,
+}
+
+impl PanelGlass {
+    fn new(g: &Gfx, hwnd: HWND, style: GlassStyle, capture_screen: bool) -> Self {
+        let backdrop = if style == GlassStyle::Plain {
+            None
+        } else {
+            Self::capture(g, hwnd, capture_screen)
+        };
+        Self { style, backdrop }
+    }
+
+    fn capture(g: &Gfx, hwnd: HWND, capture_screen: bool) -> Option<DockGlass> {
+        let mut win = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut win).ok()? };
+        let glass = match DockGlass::new(g) {
+            Ok(glass) => glass,
+            Err(e) => {
+                crate::log(&format!("Уведомления и диалоги: стекло недоступно: {e}"));
+                return None;
+            }
+        };
+        if capture_screen && glass.backdrop_from_screen(g, win.left, win.top) {
+            return Some(glass);
+        }
+        let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        let (mon, _) = crate::ccenter::monitor_info(hmon);
+        // Если обои недоступны, DockGlass подставляет тёмный градиент.
+        let _ = glass.backdrop_from_wallpaper(g, mon, win);
+        Some(glass)
+    }
+
+    fn reload(&mut self, g: &Gfx, hwnd: HWND, style: GlassStyle) -> bool {
+        if self.style == style {
+            return false;
+        }
+        self.style = style;
+        if style == GlassStyle::Plain {
+            self.backdrop = None;
+        } else if self.backdrop.is_none() {
+            // Окно уже видно, поэтому прямой снимок захватил бы его содержимое.
+            self.backdrop = Self::capture(g, hwnd, false);
+        }
+        true
+    }
+
+    fn active(&self) -> bool {
+        self.style != GlassStyle::Plain && self.backdrop.is_some()
+    }
+
+    fn draw(&self, g: &Gfx, p: &DockParams) {
+        if let Some(glass) = &self.backdrop {
+            glass.draw_popup(g, p, self.style, 1.0);
+        }
+    }
+
+    fn draw_plain(
+        &self, g: &Gfx, brush: &ID2D1SolidColorBrush, bounds: D2D_RECT_F, radius: f32, scale: f32,
+    ) {
+        if self.active() {
+            return;
+        }
+        let d = &g.d2d;
+        let edge = (1.0 / scale).min(radius);
+        let inset = edge / 2.0;
+        unsafe {
+            for step in (1..=10).rev() {
+                let spread = step as f32;
+                let shadow = rect(
+                    bounds.left - spread, bounds.top + 3.0 - spread,
+                    bounds.right + spread, bounds.bottom + 3.0 + spread,
+                );
+                brush.SetColor(&color(0.0, 0.0, 0.0, 0.006 + 0.004 * (10.0 - spread)));
+                d.FillRoundedRectangle(&rounded(shadow, radius + spread), brush);
+            }
+            brush.SetColor(&color(0.11, 0.11, 0.12, 0.96));
+            d.FillRoundedRectangle(&rounded(bounds, radius), brush);
+            brush.SetColor(&color(1.0, 1.0, 1.0, 0.13));
+            let inner = rect(bounds.left + inset, bounds.top + inset, bounds.right - inset, bounds.bottom - inset);
+            d.DrawRoundedRectangle(&rounded(inner, radius - inset), brush, edge, None);
+        }
+    }
+}
+
+fn rounded(rect: D2D_RECT_F, radius: f32) -> D2D1_ROUNDED_RECT {
+    D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius }
+}
+
+fn in_rounded_rect(bounds: D2D_RECT_F, radius: f32, x: f32, y: f32) -> bool {
+    let dx = (bounds.left + radius - x).max(x - (bounds.right - radius)).max(0.0);
+    let dy = (bounds.top + radius - y).max(y - (bounds.bottom - radius)).max(0.0);
+    dx * dx + dy * dy <= radius * radius
 }
 
 struct St {
     hwnd: HWND,
     g: Gfx,
-    glass: Option<DockGlass>,
+    glass: PanelGlass,
     brush: ID2D1SolidColorBrush,
     f: Fonts,
     s: f32,
@@ -317,21 +420,9 @@ fn app_icon(aumid: &str, app: &str) -> Option<crate::icons::Icon> {
 }
 
 impl St {
-    fn new(hwnd: HWND, ww: i32, wh: i32, wx: i32, wy: i32, mon: RECT, s: f32) -> Result<St> {
+    fn new(hwnd: HWND, ww: i32, wh: i32, s: f32) -> Result<St> {
         let g = Gfx::new(hwnd, ww as u32, wh as u32)?;
-        let glass = match DockGlass::new(&g) {
-            Ok(gl) => {
-                // снимок экрана под окном до показа: за баннерами видно то, что под ними
-                if !gl.backdrop_from_screen(&g, wx, wy) {
-                    gl.backdrop_from_wallpaper(&g, mon, RECT { left: wx, top: wy, right: wx + ww, bottom: wy + wh });
-                }
-                Some(gl)
-            }
-            Err(e) => {
-                crate::log(&format!("уведомления: стекло недоступно, рисую простые баннеры: {e}"));
-                None
-            }
-        };
+        let glass = PanelGlass::new(&g, hwnd, glass_style("notify"), true);
         let brush = unsafe { g.d2d.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 1.0), None)? };
         let dw = &g.dwrite;
         let fam = w!("Segoe UI Variable Text");
@@ -341,6 +432,7 @@ impl St {
             title: crate::ccenter::text_format(dw, fam, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0, lead)?,
             body: crate::ccenter::text_format(dw, fam, DWRITE_FONT_WEIGHT_NORMAL, 12.5, lead)?,
             time: crate::ccenter::text_format(dw, fam, DWRITE_FONT_WEIGHT_NORMAL, 11.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
+            initial: crate::ccenter::text_format(dw, fam, DWRITE_FONT_WEIGHT_SEMI_BOLD, 17.0, DWRITE_TEXT_ALIGNMENT_CENTER)?,
         };
         Ok(St { hwnd, g, glass, brush, f, s, banners: Vec::new(), mouse: None, tracking: false, need_frame: true, last: Instant::now() })
     }
@@ -380,7 +472,8 @@ impl St {
         let (x, y) = (x as f32, y as f32);
         self.banners.iter().position(|b| {
             let (l, t, r, bt) = self.banner_rect_px(b);
-            !b.leaving && b.slide.value > 0.25 && x >= l && x < r && y >= t && y < bt
+            !b.leaving && b.slide.value > 0.25
+                && in_rounded_rect(rect(l, t, r, bt), RADIUS * self.s, x, y)
         })
     }
 
@@ -447,7 +540,7 @@ impl St {
     fn render(&self) -> bool {
         let s = self.s;
         self.g.clear();
-        if let Some(gl) = &self.glass {
+        if self.glass.active() {
             for b in &self.banners {
                 let ox = offset_x(b.slide.value);
                 let p = DockParams {
@@ -455,14 +548,14 @@ impl St {
                     panel_center: [(M + ox + BW / 2.0) * s, (b.y.value + BH / 2.0) * s],
                     panel_half: [BW / 2.0 * s, BH / 2.0 * s],
                     radius: RADIUS * s,
-                    liquid: 0.72 + 0.2 * b.hov.value.clamp(0.0, 1.0),
+                    liquid: 1.0,
                     time: 0.0,
                     dpi: s,
-                    mouse: [-1.0, -1.0],
+                    mouse: self.mouse.map(|(x, y)| [x as f32, y as f32]).unwrap_or([-1.0, -1.0]),
                     opacity: 1.0,
                     ..Default::default()
                 };
-                gl.draw_panel(&self.g, &p);
+                self.glass.draw(&self.g, &p);
             }
         }
         let d = &self.g.d2d;
@@ -487,23 +580,21 @@ impl St {
         let top = b.y.value;
         let card = rect(ox, top, ox + BW, top + BH);
         let d = &self.g.d2d;
-        let rr = |rc: D2D_RECT_F, r: f32| D2D1_ROUNDED_RECT { rect: rc, radiusX: r, radiusY: r };
+        self.glass.draw_plain(&self.g, &self.brush, card, RADIUS, self.s);
         unsafe {
-            if self.glass.is_none() {
-                d.FillRoundedRectangle(&rr(card, RADIUS), self.set_brush(color(0.10, 0.10, 0.12, 0.96)));
+            let hover = b.hov.value.clamp(0.0, 1.0);
+            if hover > 0.0 {
+                let inset = rect(card.left + 2.0, card.top + 2.0, card.right - 2.0, card.bottom - 2.0);
+                d.FillRoundedRectangle(&rounded(inset, RADIUS - 2.0), self.set_brush(color(1.0, 1.0, 1.0, 0.06 * hover)));
             }
-            // тонкая светлая кромка (стекло шейдера даёт блик, кромка держит форму на светлом фоне)
-            let lw = 1.0 / self.s.max(0.1);
-            let edge = rect(card.left + lw / 2.0, card.top + lw / 2.0, card.right - lw / 2.0, card.bottom - lw / 2.0);
-            d.DrawRoundedRectangle(&rr(edge, RADIUS - lw / 2.0), self.set_brush(color(1.0, 1.0, 1.0, 0.16 + 0.08 * b.hov.value.clamp(0.0, 1.0))), lw, None);
             // значок программы
             let ir = rect(ox + 14.0, top + (BH - ICON) / 2.0, ox + 14.0 + ICON, top + (BH + ICON) / 2.0);
             match &b.icon {
                 Some(bmp) => d.DrawBitmap(bmp, Some(&ir), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None),
                 None => {
-                    d.FillRoundedRectangle(&rr(ir, 9.0), self.set_brush(color(1.0, 1.0, 1.0, 0.14)));
+                    d.FillRoundedRectangle(&rounded(ir, 9.0), self.set_brush(color(1.0, 1.0, 1.0, 0.14)));
                     let letter: String = b.app.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into());
-                    self.text(&letter, &self.f.title, ir, color(1.0, 1.0, 1.0, 0.85));
+                    self.text(&letter, &self.f.initial, ir, color(1.0, 1.0, 1.0, 0.85));
                 }
             }
         }
@@ -525,23 +616,30 @@ fn register_class(hinst: HINSTANCE) -> bool {
     if CLASS_OK.with(|c| c.get()) {
         return true;
     }
+    if let Err(e) = register_window_class(hinst, CLASS, Some(wndproc)) {
+        crate::log(&format!("уведомления: RegisterClassExW: {e}"));
+        return false;
+    }
+    CLASS_OK.with(|c| c.set(true));
+    true
+}
+
+fn register_window_class(hinst: HINSTANCE, class: PCWSTR, wndproc: WNDPROC) -> Result<()> {
     unsafe {
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_DBLCLKS,
-            lpfnWndProc: Some(wndproc),
+            lpfnWndProc: wndproc,
             hInstance: hinst,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            lpszClassName: CLASS,
+            lpszClassName: class,
             ..Default::default()
         };
         if RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
-            crate::log("уведомления: RegisterClassExW не удался");
-            return false;
+            return Err(windows::core::Error::from_thread());
         }
     }
-    CLASS_OK.with(|c| c.set(true));
-    true
+    Ok(())
 }
 
 fn create_window() -> Result<St> {
@@ -560,7 +658,7 @@ fn create_window() -> Result<St> {
         let hwnd = CreateWindowExW(ex, CLASS, w!("Уведомления AquaShell"), WS_POPUP, wx, wy, ww, wh, None, None, Some(hinst), None)?;
         let pref = DWMWCP_DONOTROUND;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as *const _, std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32);
-        match St::new(hwnd, ww, wh, wx, wy, mon, s) {
+        match St::new(hwnd, ww, wh, s) {
             Ok(st) => {
                 // пустой прозрачный кадр до показа, чтобы не мелькнул мусор
                 st.render();
@@ -598,27 +696,34 @@ pub fn start(_hinst: HINSTANCE) {
 }
 
 pub fn reload_settings() {
+    reload_dialog_glass();
     let on = setting_enabled();
     ENABLED.store(on, Ordering::Release);
     if !on {
         if let Ok(mut q) = QUEUE.lock() {
             q.clear();
         }
-        // показанные баннеры доигрывают уход
-        STATE.with(|c| {
-            if let Ok(mut g) = c.try_borrow_mut() {
-                if let Some(st) = g.as_mut() {
+    }
+    STATE.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(st) = g.as_mut() {
+                st.need_frame |= st.glass.reload(&st.g, st.hwnd, glass_style("notify"));
+                if !on {
+                    // Показанные баннеры доигрывают уход.
                     for b in st.banners.iter_mut() {
                         b.leaving = true;
                         b.slide.set(0.0);
                     }
                 }
             }
-        });
-    }
+        }
+    });
 }
 
 pub fn wants_frames() -> bool {
+    if dialog_wants_frames() {
+        return true;
+    }
     if QUEUE.lock().map(|q| !q.is_empty()).unwrap_or(false) {
         return true;
     }
@@ -627,6 +732,8 @@ pub fn wants_frames() -> bool {
 
 pub fn frame() {
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        open_pending_dialog();
+        frame_dialog();
         let incoming: Vec<Incoming> = if ENABLED.load(Ordering::Acquire) { QUEUE.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default() } else { Vec::new() };
         let have = STATE.with(|c| c.try_borrow().map(|g| g.is_some()).unwrap_or(true));
         if !have && !incoming.is_empty() {
@@ -669,6 +776,12 @@ pub fn frame() {
 
 pub fn shutdown() {
     STOP.store(true, Ordering::Release);
+    if let Ok(mut request) = DIALOG_REQUEST.lock() {
+        request.take();
+    }
+    if let Some(hwnd) = DIALOG.with(|d| d.borrow().as_ref().map(|st| st.hwnd)) {
+        finish_dialog(hwnd, false);
+    }
     kill_window();
 }
 
@@ -775,4 +888,597 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+// ---------------- диалог обновления ----------------
+
+const DIALOG_W: f32 = 260.0;
+const DIALOG_PAD: f32 = 22.0;
+const DIALOG_INSET: f32 = 18.0;
+const DIALOG_ICON: f32 = 60.0;
+const BUTTON_H: f32 = 28.0;
+const BUTTON_R: f32 = 8.0;
+const DIALOG_OPEN: Duration = Duration::from_millis(220);
+const DIALOG_CLOSE: Duration = Duration::from_millis(140);
+
+struct DialogRequest {
+    title: String,
+    message: String,
+    confirm: bool,
+    reply: Sender<bool>,
+}
+
+static DIALOG_REQUEST: Mutex<Option<DialogRequest>> = Mutex::new(None);
+
+thread_local! {
+    static DIALOG: RefCell<Option<UpdateDialog>> = const { RefCell::new(None) };
+}
+
+/// Поток обновления ждёт ответа, пока главный поток рисует окно и обрабатывает ввод.
+pub(crate) fn update_dialog(title: &str, message: &str, confirm: bool) -> bool {
+    let main = MAIN_THREAD.load(Ordering::Acquire);
+    if main == 0 || main == unsafe { GetCurrentThreadId() } {
+        return false;
+    }
+    let (reply, answer) = mpsc::channel();
+    {
+        let Ok(mut pending) = DIALOG_REQUEST.lock() else {
+            return false;
+        };
+        if STOP.load(Ordering::Acquire) || pending.is_some() {
+            return false;
+        }
+        *pending = Some(DialogRequest {
+            title: title.into(),
+            message: message.into(),
+            confirm,
+            reply,
+        });
+    }
+    wake_main();
+    answer.recv().unwrap_or(false)
+}
+
+struct DialogLayout {
+    title: IDWriteTextLayout,
+    body: IDWriteTextLayout,
+    title_y: f32,
+    body_y: f32,
+    button_y: f32,
+}
+
+impl DialogLayout {
+    fn new(request: &DialogRequest) -> Result<Self> {
+        let dw: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        let width = DIALOG_W - 2.0 * DIALOG_INSET;
+        let layout = |text: &str, weight, size, max_height| -> Result<(IDWriteTextLayout, f32)> {
+            let format = crate::ccenter::text_format(
+                &dw, w!("Segoe UI Variable Text"), weight, size, DWRITE_TEXT_ALIGNMENT_CENTER,
+            )?;
+            let text: Vec<u16> = text.encode_utf16().collect();
+            unsafe {
+                format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+                format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+                let layout = dw.CreateTextLayout(&text, &format, width, max_height)?;
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                layout.GetMetrics(&mut metrics)?;
+                Ok((layout, metrics.height.ceil().min(max_height)))
+            }
+        };
+        let (title, title_h) = layout(&request.title, DWRITE_FONT_WEIGHT_SEMI_BOLD, 18.0, 46.0)?;
+        let (body, body_h) = layout(&request.message, DWRITE_FONT_WEIGHT_NORMAL, 44.0 / 3.0, 112.0)?;
+        let title_y = DIALOG_PAD + DIALOG_INSET + DIALOG_ICON + 12.0;
+        let body_y = title_y + title_h + 6.0;
+        let button_y = body_y + body_h + 16.0;
+        Ok(Self { title, body, title_y, body_y, button_y })
+    }
+
+    fn height(&self) -> f32 {
+        self.button_y + BUTTON_H + DIALOG_INSET + DIALOG_PAD
+    }
+
+    fn card(&self) -> D2D_RECT_F {
+        rect(DIALOG_PAD, DIALOG_PAD, DIALOG_PAD + DIALOG_W, self.height() - DIALOG_PAD)
+    }
+}
+
+struct DialogClosing {
+    start: Instant,
+    scale: f32,
+    opacity: f32,
+    confirmed: bool,
+}
+
+struct UpdateDialog {
+    hwnd: HWND,
+    g: Gfx,
+    glass: PanelGlass,
+    brush: ID2D1SolidColorBrush,
+    icon: Option<ID2D1Bitmap1>,
+    layout: DialogLayout,
+    button_format: IDWriteTextFormat,
+    request: DialogRequest,
+    s: f32,
+    focus: usize,
+    keyboard_focus: bool,
+    hover: Option<usize>,
+    pressed: Option<usize>,
+    tracking: bool,
+    button_light: [Spring; 2],
+    effect: IDCompositionEffectGroup,
+    opening_scale: Spring,
+    scale: f32,
+    opacity: f32,
+    opening: bool,
+    closing: Option<DialogClosing>,
+    shown_at: Instant,
+    last_frame: Instant,
+    dirty: bool,
+}
+
+impl UpdateDialog {
+    fn new(hwnd: HWND, w: i32, h: i32, s: f32, request: DialogRequest, layout: DialogLayout) -> Result<Self> {
+        let g = Gfx::new(hwnd, w as u32, h as u32)?;
+        let glass = PanelGlass::new(&g, hwnd, glass_style("dialog"), true);
+        let button_format = crate::ccenter::text_format(
+            &g.dwrite, w!("Segoe UI Variable Text"), DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+        let icon_size = (DIALOG_ICON * s).ceil() as u32;
+        let icon = std::env::current_exe().ok()
+            .and_then(|exe| {
+                let path = exe.to_string_lossy();
+                if crate::icons::resource_count(&path) == 0 {
+                    return None;
+                }
+                crate::icons::from_resource(&path, 0, icon_size)
+            })
+            .and_then(|icon| make_bitmap(&g, &icon));
+        let (brush, effect) = unsafe {
+            let brush = g.d2d.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 1.0), None)?;
+            let effect = g.dcomp.CreateEffectGroup()?;
+            effect.SetOpacity2(0.0)?;
+            g.visual.SetEffect(&effect)?;
+            (brush, effect)
+        };
+        let mut opening_scale = Spring::unit(0.92, 0.22, 0.75);
+        opening_scale.set(1.0);
+        let focus = request.confirm as usize;
+        let now = Instant::now();
+        Ok(Self {
+            hwnd,
+            g,
+            glass,
+            brush,
+            icon,
+            layout,
+            button_format,
+            request,
+            s,
+            focus,
+            keyboard_focus: false,
+            hover: None,
+            pressed: None,
+            tracking: false,
+            button_light: [Spring::unit(0.0, 0.19, 0.9); 2],
+            effect,
+            opening_scale,
+            scale: 0.92,
+            opacity: 0.0,
+            opening: true,
+            closing: None,
+            shown_at: now,
+            last_frame: now,
+            dirty: false,
+        })
+    }
+
+    fn brush(&self, c: D2D1_COLOR_F) -> &ID2D1SolidColorBrush {
+        unsafe { self.brush.SetColor(&c) };
+        &self.brush
+    }
+
+    fn button_count(&self) -> usize {
+        if self.request.confirm { 2 } else { 1 }
+    }
+
+    fn button(&self, i: usize) -> (D2D_RECT_F, &str) {
+        let left = DIALOG_PAD + DIALOG_INSET;
+        let right = DIALOG_PAD + DIALOG_W - DIALOG_INSET;
+        let center = (left + right) / 2.0;
+        let (left, right, label) = match (self.request.confirm, i) {
+            (false, _) => (left, right, "ОК"),
+            (true, 0) => (left, center - 4.0, "Позже"),
+            (true, _) => (center + 4.0, right, "Обновить"),
+        };
+        let y = self.layout.button_y;
+        (rect(left, y, right, y + BUTTON_H), label)
+    }
+
+    fn logical_point(&self, x: i32, y: i32) -> (f32, f32) {
+        let (cx, cy) = (self.g.w as f32 / 2.0, self.g.h as f32 / 2.0);
+        let x = cx + (x as f32 - cx) / self.scale;
+        let y = cy + (y as f32 - cy) / self.scale;
+        (x / self.s, y / self.s)
+    }
+
+    fn hit(&self, x: i32, y: i32) -> Option<usize> {
+        let (x, y) = self.logical_point(x, y);
+        (0..self.button_count()).find(|&i| {
+            let (r, _) = self.button(i);
+            in_rounded_rect(r, BUTTON_R, x, y)
+        })
+    }
+
+    fn commit_pose(&self) -> Result<()> {
+        let scale = self.scale;
+        let m = Matrix3x2 {
+            m11: scale, m12: 0.0, m21: 0.0, m22: scale,
+            m31: (1.0 - scale) * self.g.w as f32 / 2.0,
+            m32: (1.0 - scale) * self.g.h as f32 / 2.0,
+        };
+        unsafe {
+            self.effect.SetOpacity2(self.opacity)?;
+            self.g.visual.SetTransform2(&m)?;
+            self.g.dcomp.Commit()
+        }
+    }
+
+    fn wants_frames(&self) -> bool {
+        self.opening || self.closing.is_some() || self.dirty
+            || self.button_light.iter().any(|light| !light.settled())
+    }
+
+    fn frame(&mut self) -> Result<Option<bool>> {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_frame).as_secs_f32();
+        let dt = if elapsed > 0.1 { 1.0 / 60.0 } else { elapsed.min(0.05) };
+        self.last_frame = now;
+        if let Some(close) = &self.closing {
+            let t = (now.duration_since(close.start).as_secs_f32() / DIALOG_CLOSE.as_secs_f32()).min(1.0);
+            let ease = 1.0 - (1.0 - t) * (1.0 - t);
+            self.scale = crate::anim::lerp(close.scale, 0.98, ease);
+            self.opacity = close.opacity * (1.0 - ease);
+            self.commit_pose()?;
+            return Ok((t >= 1.0).then_some(close.confirmed));
+        }
+        if self.opening {
+            let t = (now.duration_since(self.shown_at).as_secs_f32() / DIALOG_OPEN.as_secs_f32()).min(1.0);
+            self.opening = t < 1.0;
+            self.opening_scale.step(dt);
+            self.scale = if self.opening { self.opening_scale.value } else { 1.0 };
+            self.opacity = t * t * (3.0 - 2.0 * t);
+            self.commit_pose()?;
+        }
+        for (i, light) in self.button_light.iter_mut().enumerate() {
+            let target = match (self.hover == Some(i), self.pressed == Some(i)) {
+                (true, true) => -1.0,
+                (true, false) => 1.0,
+                _ => 0.0,
+            };
+            light.set(target);
+            let before = light.value;
+            light.step(dt);
+            self.dirty |= before != light.value;
+        }
+        if self.dirty {
+            self.render()?;
+            self.dirty = false;
+        }
+        Ok(None)
+    }
+
+    fn draw_icon(&self, x: f32, y: f32) {
+        let d = &self.g.d2d;
+        let bounds = rect(x, y, x + DIALOG_ICON, y + DIALOG_ICON);
+        unsafe {
+            if let Some(icon) = &self.icon {
+                d.DrawBitmap(icon, Some(&bounds), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+                return;
+            }
+            d.FillRoundedRectangle(&rounded(bounds, 14.0), self.brush(color(0.11, 0.42, 0.80, 1.0)));
+            let point = |dx, dy| Vector2 { x: x + dx, y: y + dy };
+            let ink = self.brush(color(0.94, 0.97, 1.0, 1.0));
+            d.DrawLine(point(16.0, 45.0), point(30.0, 15.0), ink, 3.5, None);
+            d.DrawLine(point(30.0, 15.0), point(44.0, 45.0), ink, 3.5, None);
+            d.DrawLine(point(22.0, 34.0), point(38.0, 34.0), ink, 3.0, None);
+        }
+    }
+
+    fn render(&self) -> Result<()> {
+        let s = self.s;
+        let card = self.layout.card();
+        self.g.clear();
+        self.glass.draw(&self.g, &DockParams {
+            view_size: [self.g.w as f32, self.g.h as f32],
+            panel_center: [(card.left + card.right) * s / 2.0, (card.top + card.bottom) * s / 2.0],
+            panel_half: [(card.right - card.left) * s / 2.0, (card.bottom - card.top) * s / 2.0],
+            radius: RADIUS * s,
+            liquid: 1.0,
+            dpi: s,
+            mouse: [-1.0, -1.0],
+            opacity: 1.0,
+            ..Default::default()
+        });
+        let d = &self.g.d2d;
+        unsafe {
+            d.BeginDraw();
+            d.SetTransform(&Matrix3x2 { m11: s, m12: 0.0, m21: 0.0, m22: s, m31: 0.0, m32: 0.0 });
+            self.glass.draw_plain(&self.g, &self.brush, card, RADIUS, s);
+            self.draw_icon((card.left + card.right - DIALOG_ICON) / 2.0, card.top + DIALOG_INSET);
+            let x = card.left + DIALOG_INSET;
+            d.DrawTextLayout(
+                Vector2 { x, y: self.layout.title_y }, &self.layout.title,
+                self.brush(color(1.0, 1.0, 1.0, 1.0)), D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+            d.DrawTextLayout(
+                Vector2 { x, y: self.layout.body_y }, &self.layout.body,
+                self.brush(color(1.0, 1.0, 1.0, 0.75)), D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+            for i in 0..self.button_count() {
+                let (r, label) = self.button(i);
+                let shape = rounded(r, BUTTON_R);
+                let light = self.button_light[i].value.clamp(-1.0, 1.0);
+                let focus = if self.keyboard_focus && self.focus == i { 0.12 } else { 0.0 };
+                if self.request.confirm && i == 0 {
+                    d.FillRoundedRectangle(&shape, self.brush(color(1.0, 1.0, 1.0, 0.15 + 0.08 * light + focus)));
+                } else {
+                    d.FillRoundedRectangle(&shape, self.brush(color(0.05, 0.37 + 0.08 * light + focus, 0.88 + 0.09 * light, 1.0)));
+                }
+                let label: Vec<u16> = label.encode_utf16().collect();
+                d.DrawText(&label, &self.button_format, &r, self.brush(color(1.0, 1.0, 1.0, 1.0)),
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            }
+            d.EndDraw(None, None)?;
+            self.g.swap.Present(0, DXGI_PRESENT(0)).ok()
+        }
+    }
+}
+
+fn open_pending_dialog() {
+    if DIALOG.with(|d| d.borrow().is_some()) {
+        return;
+    }
+    let request = DIALOG_REQUEST.lock().ok().and_then(|mut r| r.take());
+    let Some(request) = request else {
+        return;
+    };
+    match create_dialog(request) {
+        Ok(mut st) => {
+            let hwnd = st.hwnd;
+            st.shown_at = Instant::now();
+            st.last_frame = st.shown_at;
+            DIALOG.with(|d| *d.borrow_mut() = Some(st));
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+        Err(e) => crate::log(&format!("Обновления: не удалось открыть диалог: {e}")),
+    }
+}
+
+fn create_dialog(request: DialogRequest) -> Result<UpdateDialog> {
+    let layout = DialogLayout::new(&request)?;
+    let width = DIALOG_W + 2.0 * DIALOG_PAD;
+    let height = layout.height();
+    unsafe {
+        let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
+        register_window_class(hinst, DIALOG_CLASS, Some(dialog_wndproc))?;
+        let hmon = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
+        let (mon, mut s) = crate::ccenter::monitor_info(hmon);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let work = if GetMonitorInfoW(hmon, &mut mi).as_bool()
+            && mi.rcWork.right > mi.rcWork.left
+            && mi.rcWork.bottom > mi.rcWork.top
+        {
+            mi.rcWork
+        } else {
+            mon
+        };
+        let (work_w, work_h) = (work.right - work.left, work.bottom - work.top);
+        s = s.min(work_w as f32 / width).min(work_h as f32 / height);
+        let (w, h) = ((width * s).round() as i32, (height * s).round() as i32);
+        let x = work.left + (work_w - w) / 2;
+        let y = work.top + ((work_h - h) / 2 - (28.0 * s).round() as i32).max(0);
+        let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP;
+        let hwnd = CreateWindowExW(
+            ex, DIALOG_CLASS, w!("Обновление AquaShell"), WS_POPUP,
+            x, y, w, h, None, None, Some(hinst), None,
+        )?;
+        let pref = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as *const _, std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32);
+        let state = UpdateDialog::new(hwnd, w, h, s, request, layout).and_then(|st| {
+            st.commit_pose()?;
+            // Готовый кадр ждёт показа окна при нулевой прозрачности визуала.
+            st.render()?;
+            Ok(st)
+        });
+        if state.is_err() {
+            let _ = DestroyWindow(hwnd);
+        }
+        state
+    }
+}
+
+fn reload_dialog_glass() {
+    DIALOG.with(|d| {
+        if let Some(st) = d.borrow_mut().as_mut() {
+            st.dirty |= st.glass.reload(&st.g, st.hwnd, glass_style("dialog"));
+        }
+    });
+}
+
+fn dialog_wants_frames() -> bool {
+    if let Some(wants_frames) = DIALOG.with(|d| d.borrow().as_ref().map(UpdateDialog::wants_frames)) {
+        return wants_frames;
+    }
+    DIALOG_REQUEST.lock().map(|r| r.is_some()).unwrap_or(false)
+}
+
+fn frame_dialog() {
+    let result = DIALOG.with(|d| {
+        let mut d = d.borrow_mut();
+        let st = d.as_mut().filter(|st| st.wants_frames())?;
+        Some((st.hwnd, st.frame(), st.closing.as_ref().is_some_and(|close| close.confirmed)))
+    });
+    match result {
+        Some((hwnd, Ok(Some(confirmed)), _)) => finish_dialog(hwnd, confirmed),
+        Some((hwnd, Err(e), confirmed)) => {
+            crate::log(&format!("Обновления: отрисовка диалога: {e}"));
+            finish_dialog(hwnd, confirmed);
+        }
+        _ => {}
+    }
+}
+
+fn begin_dialog_close(hwnd: HWND, confirmed: bool) {
+    with_dialog(hwnd, |st| {
+        if st.closing.is_none() {
+            st.closing = Some(DialogClosing { start: Instant::now(), scale: st.scale, opacity: st.opacity, confirmed });
+        }
+    });
+    unsafe {
+        if GetCapture() == hwnd {
+            let _ = ReleaseCapture();
+        }
+    }
+}
+
+fn finish_dialog(hwnd: HWND, confirmed: bool) {
+    let st = DIALOG.with(|d| d.borrow_mut().take_if(|st| st.hwnd == hwnd));
+    if let Some(st) = st {
+        let reply = st.request.reply.clone();
+        drop(st);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        let _ = reply.send(confirmed);
+    }
+}
+
+fn with_dialog<T>(hwnd: HWND, f: impl FnOnce(&mut UpdateDialog) -> T) -> Option<T> {
+    DIALOG.with(|d| {
+        let mut d = d.try_borrow_mut().ok()?;
+        d.as_mut().filter(|st| st.hwnd == hwnd).map(f)
+    })
+}
+
+unsafe extern "system" fn dialog_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => {
+            let (x, y) = client_point(hwnd, lp);
+            let mut p = POINT { x, y };
+            let _ = ScreenToClient(hwnd, &mut p);
+            let inside = with_dialog(hwnd, |st| {
+                let (x, y) = st.logical_point(p.x, p.y);
+                in_rounded_rect(st.layout.card(), RADIUS, x, y)
+            });
+            if inside == Some(false) {
+                return LRESULT(HTTRANSPARENT as isize);
+            }
+            return LRESULT(HTCLIENT as isize);
+        }
+        WM_MOUSEMOVE | WM_MOUSELEAVE => {
+            with_dialog(hwnd, |st| {
+                if st.closing.is_some() {
+                    return;
+                }
+                let (x, y) = client_point(hwnd, lp);
+                let hit = if msg == WM_MOUSEMOVE { st.hit(x, y) } else { None };
+                st.dirty |= st.hover != hit;
+                st.hover = hit;
+                if msg == WM_MOUSELEAVE {
+                    st.tracking = false;
+                } else if !st.tracking {
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0,
+                    };
+                    st.tracking = TrackMouseEvent(&mut track).is_ok();
+                }
+            });
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            let (x, y) = client_point(hwnd, lp);
+            let pressed = with_dialog(hwnd, |st| {
+                if st.closing.is_some() {
+                    return None;
+                }
+                let i = st.hit(x, y)?;
+                st.focus = i;
+                st.keyboard_focus = false;
+                st.pressed = Some(i);
+                st.hover = Some(i);
+                st.dirty = true;
+                Some(i)
+            }).flatten();
+            if pressed.is_some() {
+                SetCapture(hwnd);
+            }
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = client_point(hwnd, lp);
+            let button = with_dialog(hwnd, |st| {
+                let hit = st.hit(x, y);
+                st.dirty |= st.pressed.is_some() || st.hover != hit;
+                st.hover = hit;
+                st.pressed.take().filter(|&i| hit == Some(i))
+            })
+            .flatten();
+            if let Some(i) = button {
+                begin_dialog_close(hwnd, i == 1);
+            } else if GetCapture() == hwnd {
+                let _ = ReleaseCapture();
+            }
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            with_dialog(hwnd, |st| st.dirty |= st.pressed.take().is_some());
+            if msg == WM_CANCELMODE && GetCapture() == hwnd {
+                let _ = ReleaseCapture();
+            }
+        }
+        WM_KEYDOWN => match VIRTUAL_KEY(wp.0 as u16) {
+            VK_ESCAPE => begin_dialog_close(hwnd, false),
+            VK_RETURN | VK_SPACE => {
+                if lp.0 & (1 << 30) == 0 {
+                    let confirmed = with_dialog(hwnd, |st| {
+                        if wp.0 as u16 == VK_RETURN.0 { st.request.confirm } else { st.focus == 1 }
+                    });
+                    if let Some(confirmed) = confirmed {
+                        begin_dialog_close(hwnd, confirmed);
+                    }
+                }
+            }
+            VK_TAB | VK_LEFT | VK_RIGHT => {
+                with_dialog(hwnd, |st| {
+                    st.focus = (st.focus + 1) % st.button_count();
+                    st.keyboard_focus = true;
+                    st.dirty = true;
+                });
+            }
+            _ => return DefWindowProcW(hwnd, msg, wp, lp),
+        },
+        WM_CLOSE => begin_dialog_close(hwnd, false),
+        WM_NCDESTROY => {
+            DIALOG.with(|d| {
+                if let Ok(mut d) = d.try_borrow_mut() {
+                    d.take_if(|st| st.hwnd == hwnd);
+                }
+            });
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            let _ = EndPaint(hwnd, &ps);
+            with_dialog(hwnd, |st| st.dirty = true);
+        }
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    LRESULT(0)
 }

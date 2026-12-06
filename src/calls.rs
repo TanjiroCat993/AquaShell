@@ -41,7 +41,10 @@ const GRACE: Duration = Duration::from_secs(8);
 const POLL: Duration = Duration::from_secs(2);
 const DISCORD_POLL: Duration = Duration::from_millis(500);
 const DISCORD_IDLE_POLL: Duration = Duration::from_secs(1);
+const DISCORD_PANEL_RECHECK: Duration = Duration::from_secs(2);
 const DISCORD_END_GRACE: Duration = Duration::from_secs(1);
+const DISCORD_ACTION_WAIT: Duration = Duration::from_millis(450);
+const DISCORD_LINKED_MIC_WAIT: Duration = Duration::from_millis(150);
 /// Сколько пытаться вернуть выключенный нами звук, если сессий программы сейчас нет
 /// (Discord закрыли или он переподключает устройство): Windows помнит выключенный звук.
 const OURS_KEEP: Duration = Duration::from_secs(600);
@@ -55,7 +58,7 @@ pub struct CallInfo {
     /// полный путь к exe (запасной способ вывести программу вперёд)
     pub path: String,
     pub since: Instant,
-    pub mic_muted: bool,
+    pub mic_muted: Option<bool>,
     pub out_muted: bool,
     /// У процесса есть сессии вывода, которые можно заглушить из чёлки.
     pub has_out: bool,
@@ -67,12 +70,13 @@ impl CallInfo {
         is_discord_exe(&self.exe)
     }
 
-    pub fn effective_mic_muted(&self) -> bool {
-        self.mic_muted || self.discord.deafened
+    pub fn effective_mic_muted(&self) -> Option<bool> {
+        if self.discord.deafened { Some(true) } else { self.mic_muted }
     }
 
     pub fn can_toggle_out(&self) -> bool {
-        self.discord.can_toggle_out || (!self.discord.deafened && self.has_out)
+        self.discord.can_toggle_out
+            || (!self.discord.deafened && self.has_out && (!self.is_discord() || self.out_muted))
     }
 
     pub fn can_use_discord(&self, action: DiscordAction, hotkey: Option<Hotkey>) -> bool {
@@ -300,8 +304,9 @@ pub fn decide(prev: Track, capture_active: bool, capture_exists: bool, render_ac
     Track { on: false, since: None, last_capture: prev.last_capture }
 }
 
-const MIC_OFF: &[&str] = &["Mute", "Mute Microphone", "Выключить микрофон", "Отключить микрофон"];
-const MIC_ON: &[&str] = &["Unmute", "Unmute Microphone", "Включить микрофон"];
+const MIC_OFF: &[&str] = &["Mute", "Mute Microphone", "Turn Off Microphone", "Выключить микрофон", "Отключить микрофон"];
+const MIC_ON: &[&str] = &["Unmute", "Unmute Microphone", "Turn On Microphone", "Включить микрофон"];
+const MIC_STATE: &[&str] = &["Microphone", "Микрофон"];
 const OUT_OFF: &[&str] = &["Deafen", "Выключить звук", "Отключить звук", "Не слышать"];
 const OUT_ON: &[&str] = &["Undeafen", "Включить звук", "Слышать"];
 const LEAVE: &[&str] = &[
@@ -315,6 +320,10 @@ fn named(name: &str, names: &[&str]) -> bool {
     names.iter().any(|candidate| name == candidate.to_lowercase())
 }
 
+fn mic_button_name(name: &str) -> bool {
+    named(name, MIC_OFF) || named(name, MIC_ON) || named(name, MIC_STATE)
+}
+
 struct DiscordUia {
     client: IUIAutomation2,
     buttons: IUIAutomationCondition,
@@ -326,7 +335,7 @@ impl DiscordUia {
             let client = CoCreateInstance::<_, IUIAutomation2>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
             client.SetConnectionTimeout(250)?;
             client.SetTransactionTimeout(350)?;
-            let names = Self::name_condition(&client, &[MIC_OFF, MIC_ON, OUT_OFF, OUT_ON, LEAVE])?;
+            let names = Self::name_condition(&client, &[MIC_OFF, MIC_ON, MIC_STATE, OUT_OFF, OUT_ON, LEAVE])?;
             let control_type = |id: UIA_CONTROLTYPE_ID| {
                 let v = uia_variant(VT_I4, VARIANT_0_0_0 { lVal: id.0 });
                 client.CreatePropertyCondition(UIA_ControlTypePropertyId, &v)
@@ -379,7 +388,7 @@ impl UiaButton {
     }
 
     fn name(&self) -> Option<String> {
-        if !unsafe { IsWindowVisible(self.hwnd).as_bool() } {
+        if !unsafe { discord_window_available(self.hwnd) } {
             return None;
         }
         unsafe { self.element.CurrentName() }.ok().map(|name| String::from_utf16_lossy(&name))
@@ -389,21 +398,28 @@ impl UiaButton {
         (self.invoke.is_some() || self.toggle.is_some()) && unsafe { self.element.CurrentIsEnabled() }.is_ok_and(|b| b.as_bool())
     }
 
-    fn muted(&self, off: &[&str], on: &[&str]) -> Option<bool> {
+    fn muted(&self, off: &[&str], on: &[&str], state: &[&str]) -> Option<bool> {
         let name = self.name()?;
         if named(&name, on) {
             return Some(true);
         }
-        if !named(&name, off) {
+        let has_action_name = named(&name, off);
+        if !has_action_name && !named(&name, state) {
             return None;
         }
-        // Некоторые версии Electron сохраняют имя Mute/Deafen и меняют только checked/pressed.
-        let state = self.toggle.as_ref().and_then(|p| unsafe { p.CurrentToggleState() }.ok());
-        match state {
-            Some(ToggleState_On) => Some(true),
-            Some(ToggleState_Off) => Some(false),
-            _ => unsafe { self.element.CurrentAriaProperties() }.ok().and_then(|p| aria_muted(&String::from_utf16_lossy(&p))).or(Some(false)),
+        // Electron может сохранять имя кнопки при смене aria-pressed или aria-checked.
+        let properties = unsafe { self.element.CurrentAriaProperties() }.ok();
+        if let Some(muted) = properties.as_ref().and_then(|p| aria_muted(&String::from_utf16_lossy(p))) {
+            return Some(muted);
         }
+        if let Some(toggle) = &self.toggle {
+            return match unsafe { toggle.CurrentToggleState() } {
+                Ok(ToggleState_On) => Some(true),
+                Ok(ToggleState_Off) => Some(false),
+                _ => None,
+            };
+        }
+        (has_action_name && properties.is_some()).then_some(false)
     }
 
     fn press(&self) -> windows::core::Result<()> {
@@ -418,14 +434,20 @@ impl UiaButton {
 }
 
 fn aria_muted(properties: &str) -> Option<bool> {
-    properties.split(';').find_map(|prop| {
-        let (key, value) = prop.split_once('=')?;
-        match (key.trim(), value.trim()) {
-            ("checked" | "pressed" | "aria-checked" | "aria-pressed", "true") => Some(true),
-            ("checked" | "pressed" | "aria-checked" | "aria-pressed", "false") => Some(false),
-            _ => None,
+    let mut checked = None;
+    for (key, value) in properties.split(';').filter_map(|p| p.split_once('=')) {
+        let value = match value.trim() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => continue,
+        };
+        match key.trim() {
+            "pressed" | "aria-pressed" => return value,
+            "checked" | "aria-checked" => checked = value,
+            _ => {}
         }
-    })
+    }
+    checked
 }
 
 #[derive(Default)]
@@ -455,9 +477,54 @@ impl DiscordControls {
         }
     }
 
-    fn refresh(&mut self, uia: &DiscordUia, windows: Vec<HWND>, now: Instant) -> DiscordReading {
-        let mut mic = self.mic.as_ref().and_then(|b| b.muted(MIC_OFF, MIC_ON));
-        let mut out = self.out.as_ref().and_then(|b| b.muted(OUT_OFF, OUT_ON));
+    fn mute_state(&self, action: DiscordAction) -> Option<bool> {
+        let button = self.button(action)?;
+        match action {
+            DiscordAction::Mic => button.muted(MIC_OFF, MIC_ON, MIC_STATE),
+            DiscordAction::Out => button.muted(OUT_OFF, OUT_ON, &[]),
+            DiscordAction::Leave => None,
+        }
+    }
+
+    fn current_mute_state(&mut self, uia: &DiscordUia, hwnd: HWND, action: DiscordAction) -> Option<bool> {
+        self.mute_state(action).or_else(|| {
+            self.refresh(uia, &[hwnd], Instant::now());
+            self.mute_state(action)
+        })
+    }
+
+    fn wait_for_mute(&mut self, uia: &DiscordUia, hwnd: HWND, action: DiscordAction, want: bool, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        loop {
+            if self.current_mute_state(uia, hwnd, action) == Some(want) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    fn set_muted(&mut self, uia: &DiscordUia, hwnd: HWND, action: DiscordAction, want: bool, hotkey: Option<Hotkey>) -> bool {
+        let Some(muted) = self.current_mute_state(uia, hwnd, action) else { return false };
+        if muted == want {
+            return true;
+        }
+        if !hotkey.is_some_and(|key| key.send()) {
+            let Some(button) = self.button(action).filter(|button| button.enabled()) else { return false };
+            if let Err(err) = button.press() {
+                self.next_scan = None;
+                crate::log(&format!("Discord: не удалось выполнить действие UI Automation: {err}"));
+                return false;
+            }
+        }
+        self.wait_for_mute(uia, hwnd, action, want, DISCORD_ACTION_WAIT)
+    }
+
+    fn refresh(&mut self, uia: &DiscordUia, windows: &[HWND], now: Instant) -> DiscordReading {
+        let mut mic = self.mute_state(DiscordAction::Mic);
+        let mut out = self.mute_state(DiscordAction::Out);
         let had_voice_button = self.leave.is_some();
         let mut has_voice = self.leave.as_ref().is_some_and(|button| {
             button.name().is_some_and(|name| named(&name, LEAVE))
@@ -465,46 +532,56 @@ impl DiscordControls {
         });
         let mut voice = if has_voice { Some(true) } else { self.voice.filter(|v| !*v) };
         let stale = (mic.is_none() && self.mic.is_some()) || (out.is_none() && self.out.is_some()) || (had_voice_button && !has_voice);
-        let missing = mic.is_none() || out.is_none() || !has_voice;
-        if stale || (missing && self.next_scan.is_none_or(|next| now >= next)) {
+        if stale || self.next_scan.is_none_or(|next| now >= next) {
             self.mic = None;
             self.out = None;
             self.leave = None;
             let mut panel_visible = false;
+            let mut best_panel = None;
             let mut voice_window_checked = self.voice_window.is_some_and(|hwnd| !unsafe { IsWindow(Some(hwnd)).as_bool() });
-            for hwnd in windows {
+            for &hwnd in windows {
                 let Ok(elements) = uia.find(hwnd, &uia.buttons) else { continue };
                 let visible = !unsafe { IsIconic(hwnd).as_bool() };
                 let mut complete = true;
-                let mut panel = (None, None);
+                let mut mic_button: Option<(bool, IUIAutomationElement)> = None;
+                let mut out_button: Option<(bool, IUIAutomationElement)> = None;
+                let mut leave = None;
                 for element in elements {
                     let Ok(name) = (unsafe { element.CurrentName() }) else {
                         complete = false;
                         continue;
                     };
-                    if visible && uia_offscreen(&element) {
-                        continue;
-                    }
+                    let onscreen = visible && !uia_offscreen(&element);
                     let name = String::from_utf16_lossy(&name);
-                    if named(&name, MIC_OFF) || named(&name, MIC_ON) {
-                        panel.0.get_or_insert(element);
+                    if mic_button_name(&name) {
+                        if mic_button.as_ref().is_none_or(|(shown, _)| onscreen && !*shown) {
+                            mic_button = Some((onscreen, element));
+                        }
                     } else if named(&name, OUT_OFF) || named(&name, OUT_ON) {
-                        panel.1.get_or_insert(element);
-                    } else if self.leave.is_none() && named(&name, LEAVE) {
-                        self.leave = Some(UiaButton::new(hwnd, element));
+                        if out_button.as_ref().is_none_or(|(shown, _)| onscreen && !*shown) {
+                            out_button = Some((onscreen, element));
+                        }
+                    } else if (onscreen || !visible) && named(&name, LEAVE) {
+                        leave.get_or_insert(element);
                     }
                 }
                 voice_window_checked |= complete && visible && self.voice_window == Some(hwnd);
-                if let (Some(mic), Some(out)) = panel {
-                    panel_visible |= visible;
-                    if self.mic.is_none() {
-                        self.mic = Some(UiaButton::new(hwnd, mic));
-                        self.out = Some(UiaButton::new(hwnd, out));
-                    }
+                let mic_visible = mic_button.as_ref().is_some_and(|(shown, _)| *shown);
+                let out_visible = out_button.as_ref().is_some_and(|(shown, _)| *shown);
+                panel_visible |= mic_visible && out_visible;
+                // При наличии нескольких окон сначала берём панель с действующим звонком.
+                let rank = (mic_button.is_some(), leave.is_some(), mic_visible, out_visible, out_button.is_some());
+                if (mic_button.is_some() || out_button.is_some()) && best_panel.is_none_or(|best| rank > best) {
+                    best_panel = Some(rank);
+                    self.mic = mic_button.map(|(_, e)| UiaButton::new(hwnd, e));
+                    self.out = out_button.map(|(_, e)| UiaButton::new(hwnd, e));
+                }
+                if let Some(element) = leave {
+                    self.leave.get_or_insert_with(|| UiaButton::new(hwnd, element));
                 }
             }
-            mic = self.mic.as_ref().and_then(|b| b.muted(MIC_OFF, MIC_ON));
-            out = self.out.as_ref().and_then(|b| b.muted(OUT_OFF, OUT_ON));
+            mic = self.mute_state(DiscordAction::Mic);
+            out = self.mute_state(DiscordAction::Out);
             has_voice = self.leave.is_some();
             if let Some(button) = &self.leave {
                 self.voice_window = Some(button.hwnd);
@@ -517,7 +594,13 @@ impl DiscordControls {
                 None
             };
             self.voice = voice;
-            self.next_scan = Some(now + if self.voice_window.is_some() { DISCORD_POLL } else { DISCORD_IDLE_POLL });
+            self.next_scan = Some(now + if has_voice && mic.is_some() && out.is_some() {
+                DISCORD_PANEL_RECHECK
+            } else if self.voice_window.is_some() {
+                DISCORD_POLL
+            } else {
+                DISCORD_IDLE_POLL
+            });
         }
         DiscordReading {
             mic,
@@ -541,7 +624,7 @@ fn uia_offscreen(element: &IUIAutomationElement) -> bool {
 struct DiscordCall {
     track: Track,
     controls: DiscordControls,
-    mic_muted: bool,
+    mic_muted: Option<bool>,
     deafened: bool,
     capture_missing: Option<Instant>,
     voice_missing: Option<Instant>,
@@ -550,7 +633,7 @@ struct DiscordCall {
 
 impl DiscordCall {
     fn update(&mut self, capture_active: bool, capture_exists: bool, reading: &DiscordReading, now: Instant) -> Track {
-        self.mic_muted = reading.mic.unwrap_or(self.mic_muted);
+        self.mic_muted = reading.mic.or(self.mic_muted);
         self.deafened = reading.out.unwrap_or(self.deafened);
         if self.ended_in_uia {
             if capture_active && reading.voice != Some(true) {
@@ -564,13 +647,13 @@ impl DiscordCall {
             }
             return self.track;
         }
-        let muted = self.mic_muted || self.deafened;
+        let muted = self.mic_muted == Some(true) || self.deafened;
         let capture_lost = reading.voice != Some(true) && !capture_active && !(capture_exists && muted);
         let voice_ended = confirmed_loss(&mut self.voice_missing, reading.voice == Some(false), now);
         if confirmed_loss(&mut self.capture_missing, capture_lost, now) || voice_ended {
             self.ended_in_uia = voice_ended && capture_active;
             self.track = Track::default();
-            self.mic_muted = false;
+            self.mic_muted = None;
             self.deafened = false;
             self.capture_missing = None;
             self.voice_missing = None;
@@ -587,8 +670,12 @@ fn confirmed_loss(since: &mut Option<Instant>, missing: bool, now: Instant) -> b
     now.duration_since(*since.get_or_insert(now)) >= DISCORD_END_GRACE
 }
 
+unsafe fn discord_window_available(hwnd: HWND) -> bool {
+    unsafe { IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() }
+}
+
 unsafe extern "system" fn chromium_window(hwnd: HWND, param: LPARAM) -> windows::core::BOOL {
-    if unsafe { IsWindowVisible(hwnd).as_bool() } {
+    if unsafe { discord_window_available(hwnd) } {
         let mut class = [0; 64];
         let len = unsafe { GetClassNameW(hwnd, &mut class) };
         if len > 0 && String::from_utf16_lossy(&class[..len as usize]).starts_with("Chrome_WidgetWin_") {
@@ -627,7 +714,7 @@ impl Watch {
             self.uia_retry = Some(now + Duration::from_secs(10));
         }
         let Some(uia) = &self.uia else { return DiscordReading::default() };
-        call.controls.refresh(uia, windows, now)
+        call.controls.refresh(uia, &windows, now)
     }
 
     fn exe_of(names: &mut HashMap<u32, (String, String)>, pid: u32) -> (String, String) {
@@ -725,7 +812,7 @@ impl Watch {
                 } else {
                     self.tracks.insert(exe.to_string(), track);
                 }
-                (track, DiscordStatus::default(), false)
+                (track, DiscordStatus::default(), None)
             };
             if !t.on || best.is_some() {
                 continue;
@@ -741,7 +828,7 @@ impl Watch {
                     .or_else(|| self.cur.as_ref().filter(|c| c.exe == exe).map(|c| c.path.clone()))
                     .unwrap_or_default(),
                 since: t.since.unwrap_or(now),
-                mic_muted: if is_discord_exe(exe) { discord_mic } else { all_muted(&caps) },
+                mic_muted: if is_discord_exe(exe) { discord_mic } else { Some(all_muted(&caps)) },
                 out_muted: discord.deafened || all_muted(&outs),
                 has_out: !outs.is_empty(),
                 discord,
@@ -819,20 +906,15 @@ impl Watch {
     fn discord_action(&mut self, exe: &str, since: Instant, action: DiscordAction, hotkey: Option<Hotkey>) {
         let current = self.cur.as_ref().filter(|c| c.exe == exe && c.since == since && c.can_use_discord(action, hotkey));
         let Some(cur) = current else { return };
-        // Сначала вернуть вывод Windows, если он был заглушён отдельно от Discord.
-        if action == DiscordAction::Out && cur.out_muted && !cur.discord.deafened {
-            self.toggle_session(since, false);
+        if action == DiscordAction::Out {
+            self.discord_output(cur.clone(), hotkey);
             return;
         }
         let Some(call) = self.discord.get_mut(cur.exe.as_str()) else { return };
-        if action == DiscordAction::Out && hotkey.is_some_and(|key| key.send()) {
-            call.deafened = !call.deafened;
-            return;
-        }
         let button = call.controls.button(action).filter(|button| button.name().is_some_and(|name| match action {
-            DiscordAction::Mic => named(&name, MIC_OFF) || named(&name, MIC_ON),
-            DiscordAction::Out => named(&name, OUT_OFF) || named(&name, OUT_ON),
+            DiscordAction::Mic => mic_button_name(&name),
             DiscordAction::Leave => named(&name, LEAVE),
+            DiscordAction::Out => false,
         }) && button.enabled());
         if let Some(button) = button {
             match button.press() {
@@ -844,13 +926,36 @@ impl Watch {
                 }
             }
         }
-        match action {
-            DiscordAction::Out => self.toggle_session(since, false),
-            DiscordAction::Mic | DiscordAction::Leave => {
-                if hotkey.is_some_and(|key| key.send()) && action == DiscordAction::Mic {
-                    call.mic_muted = !call.mic_muted;
-                }
-            }
+        if hotkey.is_some_and(|key| key.send()) && action == DiscordAction::Mic {
+            call.mic_muted = None;
+        }
+    }
+
+    fn discord_output(&mut self, cur: CallInfo, hotkey: Option<Hotkey>) {
+        let Some(call) = self.discord.get_mut(cur.exe.as_str()) else { return };
+        let panel = self.uia.as_ref().zip(call.controls.out.as_ref().map(|button| button.hwnd));
+        let deafened = panel.and_then(|(uia, hwnd)| call.controls.current_mute_state(uia, hwnd, DiscordAction::Out));
+        // Вывод, заглушённый отдельно в Windows, можно вернуть независимо от голосовой панели.
+        if cur.out_muted && !cur.discord.deafened && deafened != Some(true) {
+            self.toggle_session(cur.since, false);
+            return;
+        }
+        let (Some((uia, hwnd)), Some(deafened)) = (panel, deafened) else {
+            crate::log("Discord: не удалось прочитать состояние звука голосовой панели");
+            return;
+        };
+        let mic_hotkey = discord_hotkey(DiscordAction::Mic);
+        let (out_key, mic_key) = if hotkey == mic_hotkey { (None, None) } else { (hotkey, mic_hotkey) };
+        let want = !deafened;
+        if !call.controls.set_muted(uia, hwnd, DiscordAction::Out, want, out_key) {
+            crate::log("Discord: голосовая панель не подтвердила изменение звука");
+            return;
+        }
+        // Даём голосовой панели показать изменение микрофона, которое Discord сделал сам.
+        if !call.controls.wait_for_mute(uia, hwnd, DiscordAction::Mic, want, DISCORD_LINKED_MIC_WAIT)
+            && !call.controls.set_muted(uia, hwnd, DiscordAction::Mic, want, mic_key)
+        {
+            crate::log("Discord: голосовая панель не подтвердила состояние микрофона");
         }
     }
 
@@ -860,7 +965,7 @@ impl Watch {
         if mic && cur.is_discord() {
             return;
         }
-        let want = !(if mic { cur.mic_muted } else { cur.out_muted });
+        let want = !(if mic { cur.mic_muted == Some(true) } else { cur.out_muted });
         let ss = self.sessions();
         let mut n = 0;
         for s in ss.iter().filter(|s| s.exe == cur.exe && s.capture == mic) {
@@ -1063,7 +1168,7 @@ impl Hotkey {
         self.text(false)
     }
 
-    /// Нажать сочетание (SendInput). Глобальные сочетания Discord срабатывают и без фокуса.
+    /// Отправить сочетание через SendInput. Возвращает true, если дошло нажатие основной клавиши.
     pub fn send(&self) -> bool {
         // Клик обычно приходит без удерживаемых клавиш. Не меняем состояние физически нажатых.
         let pressed = |vk: VIRTUAL_KEY| unsafe { GetAsyncKeyState(vk.0 as i32) } < 0;
@@ -1101,7 +1206,8 @@ impl Hotkey {
             }
             crate::log(&format!("Discord: SendInput принял {sent} из {} событий", seq.len()));
         }
-        sent == seq.len()
+        // После принятия основной клавиши Discord уже мог выполнить действие.
+        sent >= keys.len()
     }
 }
 

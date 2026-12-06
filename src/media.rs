@@ -71,6 +71,11 @@ pub struct MediaState {
 }
 
 impl MediaState {
+    pub fn display_title(&self) -> &str {
+        let title = self.title.trim();
+        if title.is_empty() { "Название трека недоступно" } else { title }
+    }
+
     pub fn position_now(&self) -> f64 {
         let mut p = self.position;
         if self.playing {

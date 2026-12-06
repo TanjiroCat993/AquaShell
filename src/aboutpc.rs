@@ -22,8 +22,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::anim::Spring;
-use crate::dockglass::{Backdrop, DockGlass, DockParams, WM_APP_BACKDROP};
+use crate::dockglass::{DockParams, WM_APP_BACKDROP};
 use crate::gfx::{color, rect, Gfx};
+use crate::settings::{GlassAppearance, GlassStyle, WindowGlass};
 
 const CLASS: PCWSTR = w!("AquaShellAbout");
 /// сведения о ПК собраны (фоновый поток)
@@ -343,8 +344,7 @@ struct Fonts {
 
 struct Res {
     g: Gfx,
-    glass: Option<DockGlass>,
-    backdrop: Option<Backdrop>,
+    glass: WindowGlass,
     brush: ID2D1SolidColorBrush,
     fonts: Fonts,
     shape: Option<ID2D1PathGeometry1>,
@@ -375,7 +375,7 @@ struct St {
     need_frame: bool,
     backdrop_fresh: bool,
     backdrop_pending: bool,
-    visible_mode: bool,
+    appearance: GlassAppearance,
     in_move: bool,
     last_pos: (i32, i32),
     last_frame: Instant,
@@ -387,6 +387,7 @@ struct Post {
     destroy: bool,
     start_backdrop: bool,
     restart_backdrop: bool,
+    stop_backdrop: bool,
     open_more: bool,
 }
 
@@ -462,22 +463,10 @@ fn screen_rect() -> (f32, f32, f32, f32) {
 }
 
 impl Res {
-    fn new(hwnd: HWND, s: f32, mon: RECT, from_screen: bool) -> Result<Res> {
+    fn new(hwnd: HWND, s: f32) -> Result<Res> {
         let (w, h) = win_size(s);
         let g = Gfx::new(hwnd, w as u32, h as u32)?;
-        let glass = match DockGlass::new(&g) {
-            Ok(gl) => Some(gl),
-            Err(e) => {
-                crate::log(&format!("об этом ПК: стекло недоступно: {e}"));
-                None
-            }
-        };
-        if let Some(gl) = &glass {
-            let wr = window_rect(hwnd);
-            if !(from_screen && gl.backdrop_from_screen(&g, wr.left, wr.top)) {
-                gl.backdrop_from_wallpaper(&g, mon, wr);
-            }
-        }
+        let glass = WindowGlass::new(&g, "об этом ПК");
         let d = &g.d2d;
         let dw = &g.dwrite;
         let text = w!("Segoe UI Variable Text");
@@ -513,7 +502,7 @@ impl Res {
                 Some(geo)
             })
         };
-        Ok(Res { g, glass, backdrop: None, brush, fonts, shape, rim, bezel, screen, glow_a, glow_b, stand, neck })
+        Ok(Res { g, glass, brush, fonts, shape, rim, bezel, screen, glow_a, glow_b, stand, neck })
     }
 }
 
@@ -609,6 +598,7 @@ impl St {
             self.backdrop_pending = false;
             post.start_backdrop = true;
         }
+        post.stop_backdrop = !self.appearance.live() && self.res.as_ref().is_some_and(|r| r.glass.capturing());
         self.pull_backdrop();
         self.need_frame = false;
         self.backdrop_fresh = false;
@@ -618,18 +608,14 @@ impl St {
     }
 
     fn pull_backdrop(&mut self) {
+        let Some(res) = self.res.as_mut() else { return };
         let wr = window_rect(self.hwnd);
         let moved = (wr.left, wr.top) != self.last_pos;
         self.last_pos = (wr.left, wr.top);
-        let Some(res) = self.res.as_mut() else { return };
-        let Some(gl) = res.glass.as_ref() else { return };
-        if let Some(b) = res.backdrop.as_mut() {
-            if self.backdrop_fresh || moved {
-                b.pull(&res.g, gl, wr.left, wr.top);
-            }
-        } else if moved && (self.visible_mode || !self.backdrop_pending) && self.op.settled() {
-            // без захвата (режим «видно на скриншотах» или захват не запустился): обои под новым местом
-            gl.backdrop_from_wallpaper(&res.g, self.mon, wr);
+        if self.appearance.live() && (self.backdrop_fresh || moved) {
+            res.glass.pull(&res.g, wr);
+        } else if self.appearance.wallpaper() && moved {
+            res.glass.pull_wallpaper(&res.g, self.hwnd, wr);
         }
     }
 
@@ -644,21 +630,20 @@ impl St {
         let panel = mp.r(0.0, 0.0, PW, PH);
         let (cx, cy) = ((panel.left + panel.right) / 2.0, (panel.top + panel.bottom) / 2.0);
         g.clear();
-        if op > 0.003 {
-            if let Some(gl) = &res.glass {
-                let p = DockParams {
-                    view_size: [g.w as f32, g.h as f32],
-                    panel_center: [cx, cy],
-                    panel_half: [(panel.right - panel.left) / 2.0 * k, (panel.bottom - panel.top) / 2.0 * k],
-                    radius: RADIUS * s * k,
-                    liquid: 0.15,
-                    dpi: s,
-                    mouse: [-1.0, -1.0],
-                    opacity: op,
-                    ..Default::default()
-                };
-                gl.draw(g, &p);
-            }
+        let use_glass = self.appearance.style != GlassStyle::Plain && res.glass.available();
+        if use_glass && op > 0.003 {
+            let p = DockParams {
+                view_size: [g.w as f32, g.h as f32],
+                panel_center: [cx, cy],
+                panel_half: [(panel.right - panel.left) / 2.0 * k, (panel.bottom - panel.top) / 2.0 * k],
+                radius: RADIUS * s * k,
+                liquid: 1.0,
+                dpi: s,
+                mouse: [-1.0, -1.0],
+                opacity: op,
+                ..Default::default()
+            };
+            res.glass.draw(g, &p, self.appearance.style);
         }
         let d = &g.d2d;
         let r = unsafe {
@@ -679,7 +664,7 @@ impl St {
                     };
                     d.PushLayer(&lp, None);
                 }
-                self.draw_body(res, mp);
+                self.draw_body(res, mp, use_glass);
                 if layered {
                     d.PopLayer();
                 }
@@ -696,7 +681,7 @@ impl St {
         true
     }
 
-    fn draw_body(&self, res: &Res, mp: Map) {
+    fn draw_body(&self, res: &Res, mp: Map, use_glass: bool) {
         let s = self.s;
         let d = &res.g.d2d;
         let b = &res.brush;
@@ -713,18 +698,20 @@ impl St {
             }
         };
         unsafe {
-            // подложка: затемнение поверх стекла (форма та же, что у шейдера) или тёмная панель с тенью
-            if res.glass.is_none() {
+            // Подложка с тенью для режима без стекла.
+            if !use_glass {
                 for i in (1..=8).rev() {
                     let e = i as f32 * 2.4 * s;
                     fill(color(0.0, 0.0, 0.0, 0.035), rect(panel.left - e, panel.top - e + 4.0 * s, panel.right + e, panel.bottom + e + 4.0 * s), RADIUS * s + e);
                 }
-            }
-            let tint = if res.glass.is_some() { color(0.03, 0.04, 0.07, 0.52) } else { color(0.10, 0.10, 0.12, 0.98) };
-            b.SetColor(&tint);
-            match &res.shape {
-                Some(geo) => d.FillGeometry(geo, b, None),
-                None => fill(tint, panel, RADIUS * s),
+                let tint = color(0.11, 0.11, 0.12, 0.96);
+                match &res.shape {
+                    Some(geo) => {
+                        b.SetColor(&tint);
+                        d.FillGeometry(geo, b, None);
+                    }
+                    None => fill(tint, panel, RADIUS * s),
+                }
             }
 
             // кнопки окна: красная закрывает, остальные неактивны (как в About This Mac)
@@ -783,10 +770,11 @@ impl St {
             text("Подробнее…", &res.fonts.button, brc, color(1.0, 1.0, 1.0, 0.95));
             text("AquaShell для Windows", &res.fonts.small, mp.r(20.0, PH - 38.0, PW - 20.0, PH - 20.0), color(1.0, 1.0, 1.0, 0.36));
 
-            // тонкий ободок
-            b.SetColor(&color(1.0, 1.0, 1.0, 0.12));
-            if let Some(geo) = &res.rim {
-                d.DrawGeometry(geo, b, 1.0, None);
+            if !use_glass {
+                b.SetColor(&color(1.0, 1.0, 1.0, 0.12));
+                if let Some(geo) = &res.rim {
+                    d.DrawGeometry(geo, b, 1.0, None);
+                }
             }
         }
     }
@@ -960,8 +948,8 @@ impl St {
                     self.backdrop_pending = false;
                     post.start_backdrop = true;
                 }
-                if let Some(b) = self.res.as_ref().and_then(|r| r.backdrop.as_ref()) {
-                    b.set_fps(DRAG_FPS);
+                if let Some(res) = &self.res {
+                    res.glass.set_fps(DRAG_FPS);
                 }
                 unsafe {
                     SetTimer(Some(self.hwnd), T_DRAG, 15, None);
@@ -973,17 +961,15 @@ impl St {
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), T_DRAG);
                 }
-                if let Some(b) = self.res.as_ref().and_then(|r| r.backdrop.as_ref()) {
-                    b.set_fps(IDLE_FPS);
+                if let Some(res) = &self.res {
+                    res.glass.set_fps(IDLE_FPS);
                 }
                 let hm = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
                 if hm != self.hmon {
                     // другой монитор: захват фона нужен с него (масштаб окна оставляем прежним)
                     self.hmon = hm;
                     self.mon = monitor_info(hm).0;
-                    if self.res.as_ref().map(|r| r.backdrop.is_some()).unwrap_or(false) {
-                        post.restart_backdrop = true;
-                    }
+                    post.restart_backdrop = self.appearance.live();
                 }
                 self.backdrop_fresh = true;
                 self.need_frame = true;
@@ -999,6 +985,14 @@ impl St {
             WM_MOVE => {
                 self.backdrop_fresh = true;
                 self.need_frame = true;
+                None
+            }
+            WM_DISPLAYCHANGE => {
+                self.hmon = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
+                self.mon = monitor_info(self.hmon).0;
+                self.last_pos = (i32::MIN, i32::MIN);
+                self.need_frame = true;
+                post.restart_backdrop = self.appearance.live();
                 None
             }
             WM_APP_BACKDROP => {
@@ -1069,10 +1063,6 @@ fn register_class(hinst: HINSTANCE) -> bool {
     true
 }
 
-fn visible_mode() -> bool {
-    std::env::args().any(|a| a == "--visible") || crate::setting("dock_visible").as_deref() == Some("1")
-}
-
 /// Сведения в фоне; окно hwnd получит WM_ABOUT_INFO.
 fn spawn_gather(hwnd: HWND) {
     let h = hwnd.0 as isize;
@@ -1133,8 +1123,8 @@ fn open_inner() -> Result<()> {
         let hwnd = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP, CLASS, w!("Об этом ПК"), WS_POPUP | WS_SYSMENU, x, y, w, h, None, None, Some(hinst), None)?;
         let pref = DWMWCP_DONOTROUND;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as *const _, std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32);
-        let vis = visible_mode();
-        let res = match Res::new(hwnd, s, mon, true) {
+        let appearance = GlassAppearance::load("about");
+        let res = match Res::new(hwnd, s) {
             Ok(r) => r,
             Err(e) => {
                 let _ = DestroyWindow(hwnd);
@@ -1164,10 +1154,10 @@ fn open_inner() -> Result<()> {
             closing: false,
             need_frame: true,
             backdrop_fresh: false,
-            backdrop_pending: !vis,
-            visible_mode: vis,
+            backdrop_pending: appearance.live(),
+            appearance,
             in_move: false,
-            last_pos: (x, y),
+            last_pos: (i32::MIN, i32::MIN),
             last_frame: Instant::now(),
         };
         // первый кадр до показа: окно появляется уже нарисованным (первый шаг пружин)
@@ -1194,6 +1184,25 @@ fn open_inner() -> Result<()> {
 #[allow(dead_code)]
 pub fn is_open() -> bool {
     STATE.with(|c| c.try_borrow().map(|g| g.as_ref().map(|st| !st.closing).unwrap_or(false)).unwrap_or(true))
+}
+
+pub(crate) fn reload_appearance() {
+    STATE.with(|cell| {
+        let Ok(mut state) = cell.try_borrow_mut() else { return };
+        let Some(st) = state.as_mut().filter(|st| !st.closing) else { return };
+        let appearance = GlassAppearance::load("about");
+        if appearance != st.appearance {
+            if st.appearance.source_changed(appearance) {
+                st.backdrop_pending = appearance.live();
+                st.last_pos = (i32::MIN, i32::MIN);
+                if let Some(res) = &mut st.res {
+                    res.glass.ready = false;
+                }
+            }
+            st.appearance = appearance;
+            st.need_frame = true;
+        }
+    });
 }
 
 /// Для общего цикла: нужны ли кадры.
@@ -1248,23 +1257,19 @@ fn kill_now() {
 fn start_backdrop(hwnd: HWND, restart: bool) {
     let taken = STATE.with(|c| {
         let mut g = c.try_borrow_mut().ok()?;
-        let st = g.as_mut().filter(|st| st.hwnd == hwnd)?;
+        let st = g.as_mut().filter(|st| st.hwnd == hwnd && st.appearance.live())?;
         let res = st.res.take()?;
         Some((res, st.hmon, st.mon, st.in_move))
     });
     let Some((mut res, hmon, mon, in_move)) = taken else { return };
     if restart {
-        if let Some(b) = res.backdrop.take() {
-            b.stop();
+        if let Some(capture) = res.glass.take_capture() {
+            capture.stop();
         }
     }
-    if res.glass.is_some() && res.backdrop.is_none() {
-        match Backdrop::start(&res.g, hmon, mon, hwnd) {
-            Ok(b) => {
-                b.set_fps(if in_move { DRAG_FPS } else { IDLE_FPS });
-                res.backdrop = Some(b);
-            }
-            Err(e) => crate::log(&format!("об этом ПК: захват фона не работает, при перемещении беру обои: {e}")),
+    if res.glass.available() && !res.glass.capturing() {
+        if let Err(e) = res.glass.start(&res.g, hmon, mon, hwnd, if in_move { DRAG_FPS } else { IDLE_FPS }) {
+            crate::log(&format!("об этом ПК: захват фона недоступен: {e}"));
         }
     }
     let mut res = Some(res);
@@ -1296,6 +1301,16 @@ fn apply(hwnd: HWND, post: Post) {
         if post.open_more {
             crate::winlist::launch("ms-settings:about", "");
         }
+        if post.stop_backdrop && !post.destroy {
+            let capture = STATE.with(|cell| {
+                let mut state = cell.try_borrow_mut().ok()?;
+                let st = state.as_mut().filter(|st| st.hwnd == hwnd)?;
+                st.res.as_mut()?.glass.take_capture()
+            });
+            if let Some(capture) = capture {
+                capture.stop();
+            }
+        }
         if (post.start_backdrop || post.restart_backdrop) && !post.destroy {
             start_backdrop(hwnd, post.restart_backdrop);
         }
@@ -1306,8 +1321,8 @@ fn apply(hwnd: HWND, post: Post) {
                 let _ = ReleaseCapture();
             }
             if let Some(mut s) = st {
-                if let Some(b) = s.res.as_mut().and_then(|r| r.backdrop.take()) {
-                    b.stop();
+                if let Some(capture) = s.res.as_mut().and_then(|r| r.glass.take_capture()) {
+                    capture.stop();
                 }
                 drop(s);
             }
@@ -1459,7 +1474,8 @@ mod tests {
             let (w, h) = win_size(s);
             let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP, CLASS, w!("about preview"), WS_POPUP, mon.left + 200, mon.top + 60, w, h, None, None, Some(hinst), None).expect("окно");
             assert!(!IsWindowVisible(hwnd).as_bool());
-            let res = Res::new(hwnd, s, mon, false).expect("графика");
+            let mut res = Res::new(hwnd, s).expect("графика");
+            res.glass.load_wallpaper(&res.g, mon, window_rect(hwnd));
             let mut st = St {
                 hwnd,
                 s,
@@ -1478,7 +1494,7 @@ mod tests {
                 need_frame: false,
                 backdrop_fresh: false,
                 backdrop_pending: false,
-                visible_mode: true,
+                appearance: GlassAppearance { style: GlassStyle::Liquid, windows_visible: true },
                 in_move: false,
                 last_pos: (0, 0),
                 last_frame: Instant::now(),

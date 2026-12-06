@@ -32,6 +32,7 @@ mod aboutpc;
 mod appactions;
 mod notify;
 mod trafficlights;
+mod updater;
 
 use std::io::Write;
 
@@ -206,6 +207,7 @@ fn main() -> Result<()> {
         trafficlights::start(hinst);
         menubar::start(hinst);
         notify::start(hinst);
+        updater::start();
         ccenter::prewarm();
 
         let mut msg = MSG::default();
