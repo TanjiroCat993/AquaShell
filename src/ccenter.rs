@@ -64,7 +64,7 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 /// запас окна вокруг панели (под пружину масштаба)
 pub(crate) const MARGIN: f32 = 6.0;
 pub(crate) const RADIUS: f32 = 14.0;
-pub(crate) const LIQUID: f32 = 0.72;
+pub(crate) const HOVER_RESPONSE: f32 = 0.15;
 /// кадров захвата фона в секунду, пока панель открыта
 pub(crate) const IDLE_FPS: u32 = 4;
 /// отступ панели от низа строки меню и от края монитора
@@ -99,19 +99,18 @@ const MAX_DISP: usize = 4;
 
 // Календарь
 const KW: f32 = 284.0;
-const K_MONTH_Y: (f32, f32) = (66.0, 92.0);
-const K_PREV: D2D_RECT_F = D2D_RECT_F { left: KW - 78.0, top: 64.0, right: KW - 47.0, bottom: 94.0 };
-const K_NEXT: D2D_RECT_F = D2D_RECT_F { left: KW - 45.0, top: 64.0, right: KW - 14.0, bottom: 94.0 };
-const K_HEAD_Y: f32 = 100.0;
+const K_TODAY: D2D_RECT_F = D2D_RECT_F { left: 12.0, top: 47.0, right: KW - 92.0, bottom: 75.0 };
+const K_PREV: D2D_RECT_F = D2D_RECT_F { left: KW - 78.0, top: 16.0, right: KW - 48.0, bottom: 46.0 };
+const K_NEXT: D2D_RECT_F = D2D_RECT_F { left: KW - 44.0, top: 16.0, right: KW - 14.0, bottom: 46.0 };
+const K_HEAD_Y: f32 = 81.0;
 const K_GRID_X: f32 = 16.0;
-const K_GRID_Y: f32 = 122.0;
+const K_GRID_Y: f32 = 105.0;
 const K_CELL_W: f32 = (KW - 32.0) / 7.0;
 const K_CELL_H: f32 = 32.0;
 const KH: f32 = K_GRID_Y + 6.0 * K_CELL_H + 10.0;
 
 const MONTHS_NOM: [&str; 12] = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"];
 const MONTHS_GEN: [&str; 12] = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
-const WEEKDAYS: [&str; 7] = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"];
 const WD_SHORT: [&str; 7] = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
 
 // значки Segoe Fluent Icons / MDL2
@@ -1476,7 +1475,7 @@ fn zones(kind: Kind, ndev: usize, lay: &CtrlLayout) -> Vec<(Hit, D2D_RECT_F)> {
             }
         }
         Kind::Calendar => {
-            z.push((Hit::Today, rect(10.0, 6.0, KW - 90.0, 60.0)));
+            z.push((Hit::Today, K_TODAY));
             z.push((Hit::MonthPrev, K_PREV));
             z.push((Hit::MonthNext, K_NEXT));
         }
@@ -1546,6 +1545,7 @@ pub(crate) struct Res {
     pub(crate) backdrop: Option<Backdrop>,
     pub(crate) brush: ID2D1SolidColorBrush,
     pub(crate) rim: ID2D1LinearGradientBrush,
+    surface: ID2D1LinearGradientBrush,
     fade: Option<PopupOpacity>,
     pub(crate) f: Fonts,
     /// обложка трека: (поколение, кисть с картинкой 112x112)
@@ -1630,16 +1630,22 @@ impl Res {
         }
         let d = &g.d2d;
         let brush = unsafe { d.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 1.0), None)? };
-        let rim = unsafe {
-            let stops = [
-                D2D1_GRADIENT_STOP { position: 0.0, color: color(1.0, 1.0, 1.0, 0.24) },
-                D2D1_GRADIENT_STOP { position: 0.5, color: color(1.0, 1.0, 1.0, 0.07) },
-                D2D1_GRADIENT_STOP { position: 1.0, color: color(1.0, 1.0, 1.0, 0.04) },
-            ];
-            let coll = d.CreateGradientStopCollection(&stops, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SRGB, D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_EXTEND_MODE_CLAMP, D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT)?;
+        let gradient = |stops: &[D2D1_GRADIENT_STOP]| unsafe {
+            let coll = d.CreateGradientStopCollection(stops, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SRGB, D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_EXTEND_MODE_CLAMP, D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT)?;
             let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { x: 0.0, y: 0.0 }, endPoint: Vector2 { x: 0.0, y: 1.0 } };
-            d.CreateLinearGradientBrush(&props, None, &coll)?
+            d.CreateLinearGradientBrush(&props, None, &coll)
         };
+        let rim = gradient(&[
+            D2D1_GRADIENT_STOP { position: 0.0, color: white(0.24) },
+            D2D1_GRADIENT_STOP { position: 0.5, color: white(0.07) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: white(0.04) },
+        ])?;
+        let surface = gradient(&[
+            D2D1_GRADIENT_STOP { position: 0.0, color: color(0.86, 0.92, 1.0, 0.11) },
+            D2D1_GRADIENT_STOP { position: 0.28, color: color(0.86, 0.92, 1.0, 0.0) },
+            D2D1_GRADIENT_STOP { position: 0.65, color: color(0.02, 0.03, 0.06, 0.0) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: color(0.02, 0.03, 0.06, 0.20) },
+        ])?;
         let dw = &g.dwrite;
         let text = w!("Segoe UI Variable Text");
         let disp = w!("Segoe UI Variable Display");
@@ -1653,7 +1659,7 @@ impl Res {
             small: text_format(dw, text, DWRITE_FONT_WEIGHT_NORMAL, 11.0, lead)?,
             small_r: text_format(dw, text, DWRITE_FONT_WEIGHT_NORMAL, 11.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
             label: text_format(dw, text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0, lead)?,
-            big: text_format(dw, disp, DWRITE_FONT_WEIGHT_SEMI_BOLD, 22.0, lead)?,
+            big: text_format(dw, disp, DWRITE_FONT_WEIGHT_SEMI_BOLD, 23.0, lead)?,
             cal: text_format(dw, text, DWRITE_FONT_WEIGHT_NORMAL, 13.0, center)?,
             cal_b: text_format(dw, text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0, center)?,
             wd: text_format(dw, text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.0, center)?,
@@ -1661,7 +1667,7 @@ impl Res {
             icon_l: text_format(dw, icons, DWRITE_FONT_WEIGHT_NORMAL, 16.0, center)?,
             icon_s: text_format(dw, icons, DWRITE_FONT_WEIGHT_NORMAL, 12.0, center)?,
         };
-        Ok(Res { g, glass, backdrop, brush, rim, fade, f, cover: None })
+        Ok(Res { g, glass, backdrop, brush, rim, surface, fade, f, cover: None })
     }
 
     pub(crate) fn color(&self, c: D2D1_COLOR_F) -> &ID2D1SolidColorBrush {
@@ -1723,9 +1729,18 @@ impl Res {
     /// Стеклянная поверхность внутри панели (плитка, строка): полупрозрачная заливка,
     /// блик сверху и светлая кромка. hv: наведение 0..1.
     pub(crate) fn glass_tile(&self, rc: D2D_RECT_F, r: f32, hv: f32, lw: f32) {
-        self.fill_rr(rc, r, white(0.075 + 0.045 * hv));
-        self.sheen_rr(rc, r, 0.32 + 0.18 * hv);
-        self.rim_rr(rc, r, 0.60, lw);
+        self.fill_rr(rc, r, white(0.064 + 0.033 * hv));
+        self.sheen_rr(rc, r, 0.30 + 0.36 * hv);
+        self.rim_rr(rc, r, 0.54 + 0.38 * hv, lw);
+    }
+
+    pub(crate) fn highlight_rr(&self, rc: D2D_RECT_F, r: f32, hv: f32, p: f32, lw: f32) {
+        if hv <= 0.003 && p <= 0.003 {
+            return;
+        }
+        self.fill_rr(rc, r, white(0.066 * hv + 0.042 * p));
+        self.sheen_rr(rc, r, 0.26 * hv);
+        self.rim_rr(rc, r, 0.64 * hv + 0.15 * p, lw);
     }
 
     /// Обложка из состояния медиа (premultiplied BGRA). Пересоздаётся только при смене поколения.
@@ -1780,7 +1795,7 @@ pub(crate) fn pct(v: f32) -> String {
     format!("{}%", (v.clamp(0.0, 1.0) * 100.0).round() as i32)
 }
 
-/// Что нужно общему рисованию панели: масштаб, пружины появления, размер и курсор.
+/// Масштаб и прозрачность появления, размер панели и степень наведения.
 pub(crate) struct PanelView {
     pub(crate) s: f32,
     /// масштаб появления (пружина)
@@ -1790,7 +1805,7 @@ pub(crate) struct PanelView {
     pub(crate) anchor: (f32, f32),
     pub(crate) pw: f32,
     pub(crate) ph: f32,
-    pub(crate) mouse: Option<(f32, f32)>,
+    pub(crate) hover: f32,
 }
 
 impl PanelView {
@@ -1809,6 +1824,7 @@ pub(crate) fn render_panel(res: &Res, v: &PanelView, present: bool, body: impl F
     let s = v.s;
     let k = v.k;
     let opacity = v.op.clamp(0.0, 1.0);
+    let hover = v.hover.clamp(0.0, 1.0);
     let fade = res.fade.as_ref().filter(|_| present);
     let op = if fade.is_some() { 1.0 } else { opacity };
     let sk = s * k;
@@ -1817,16 +1833,16 @@ pub(crate) fn render_panel(res: &Res, v: &PanelView, present: bool, body: impl F
     let oy = ay * (1.0 - k) + sk * MARGIN;
     res.g.clear();
     if let (Some(gl), true) = (&res.glass, op > 0.003) {
-        let mouse = v.mouse.map(|(x, y)| [ox + x * sk, oy + y * sk]).unwrap_or([-1.0, -1.0]);
         let p = DockParams {
             view_size: [res.g.w as f32, res.g.h as f32],
             panel_center: [ox + v.pw / 2.0 * sk, oy + v.ph / 2.0 * sk],
             panel_half: [v.pw / 2.0 * sk, v.ph / 2.0 * sk],
             radius: RADIUS * sk,
-            liquid: LIQUID,
+            liquid: hover,
             time: 0.0,
             dpi: s,
-            mouse,
+            // Блик остаётся на кромке и меняет яркость вместе с материалом.
+            mouse: [-1.0, -1.0],
             opacity: op,
             ..Default::default()
         };
@@ -1852,11 +1868,17 @@ pub(crate) fn render_panel(res: &Res, v: &PanelView, present: bool, body: impl F
                 d.PushLayer(&lp, None);
             }
             let lw = 1.0 / sk.max(0.1);
+            let panel = rect(0.0, 0.0, v.pw, v.ph);
             if res.glass.is_none() {
-                let panel = rect(0.0, 0.0, v.pw, v.ph);
                 res.fill_rr(panel, RADIUS, color(0.08, 0.08, 0.10, 0.95));
-                res.rim_rr(panel, RADIUS, 0.44, lw);
             }
+            let inset = inflate(panel, -lw, -lw);
+            let radius = (RADIUS - lw).max(0.0);
+            let surface = D2D1_ROUNDED_RECT { rect: inset, radiusX: radius, radiusY: radius };
+            res.surface.SetEndPoint(Vector2 { x: 0.0, y: v.ph });
+            res.surface.SetOpacity(0.62 + 0.38 * hover);
+            d.FillRoundedRectangle(&surface, &res.surface);
+            res.rim_rr(panel, RADIUS, 0.58 + 0.36 * hover, lw);
             body(res, lw);
             if layered {
                 d.PopLayer();
@@ -1895,14 +1917,14 @@ pub(crate) fn draw_slider_raw(res: &Res, x0: f32, x1: f32, cy: f32, t: f32, hv: 
         res.fill_rr(rect(x0, track.top, x, track.bottom), 2.0, rgb(BLUE, am));
     }
     let kw = 20.0 + 10.0 * p;
-    let kh = 20.0 + 2.0 * p - 2.0 * (1.0 - hv) * (1.0 - p.min(1.0));
+    let kh = 18.0 + 4.0 * p;
     let knob = rect(x - kw / 2.0, cy - kh / 2.0, x + kw / 2.0, cy + kh / 2.0);
     let r = kh / 2.0;
     res.fill_rr(rect(knob.left - 0.5, knob.top + 0.4, knob.right + 0.5, knob.bottom + 1.6), r + 0.5, color(0.0, 0.0, 0.0, 0.20 * am));
     let pa = p.min(1.0);
     res.fill_rr(knob, r, white(lerp(0.81, 0.30, pa) * lerp(0.55, 1.0, am)));
-    res.sheen_rr(knob, r, (0.26 + 0.60 * pa) * am);
-    res.rim_rr(knob, r, (0.48 + 0.52 * pa) * am, lw);
+    res.sheen_rr(knob, r, (0.26 + 0.20 * hv + 0.52 * pa) * am);
+    res.rim_rr(knob, r, (0.48 + 0.22 * hv + 0.30 * pa) * am, lw);
 }
 
 /// Круглая стеклянная кнопка со значком: синяя, если включено.
@@ -1966,13 +1988,12 @@ struct St {
     // пружины
     op: Spring,
     sc: Spring,
+    glass_hover: Spring,
     hov: [Spring; N_HIT],
     press: [Spring; N_HIT],
     vol_t: Spring,
     bright_t: [Spring; MAX_DISP],
     mute_k: Spring,
-    month_dx: Spring,
-    month_a: Spring,
     focus_k: Spring,
     night_k: Spring,
     // ввод
@@ -2045,13 +2066,12 @@ impl St {
             want_live: bg == Bg::Screen,
             op: Spring::unit(0.0, 0.25, 1.0),
             sc: Spring::unit(0.96, 0.28, 1.0),
-            hov: [Spring::unit(0.0, 0.18, 1.0); N_HIT],
+            glass_hover: Spring::unit(0.0, HOVER_RESPONSE, 1.0),
+            hov: [Spring::unit(0.0, HOVER_RESPONSE, 1.0); N_HIT],
             press: [Spring::unit(0.0, 0.14, 0.72); N_HIT],
             vol_t: Spring::unit(vol.0, 0.16, 0.95),
             bright_t,
             mute_k: Spring::unit(if vol.1 { 1.0 } else { 0.0 }, 0.22, 0.9),
-            month_dx: Spring::apple(0.0, 0.32, 0.88),
-            month_a: Spring::unit(1.0, 0.26, 1.0),
             focus_k: Spring::unit(if focus == F_ON { 1.0 } else { 0.0 }, 0.22, 0.9),
             night_k: Spring::unit(if night == Some(true) { 1.0 } else { 0.0 }, 0.22, 0.9),
             mouse: None,
@@ -2171,9 +2191,13 @@ impl St {
         self.last_frame = Instant::now();
         self.op = retune(&self.op, 0.18, 1.0, 0.0);
         self.sc = retune(&self.sc, 0.18, 1.0, 0.97);
+        self.glass_hover.set(0.0);
+        self.set_hover(None);
         self.drag = None;
         crate::sound::volume_tick_hold(false);
-        self.pressed = None;
+        if let Some(h) = self.pressed.take() {
+            self.press[h.idx()].set(0.0);
+        }
         post.capture = Some(false);
         self.need_frame = true;
     }
@@ -2189,7 +2213,7 @@ impl St {
     }
 
     fn springs(&self) -> impl Iterator<Item = &Spring> {
-        [&self.op, &self.sc, &self.vol_t, &self.mute_k, &self.month_dx, &self.month_a, &self.focus_k, &self.night_k, &self.mix_height]
+        [&self.op, &self.sc, &self.vol_t, &self.mute_k, &self.glass_hover, &self.focus_k, &self.night_k, &self.mix_height]
             .into_iter()
             .chain(self.bright_t.iter())
             .chain(self.hov.iter())
@@ -2197,7 +2221,7 @@ impl St {
     }
 
     fn springs_mut(&mut self) -> impl Iterator<Item = &mut Spring> {
-        [&mut self.op, &mut self.sc, &mut self.vol_t, &mut self.mute_k, &mut self.month_dx, &mut self.month_a, &mut self.focus_k, &mut self.night_k, &mut self.mix_height]
+        [&mut self.op, &mut self.sc, &mut self.vol_t, &mut self.mute_k, &mut self.glass_hover, &mut self.focus_k, &mut self.night_k, &mut self.mix_height]
             .into_iter()
             .chain(self.bright_t.iter_mut())
             .chain(self.hov.iter_mut())
@@ -2288,10 +2312,6 @@ impl St {
 
     fn page(&mut self, delta: i32) {
         self.cal = add_month(self.cal.0, self.cal.1, delta);
-        self.month_dx.snap(26.0 * delta as f32);
-        self.month_dx.set(0.0);
-        self.month_a.snap(0.0);
-        self.month_a.set(1.0);
         self.need_frame = true;
     }
 
@@ -2375,11 +2395,8 @@ impl St {
             Hit::MonthNext => self.page(1),
             Hit::Today => {
                 let (y, m, _) = today();
-                if (y, m) != self.cal {
-                    let delta = (y * 12 + m) - (self.cal.0 * 12 + self.cal.1);
-                    self.page(delta.signum());
-                    self.cal = (y, m);
-                }
+                self.cal = (y, m);
+                self.wheel = WheelAcc::new();
             }
             Hit::VolSlider | Hit::Bright(_) | Hit::AppVolume(_) => {}
         }
@@ -2530,7 +2547,7 @@ impl St {
     }
 
     fn view(&self) -> PanelView {
-        PanelView { s: self.s, k: self.sc.value, op: self.op.value, anchor: self.anchor, pw: self.pw, ph: self.ph + self.mix_extra(), mouse: self.mouse }
+        PanelView { s: self.s, k: self.sc.value, op: self.op.value, anchor: self.anchor, pw: self.pw, ph: self.ph + self.mix_extra(), hover: self.glass_hover.value }
     }
 
     fn hv(&self, h: Hit) -> f32 {
@@ -2573,10 +2590,7 @@ impl St {
     fn link_row(&self, res: &Res, rc: D2D_RECT_F, h: Hit, label: &str, glyph: u16, lw: f32) {
         let f = &res.f;
         let hv = self.hv(h);
-        if hv > 0.003 {
-            res.fill_rr(inflate(rc, 0.0, -1.0), 8.0, white(0.08 * hv + 0.05 * self.pr(h).min(1.0)));
-            res.rim_rr(inflate(rc, 0.0, -1.0), 8.0, 0.35 * hv, lw);
-        }
+        res.highlight_rr(inflate(rc, 0.0, -1.0), 8.0, hv, self.pr(h).min(1.0), lw);
         res.text(label, &f.text, rect(rc.left + 10.0, rc.top, rc.right - 36.0, rc.bottom), white(0.88));
         res.glyph(glyph, &f.icon_s, rect(rc.right - 34.0, rc.top, rc.right - 8.0, rc.bottom), white(0.55 + 0.35 * hv));
     }
@@ -2602,9 +2616,7 @@ impl St {
             let h = Hit::Device(i);
             let hv = self.hv(h);
             let p = self.pr(h).min(1.0);
-            if hv > 0.003 || p > 0.003 {
-                res.fill_rr(inflate(rc, 0.0, -1.0), 8.0, white(0.08 * hv + 0.05 * p));
-            }
+            res.highlight_rr(inflate(rc, 0.0, -1.0), 8.0, hv, p, lw);
             let c = (rc.left + 22.0, (rc.top + rc.bottom) / 2.0);
             let on = if dv.default { 1.0 } else { 0.0 };
             self.draw_round(res, c, 13.0, on, None, device_glyph(&dv.name), &f.icon_s, lw, true);
@@ -2634,9 +2646,11 @@ impl St {
         for i in 0..self.mix_rows() {
             let row = self.mix_row(i);
             let app = self.mix_scroll + i;
+            let h = Hit::AppVolume(i);
+            res.highlight_rr(inflate(row, 0.0, -2.0), 9.0, self.hv(h), self.pr(h).min(1.0), lw);
             self.mix.draw_icon_and_name(res, app, row);
             let (x0, x1, cy) = self.mix_track(i);
-            self.draw_slider(res, x0, x1, cy, self.mix.level(app), Hit::AppVolume(i), true, lw);
+            self.draw_slider(res, x0, x1, cy, self.mix.level(app), h, true, lw);
         }
         let rows = self.mix_rows();
         if self.mix.len() > rows && rows > 0 {
@@ -2675,9 +2689,7 @@ impl St {
             for (h, rc, g, name, state) in net {
                 let Some(rc) = rc else { continue };
                 let hv = self.hv(h);
-                if hv > 0.003 {
-                    res.fill_rr(inflate(rc, -4.0, -4.0), 9.0, white(0.06 * hv));
-                }
+                res.highlight_rr(inflate(rc, -4.0, -4.0), 9.0, hv, self.pr(h).min(1.0), lw);
                 let cy = (rc.top + rc.bottom) / 2.0;
                 let on = if state == R_ON { 1.0 } else { 0.0 };
                 self.draw_round(res, (rc.left + 26.0, cy), 15.0, on, Some(h), g, &f.icon, lw, true);
@@ -2775,9 +2787,8 @@ impl St {
             let c = (C_BTN_X[i], by);
             let hv = self.hv(h);
             let p = self.pr(h).min(1.0);
-            if can_control && hv > 0.003 {
-                res.circle(c.0, c.1, 14.0 - 1.5 * p, white(0.10 * hv));
-                res.rim_rr(circle_rect(c, 14.0 - 1.5 * p), 14.0 - 1.5 * p, 0.4 * hv, lw);
+            if can_control {
+                res.highlight_rr(circle_rect(c, 14.0), 14.0, hv, p, lw);
             }
             let a = if can_control { 0.92 } else { 0.4 };
             let fnt = if h == Hit::Toggle { &f.icon_l } else { &f.icon };
@@ -2788,28 +2799,24 @@ impl St {
     fn draw_calendar(&self, res: &Res, lw: f32) {
         let f = &res.f;
         let (ty, tm, td) = today();
-        let wd = weekday_mon0(ty, tm, td) as usize;
-        let hv = self.hv(Hit::Today);
-        res.text(&format!("{} {}", td, MONTHS_GEN[(tm - 1) as usize]), &f.big, rect(16.0, 10.0, KW - 90.0, 40.0), white(0.96));
-        res.text(&format!("{}, {}", WEEKDAYS[wd], ty), &f.text, rect(16.0, 40.0, KW - 90.0, 58.0), white(0.55 + 0.25 * hv));
-        // строка месяца со стрелками
-        let a = self.month_a.value.clamp(0.0, 1.0);
-        let dx = self.month_dx.value;
         let (cy, cm) = self.cal;
         let cur = (cy, cm) == (ty, tm);
-        res.text(&format!("{} {}", MONTHS_NOM[(cm - 1) as usize], cy), &f.text_b, rect(16.0 + dx * 0.5, K_MONTH_Y.0, KW - 90.0, K_MONTH_Y.1), white(if cur { 0.92 } else { 0.82 } * a));
+        let title = format!("{} {}", MONTHS_NOM[(cm - 1) as usize], cy);
+        res.text(&title, &f.big, rect(K_GRID_X, 12.0, K_PREV.left - 5.0, 47.0), white(0.98));
+        let hv = self.hv(Hit::Today);
+        res.highlight_rr(K_TODAY, 9.0, hv, self.pr(Hit::Today).min(1.0), lw);
+        let date = format!("Сегодня, {} {}", td, MONTHS_GEN[(tm - 1) as usize]);
+        res.text(&date, &f.label, rect(K_GRID_X, K_TODAY.top, K_TODAY.right - 4.0, K_TODAY.bottom), white(0.70 + 0.25 * hv));
         for (h, rc, g) in [(Hit::MonthPrev, K_PREV, G_LEFT), (Hit::MonthNext, K_NEXT, G_RIGHT)] {
             let hv = self.hv(h);
-            let p = self.pr(h).min(1.0);
-            let rr = inflate(rc, -2.0 - 1.0 * p, -2.0 - 1.0 * p);
-            if hv > 0.003 {
-                res.fill_rr(rr, 8.0, white(0.10 * hv));
-            }
-            res.glyph(g, &f.icon_s, rc, white(0.7 + 0.25 * hv));
+            let button = inflate(rc, -2.0, -2.0);
+            res.glass_tile(button, 9.0, hv, lw);
+            res.highlight_rr(button, 9.0, 0.0, self.pr(h).min(1.0), lw);
+            res.glyph(g, &f.icon_s, rc, white(0.78 + 0.20 * hv));
         }
         for (i, name) in WD_SHORT.iter().enumerate() {
             let x = K_GRID_X + i as f32 * K_CELL_W;
-            let al = if i >= 5 { 0.40 } else { 0.55 };
+            let al = if i >= 5 { 0.57 } else { 0.70 };
             res.text(name, &f.wd, rect(x, K_HEAD_Y, x + K_CELL_W, K_HEAD_Y + 18.0), white(al));
         }
         res.line(K_GRID_X, K_HEAD_Y + 20.0, KW - K_GRID_X, K_HEAD_Y + 20.0, white(0.08), lw);
@@ -2817,24 +2824,27 @@ impl St {
         for (i, &(day, own)) in grid.iter().enumerate() {
             let col = i % 7;
             let row = i / 7;
-            let x = K_GRID_X + col as f32 * K_CELL_W + dx;
+            let x = K_GRID_X + col as f32 * K_CELL_W;
             let y = K_GRID_Y + row as f32 * K_CELL_H;
             let cell = rect(x, y, x + K_CELL_W, y + K_CELL_H);
             let is_today = own && cur && day == td;
             let label = day.to_string();
             if is_today {
                 let c = ((cell.left + cell.right) / 2.0, (cell.top + cell.bottom) / 2.0);
-                res.circle(c.0, c.1, 14.0, rgb(BLUE, a));
-                res.text(&label, &f.cal_b, cell, white(a));
+                let dot = circle_rect(c, 14.0);
+                res.circle(c.0, c.1, 14.0, color(0.10, 0.36, 0.81, 1.0));
+                res.sheen_rr(dot, 14.0, 0.40);
+                res.rim_rr(dot, 14.0, 0.78, lw);
+                res.text(&label, &f.cal_b, cell, white(1.0));
             } else {
                 let base = if !own {
                     0.22
                 } else if col >= 5 {
-                    0.62
+                    0.76
                 } else {
-                    0.92
+                    0.95
                 };
-                res.text(&label, &f.cal, cell, white(base * a));
+                res.text(&label, &f.cal, cell, white(base));
             }
         }
     }
@@ -2850,31 +2860,25 @@ impl St {
                 self.mouse = Some((lx, ly));
                 if !self.tracking {
                     let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
-                    unsafe {
-                        let _ = TrackMouseEvent(&mut tme);
-                    }
-                    self.tracking = true;
+                    self.tracking = unsafe { TrackMouseEvent(&mut tme) }.is_ok();
                 }
                 if self.closing {
                     return Some(LRESULT(0));
                 }
+                self.glass_hover.set(if self.inside_panel(lx, ly) { 1.0 } else { 0.0 });
                 if let Some(h) = self.drag {
                     self.drag_to(h, lx);
                 } else {
                     let h = self.hit(lx, ly);
                     self.set_hover(h);
                 }
-                // блик стекла идёт за курсором
-                self.need_frame = true;
                 Some(LRESULT(0))
             }
             WM_MOUSELEAVE => {
                 self.tracking = false;
-                if self.drag.is_none() {
-                    self.mouse = None;
-                    self.set_hover(None);
-                }
-                self.need_frame = true;
+                self.mouse = None;
+                self.glass_hover.set(0.0);
+                self.set_hover(None);
                 Some(LRESULT(0))
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN => {
@@ -2918,6 +2922,7 @@ impl St {
                 }
                 self.pressed = None;
                 if !self.closing {
+                    self.glass_hover.set(if self.inside_panel(lx, ly) { 1.0 } else { 0.0 });
                     let h = self.hit(lx, ly);
                     self.set_hover(h);
                 }
@@ -2966,8 +2971,8 @@ impl St {
                 match self.kind {
                     Kind::Calendar => {
                         let steps = self.wheel.feed(delta, 1, now);
-                        for _ in 0..steps.abs() {
-                            self.page(-steps.signum());
+                        if steps != 0 {
+                            self.page(-steps);
                         }
                     }
                     Kind::Volume => {
@@ -3081,7 +3086,7 @@ impl St {
             }
             WM_SETCURSOR => {
                 if (lp.0 & 0xFFFF) as u32 == HTCLIENT {
-                    let link = matches!(self.hover, Some(Hit::SoundSettings | Hit::Mixer | Hit::Device(_) | Hit::Wifi | Hit::Bluetooth | Hit::Focus | Hit::Night));
+                    let link = matches!(self.hover, Some(Hit::SoundSettings | Hit::Mixer | Hit::Device(_) | Hit::Wifi | Hit::Bluetooth | Hit::Focus | Hit::Night | Hit::Today | Hit::MonthPrev | Hit::MonthNext));
                     unsafe {
                         if let Ok(c) = LoadCursorW(None, if link { IDC_HAND } else { IDC_ARROW }) {
                             let _ = SetCursor(Some(c));
@@ -3680,7 +3685,8 @@ mod tests {
         assert_eq!(display_number("WinDisc"), 0);
         // Календарь
         assert_eq!(hit_test(Kind::Calendar, 0, &full, center(K_NEXT).0, center(K_NEXT).1), Some(Hit::MonthNext));
-        assert_eq!(hit_test(Kind::Calendar, 0, &full, 40.0, 30.0), Some(Hit::Today));
+        assert_eq!(hit_test(Kind::Calendar, 0, &full, center(K_PREV).0, center(K_PREV).1), Some(Hit::MonthPrev));
+        assert_eq!(hit_test(Kind::Calendar, 0, &full, center(K_TODAY).0, center(K_TODAY).1), Some(Hit::Today));
         assert!(KH > K_GRID_Y + 6.0 * K_CELL_H);
         // индексы попаданий не пересекаются
         let mut seen = std::collections::HashSet::new();

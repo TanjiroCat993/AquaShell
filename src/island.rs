@@ -1,8 +1,8 @@
 //! Чёлка в стиле MacBook: прилипает к верхнему краю экрана, всегда чисто чёрная (на любом мониторе
 //! и в любом режиме: никакой прозрачности тела, сквозь чёлку ничего не просвечивает).
-//! Наведение: сразу лёгкое «подглядывание», через notch_hover_ms раскрытие вниз. Уход курсора: закрытие через 150 мс.
-//! Раскрывается только намеренно: курсор вошёл сам (не чёлка выросла под стоящим курсором), продержался
-//! внутри формы, кнопки мыши отпущены; или клик (с пружинным сжатием 0.96 и отскоком).
+//! Наведение: после короткой задержки компактная сводка, ещё через 700 мс карточка активности.
+//! Клик сразу открывает карточку. При уходе курсора чёлка плавно сворачивается.
+//! В полноэкранном режиме исходная форма тонкая, с теми же ступенями наведения.
 //! Состояния: покой, музыка («крылья»: обложка слева, звуковая волна справа), звонок (Discord, Telegram),
 //! громкость (HUD), раскрытые карточки. Две активности сразу: основная в чёлке, вторая кружком сбоку
 //! (как в iPhone), клик по кружку меняет их местами. Стили: классика, пилюля, тонкая, только при активности.
@@ -15,9 +15,8 @@
 //!
 //! Пропуск кликов (notch_clickthrough): если под закрытой чёлкой лежит чужое окно (вкладки браузера,
 //! кнопки заголовка развёрнутого окна), чёлка становится «призрачной»: WS_EX_TRANSPARENT (клики насквозь),
-//! при подходе курсора уезжает в тонкую чёрную полоску у края (раньше бледнела до 35%, и сквозь неё
-//! просвечивало окно или стекло строки меню: на втором экране чёлка выглядела синей). Курсор постоял
-//! над ней неподвижно hover_ms + 250 мс с отпущенными кнопками: стиль снимается, чёлка раскрывается. Что лежит под чёлкой, проверяем по событиям окон (SetWinEventHook),
+//! при клике насквозь уезжает в тонкую чёрную полоску у края. После задержки над её контуром
+//! пропуск кликов снимается и появляется сводка. Что лежит под чёлкой, проверяем по событиям окон (SetWinEventHook),
 //! при входе курсора в чёлку и при входе в верхнюю полосу; постоянного опроса окон нет.
 //! Слежение за курсором в призрачном режиме: таймер 250 мс (GetCursorPos), а пока курсор в полосе
 //! 40 px у чёлки, таймер 50 мс. Низкоуровневый хук мыши дороже: будит процесс на каждое движение мыши
@@ -68,11 +67,9 @@ const WM_APP_WINEV: u32 = 0x8000 + 41;
 const WM_APP_RELOAD: u32 = 0x8000 + 42;
 
 // таймеры окна чёлки
-const T_LEAVE: usize = 2;
 const T_TRANSIENT: usize = 3;
 const T_PROGRESS: usize = 4;
 const T_BARS: usize = 5;
-const T_OPEN: usize = 6;
 const T_INTRO: usize = 7;
 const T_EXIT: usize = 8;
 // таймеры служебного окна
@@ -94,20 +91,21 @@ const MI_OPEN_CALL: u32 = 9;
 const MI_SIZE: u32 = 20; // 20.. = пункты размера из SIZES
 const SIZES: [(f32, &str); 3] = [(0.85, "Размер: маленький"), (1.0, "Размер: обычный"), (1.15, "Размер: крупный")];
 
-/// Призрачная чёлка: полоса слежения, задержка раскрытия (больше обычной: под чёлкой вкладки, по ним
-/// водят и кликают), допуск дрожания курсора, высота «спрятанной» полоски.
+// Полоса ускоряет слежение за курсором у призрачной чёлки. Наведение проверяется по контуру.
 const BAND_H: f32 = 40.0;
 const BAND_SIDE: f32 = 40.0;
-const GHOST_DWELL_MIN_MS: u32 = 200;
-const GHOST_DWELL_EXTRA_MS: u32 = 250;
-const GHOST_STILL_PX: i32 = 8;
+const HOVER_MIN_MS: u32 = 250;
+const HOVER_STILL_PX: i32 = 8;
+const EXPAND_DWELL: Duration = Duration::from_millis(700);
+const LEAVE_DWELL: Duration = Duration::from_millis(150);
 const RETRACT_H: f32 = 5.0;
 /// кнопок в раскрытой карточке не больше
 const NB: usize = 6;
 /// зелёный звонка и красный «покинуть»
 const GREEN: (f32, f32, f32) = (0.204, 0.780, 0.349);
 const RED: (f32, f32, f32) = (1.0, 0.271, 0.227);
-const MIC_ANIMATION: Duration = Duration::from_millis(300);
+const MUTE_ANIMATION: Duration = Duration::from_millis(300);
+const HIT_MARGIN: f32 = 1.5;
 const SLOW_MS: u32 = 250;
 const FAST_MS: u32 = 50;
 
@@ -118,6 +116,19 @@ enum View {
     Music,
     Volume,
     Call,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Stage {
+    Rest,
+    Summary,
+    Open { clicked: bool },
+}
+
+impl Stage {
+    fn is_open(self) -> bool {
+        matches!(self, Self::Open { .. })
+    }
 }
 
 /// Живая активность: что может занять чёлку или кружок сбоку.
@@ -134,9 +145,9 @@ pub enum Style {
     Classic,
     /// плавающая капсула чуть ниже края (Dynamic Island)
     Pill,
-    /// тонкая полоска у края, содержимое только в раскрытом виде
+    /// тонкая полоска у края, содержимое появляется после задержки или по клику
     Thin,
-    /// в покое не видна, появляется с музыкой, звонком, громкостью (наведение на край всё равно раскрывает)
+    /// в покое не видна, появляется с активностью или при наведении на край
     Activity,
 }
 
@@ -176,9 +187,45 @@ struct Shape {
     floating: bool,
 }
 
-/// Зажата ли левая или правая кнопка мыши (перетаскивание окна, вкладки, выделение).
-fn mouse_buttons_down() -> bool {
-    unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 || (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0 }
+impl Shape {
+    fn contains(self, x: f32, y: f32, glass: bool) -> bool {
+        let Self { cx, w, h, r, ss, gap, floating } = self;
+        let dx = (x - cx).abs();
+        let half = w / 2.0;
+        let bottom = gap + h;
+        if y < (gap - HIT_MARGIN).max(0.0) || y > bottom + HIT_MARGIN {
+            return false;
+        }
+        if dx <= half + HIT_MARGIN {
+            let qx = dx - (half - r);
+            let qy = if floating { (y - gap - h / 2.0).abs() - (h / 2.0 - r) } else { y - (bottom - r) };
+            let (a, b) = (qx.max(0.0), qy.max(0.0));
+            let sd = if a == 0.0 && b == 0.0 {
+                qx.max(qy) - r
+            } else if floating || !glass {
+                a.hypot(b) - r
+            } else {
+                // Скругление четвёртой степени из glass.hlsl.
+                let n = (a.powi(4) + b.powi(4)).sqrt().sqrt();
+                (n - r) / (a / n).powi(3).hypot((b / n).powi(3))
+            };
+            if sd <= HIT_MARGIN {
+                return true;
+            }
+        }
+        // Вогнутое плечико у верхнего края, как в ShoulderSDF.
+        glass && !floating && ss > 0.5 && y <= ss + HIT_MARGIN
+            && dx >= half - HIT_MARGIN && dx <= half + ss + HIT_MARGIN
+            && (dx - half - ss).hypot(y - ss) >= ss - HIT_MARGIN
+    }
+}
+
+fn mouse_buttons() -> u8 {
+    let keys = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2];
+    keys.into_iter().enumerate().fold(0, |bits, (i, key)| {
+        let down = unsafe { GetAsyncKeyState(key.0 as i32) } < 0;
+        bits | (u8::from(down) << i)
+    })
 }
 
 /// Что влияет на форму.
@@ -191,8 +238,15 @@ struct GeoIn {
     width: f32,
     /// у музыки есть длительность (строка прогресса)
     progress: bool,
-    peek: bool,
+    summary: bool,
+    fullscreen: bool,
     retract: bool,
+}
+
+impl GeoIn {
+    fn mini(self) -> bool {
+        !self.open && !self.summary && (self.fullscreen || (self.style == Style::Thin && self.view != View::Volume))
+    }
 }
 
 /// Форма для состояния. Чистая функция (тесты).
@@ -200,11 +254,14 @@ fn target_geo(c: GeoIn) -> Geo {
     let pill = c.style == Style::Pill;
     let active = matches!(c.view, View::Music | View::Call);
     let wide = match c.view {
-        View::Music => c.wings,
+        View::Music => c.wings || c.summary,
         View::Call => true,
         _ => false,
     };
-    let mut g = if c.open && c.view != View::Volume {
+    let mut g = if c.mini() {
+        let w = if c.fullscreen { 120.0 } else { 190.0 };
+        Geo { w: w * c.width, h: 6.0, r: 3.0, sh: if pill { 0.0 } else { 3.0 }, gap: 0.0 }
+    } else if c.open && c.view != View::Volume {
         let (w, h) = match c.view {
             View::Music => (330.0, if c.progress { 120.0 } else { 98.0 }),
             View::Call => (360.0, 118.0),
@@ -224,26 +281,10 @@ fn target_geo(c: GeoIn) -> Geo {
     } else {
         match c.style {
             Style::Pill => Geo { w: (if wide { 240.0 } else { 150.0 }) * c.width, h: 26.0, r: 13.0, sh: 0.0, gap: 5.0 },
-            Style::Thin => Geo { w: 190.0 * c.width, h: 6.0, r: 3.0, sh: 3.0, gap: 0.0 },
-            Style::Activity if !active => Geo { w: 176.0 * c.width, h: 0.0, r: 0.0, sh: 0.0, gap: 0.0 },
+            Style::Activity if !active && !c.summary => Geo { w: 176.0 * c.width, h: 0.0, r: 0.0, sh: 0.0, gap: 0.0 },
             _ => Geo { w: (if wide { 264.0 } else { 176.0 }) * c.width, h: 28.0, r: 10.0, sh: 6.0, gap: 0.0 },
         }
     };
-    if c.peek && !c.open && c.view != View::Volume {
-        if g.h < 1.0 {
-            // «только при активности»: в покое невидима, при наведении показывает узкую полоску
-            g.h = 10.0;
-            g.r = 5.0;
-            g.sh = 3.0;
-        } else {
-            g.w += 8.0;
-            g.h += if c.style == Style::Thin { 4.0 } else { 2.0 };
-            g.r += 1.0;
-            if g.sh > 0.0 {
-                g.sh += 1.0;
-            }
-        }
-    }
     if c.retract && !c.open && c.view != View::Volume && g.h > RETRACT_H {
         // призрачная чёлка уступает место окну под ней: тонкая чёрная полоска у края
         g.h = RETRACT_H;
@@ -258,6 +299,7 @@ fn target_geo(c: GeoIn) -> Geo {
 struct Face {
     view: View,
     open: bool,
+    summary: bool,
 }
 
 /// Ключи настроек чёлки (перечитываются на лету через reload_settings).
@@ -276,6 +318,7 @@ pub struct Cfg {
     /// показывать звонки Discord и Telegram
     pub calls: bool,
     pub mic: Option<Hotkey>,
+    pub out: Option<Hotkey>,
     /// Запасное сочетание для отключения от голосового канала из строки меню.
     pub leave: Option<Hotkey>,
 }
@@ -289,7 +332,7 @@ impl Cfg {
         let flag = |k: &str| get(k).map(|v| v.trim() != "0").unwrap_or(true);
         let num = |k: &str| get(k).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite());
         Cfg {
-            hover_ms: num("notch_hover_ms").map(|v| v.max(0.0) as u32).unwrap_or(250).min(1000),
+            hover_ms: num("notch_hover_ms").map(|v| v.max(0.0) as u32).unwrap_or(HOVER_MIN_MS).min(1000),
             show_volume: flag("notch_volume"),
             wings: flag("notch_wings"),
             volume_ms: num("notch_volume_ms").map(|v| v.max(0.0) as u32).unwrap_or(1800).clamp(1000, 4000),
@@ -300,6 +343,7 @@ impl Cfg {
             width: num("notch_width").unwrap_or(1.0).clamp(0.8, 1.3),
             calls: flag("notch_calls"),
             mic: get(calls::DISCORD_MIC_KEY).and_then(|v| Hotkey::parse(&v)),
+            out: get(calls::DISCORD_OUT_KEY).and_then(|v| Hotkey::parse(&v)),
             leave: get(calls::DISCORD_LEAVE_KEY).and_then(|v| Hotkey::parse(&v)),
         }
     }
@@ -321,10 +365,10 @@ struct Place {
 /// Отложенные действия: они синхронно шлют сообщения нашим окнам, поэтому выполняются вне заимствования.
 enum Act {
     ExStyle(HWND, bool),
-    Show(HWND, bool),
     Topmost(HWND),
     Rebuild(bool),
     OpenSettings(HINSTANCE),
+    OpenCall(CallInfo, RECT),
 }
 
 /// События чёлки, которые решаются на уровне всех чёлок.
@@ -397,6 +441,7 @@ pub struct Notch {
     cfg: Cfg,
     fonts: Fonts,
     brush: ID2D1SolidColorBrush,
+    button_glint: Option<ID2D1LinearGradientBrush>,
     // геометрия (полная ширина вместе с плечами)
     sw: Spring,
     sh: Spring,
@@ -418,8 +463,10 @@ pub struct Notch {
     // состояние
     hover: bool,
     popup_hover: bool,
-    peek: bool,
-    expanded: bool,
+    stage: Stage,
+    dwell_since: Option<Instant>,
+    dwell_anchor: POINT,
+    outside_since: Option<Instant>,
     view: View,
     face: Face,
     shown: Face,
@@ -445,10 +492,11 @@ pub struct Notch {
     /// звонок (снимок calls.rs, обновляется в retarget)
     call: Option<CallInfo>,
     mic_transition: Option<(Instant, f32)>,
+    out_transition: Option<(Instant, f32)>,
     /// где стоял курсор, когда форма или окно поменялись под ним: WM_MOUSEMOVE в той же точке
     /// не наведение (Windows шлёт его сама, когда под неподвижным курсором оказалось наше окно)
     still_pt: Option<POINT>,
-    hidden_fullscreen: bool,
+    fullscreen: bool,
     region_rc: (i32, i32, i32, i32),
     need_frame: bool,
     intro_step: u8,
@@ -461,16 +509,10 @@ pub struct Notch {
     ghost: bool,
     /// курсор в верхней полосе у чёлки (по последнему тику)
     in_band: bool,
-    /// Положение курсора в момент включения пропуска кликов.
-    ghost_anchor: Option<POINT>,
-    /// с какого момента курсор неподвижно над призрачной чёлкой, и где он тогда был
-    over_since: Option<Instant>,
-    over_anchor: POINT,
+    /// Последняя позиция курсора в призрачном режиме.
+    ghost_cursor: Option<POINT>,
     /// над призрачной чёлкой нажали кнопку (клик по вкладке под ней): не раскрываться, пока курсор не уйдёт
     ghost_block: bool,
-    /// раскрылась из призрачного режима, WM_MOUSEMOVE ещё не было
-    ghost_opened: bool,
-    leave_armed: bool,
 }
 
 fn text_format(dw: &IDWriteFactory, family: PCWSTR, weight: DWRITE_FONT_WEIGHT, size: f32) -> Result<IDWriteTextFormat> {
@@ -499,6 +541,15 @@ fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Доля диагонали и амплитуда однократного красного импульса.
+fn mute_visual(muted: bool, transition: Option<(Instant, f32)>, now: Instant) -> (f32, f32) {
+    let end = if muted { 1.0 } else { 0.0 };
+    let Some((start, from)) = transition else { return (end, 0.0) };
+    let t = (now.duration_since(start).as_secs_f32() / MUTE_ANIMATION.as_secs_f32()).min(1.0);
+    let pulse = if muted { (std::f32::consts::PI * t).sin().max(0.0) } else { 0.0 };
+    (lerp(from, end, smooth(0.0, 1.0, t)), pulse)
+}
+
 /// Перенастроить пружину, сохранив её текущую позицию и скорость.
 fn tune(sp: &mut Spring, target: f32, response: f32, damping: f32) {
     let w = std::f32::consts::TAU / response.max(0.05);
@@ -519,6 +570,21 @@ impl Notch {
     fn new(hwnd: HWND, p: Place, cfg: Cfg, media: Rc<Media>, audio: Rc<RefCell<Audio>>, intro: bool) -> Result<Notch> {
         let s = p.s;
         let g = Gfx::new(hwnd, p.w as u32, p.h as u32)?;
+        let button_glint = unsafe {
+            use windows_numerics::Vector2;
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: color(1.0, 1.0, 1.0, 0.20) },
+                D2D1_GRADIENT_STOP { position: 0.65, color: color(1.0, 1.0, 1.0, 0.0) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: color(1.0, 1.0, 1.0, 0.0) },
+            ];
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: Vector2 { x: 0.0, y: 0.0 },
+                endPoint: Vector2 { x: 0.0, y: 1.0 },
+            };
+            g.d2d.CreateGradientStopCollection(&stops, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SRGB,
+                D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_EXTEND_MODE_CLAMP, D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT)
+                .and_then(|stops| g.d2d.CreateLinearGradientBrush(&props, None, &stops)).ok()
+        };
         let glass = match Glass::new(&g) {
             Ok(gl) => Some(gl),
             Err(e) => {
@@ -566,6 +632,7 @@ impl Notch {
             cfg,
             fonts,
             brush,
+            button_glint,
             // интро: узкая полоска нулевой высоты над краем экрана; без интро сразу закрытая чёлка
             sw: Spring::apple(w0, 0.45, 0.72),
             sh: Spring::apple(h0, 0.35, 0.75),
@@ -583,11 +650,13 @@ impl Notch {
             bubble_press: Spring::unit(1.0, 0.3, 0.5),
             hover: false,
             popup_hover: false,
-            peek: false,
-            expanded: false,
+            stage: Stage::Rest,
+            dwell_since: None,
+            dwell_anchor: POINT::default(),
+            outside_since: None,
             view: if intro { View::Intro } else { View::Idle },
-            face: Face { view: if intro { View::Intro } else { View::Idle }, open: false },
-            shown: Face { view: if intro { View::Intro } else { View::Idle }, open: false },
+            face: Face { view: if intro { View::Intro } else { View::Idle }, open: false, summary: false },
+            shown: Face { view: if intro { View::Intro } else { View::Idle }, open: false, summary: false },
             transient_until: None,
             vol_shown: 0.0,
             mouse: (-1.0, -1.0),
@@ -606,8 +675,9 @@ impl Notch {
             bubble_kind: None,
             call: None,
             mic_transition: None,
+            out_transition: None,
             still_pt: None,
-            hidden_fullscreen: false,
+            fullscreen: false,
             region_rc: (0, 0, 0, 0),
             need_frame: true,
             intro_step: 0,
@@ -616,12 +686,8 @@ impl Notch {
             cover: false,
             ghost: false,
             in_band: false,
-            ghost_anchor: None,
-            over_since: None,
-            over_anchor: POINT::default(),
+            ghost_cursor: None,
             ghost_block: false,
-            ghost_opened: false,
-            leave_armed: false,
         };
         if intro {
             n.start_intro();
@@ -666,7 +732,7 @@ impl Notch {
                 tune(&mut self.ss, 9.0 * s, 0.42, 0.8);
                 self.shadow.set(0.35);
                 self.glassy.set(1.0);
-                self.face = Face { view: View::Intro, open: true };
+                self.face = Face { view: View::Intro, open: true, summary: false };
                 self.shown = self.face;
                 tune(&mut self.content, 1.0, 0.32, 1.0);
                 self.intro_t = Some(Instant::now());
@@ -682,8 +748,7 @@ impl Notch {
                 self.view = View::Idle;
                 if std::env::args().any(|a| a == "--open") {
                     // для проверки без мыши: сразу раскрытый вид
-                    self.expanded = true;
-                    self.peek = true;
+                    self.stage = Stage::Open { clicked: true };
                 }
                 self.retarget();
             }
@@ -698,8 +763,8 @@ impl Notch {
         self.exiting = 1;
         self.intro_step = 0;
         self.intro_t = None;
-        self.expanded = false;
-        self.peek = false;
+        self.stage = Stage::Rest;
+        self.clear_hover();
         tune(&mut self.content, 0.0, 0.2, 1.0);
         self.shadow.set(0.0);
         tune(&mut self.bubble, 0.0, 0.2, 1.0);
@@ -764,24 +829,38 @@ impl Notch {
         self.media.state.lock().unwrap().duration > 1.0
     }
 
-    /// Активности по важности: музыка, звонок. Главная и кружок выбираются сдвигом ROT.
+    /// Звонок получает основную карточку, кружок позволяет вручную переключиться на музыку.
     fn lives(&self) -> Vec<Live> {
         let mut v = Vec::new();
-        if self.music_active() {
-            v.push(Live::Music);
-        }
         if self.call.is_some() {
             v.push(Live::Call);
+        }
+        if self.music_active() {
+            v.push(Live::Music);
         }
         v
     }
 
-    fn geo_in(&self, open: bool, peek: bool, retract: bool) -> GeoIn {
-        GeoIn { style: self.cfg.style, view: self.view, open, wings: self.cfg.wings, width: self.cfg.width, progress: open && self.music_progress(), peek, retract }
+    fn geo_in(&self, stage: Stage, retract: bool) -> GeoIn {
+        let open = stage.is_open();
+        GeoIn {
+            style: self.cfg.style,
+            view: self.view,
+            open,
+            wings: self.cfg.wings,
+            width: self.cfg.width,
+            progress: open && self.music_progress(),
+            summary: stage == Stage::Summary,
+            fullscreen: self.fullscreen,
+            retract,
+        }
     }
 
     /// Показать HUD громкости на ms миллисекунд.
     fn show_volume_hud(&mut self, ms: u32) {
+        if self.fullscreen {
+            return;
+        }
         self.transient_until = Some(Instant::now() + Duration::from_millis(ms as u64));
         unsafe {
             SetTimer(Some(self.hwnd), T_TRANSIENT, ms, None);
@@ -791,17 +870,25 @@ impl Notch {
 
     fn retarget(&mut self) {
         let call = if self.cfg.calls { calls::snapshot() } else { None };
+        let now = Instant::now();
         match (&self.call, &call) {
             (Some(old), Some(new)) if old.exe == new.exe && old.since == new.since => {
                 if old.effective_mic_muted() != new.effective_mic_muted() {
-                    let now = Instant::now();
-                    self.mic_transition = Some((now, self.mic_visual(now).0));
+                    self.mic_transition = Some((now, mute_visual(old.effective_mic_muted(), self.mic_transition, now).0));
+                }
+                if old.out_muted != new.out_muted {
+                    self.out_transition = Some((now, mute_visual(old.out_muted, self.out_transition, now).0));
                 }
             }
-            _ => self.mic_transition = None,
+            _ => {
+                self.mic_transition = None;
+                self.out_transition = None;
+                if call.is_some() {
+                    ROT.with(|r| r.set(0));
+                }
+            }
         }
         self.call = call;
-        self.sync_ghost();
         if self.intro_step > 0 || self.exiting > 0 {
             return;
         }
@@ -814,8 +901,15 @@ impl Notch {
         let rot = ROT.with(|r| r.get());
         self.primary = (n > 0).then(|| lives[rot % n]);
         self.secondary = (n > 1).then(|| lives[(rot + 1) % n]);
-        let transient = self.transient_until.map(|t| t > Instant::now()).unwrap_or(false);
-        self.view = if transient {
+        if self.primary.is_none() && matches!(self.stage, Stage::Open { clicked: false }) {
+            self.stage = Stage::Summary;
+            self.dwell_since = None;
+            self.release_press();
+        }
+        self.sync_ghost();
+        let summary = self.stage == Stage::Summary;
+        let open = self.stage.is_open();
+        self.view = if self.stage == Stage::Rest && self.transient_until.is_some_and(|t| t > now) {
             View::Volume
         } else {
             match self.primary {
@@ -824,16 +918,19 @@ impl Notch {
                 None => View::Idle,
             }
         };
-        let open = self.expanded && self.view != View::Volume;
-        let retract = self.ghost && self.in_band && !open;
-        let g = target_geo(self.geo_in(open, self.peek, retract));
+        let retract = self.ghost && self.ghost_block;
+        let geo = self.geo_in(self.stage, retract);
+        let mini = geo.mini();
+        let closed_content = !open && !retract && !mini;
+        let music_wings = self.cfg.wings || summary;
+        let g = target_geo(geo);
         let was_open = self.face.open;
         let (resp, damp) = if open && !was_open {
             (0.42, 0.80) // открытие: живая пружина с небольшим перелётом
         } else if !open && was_open {
             (0.45, 1.00) // закрытие: спокойно, без отскока
         } else {
-            (0.38, 0.82) // подглядывание и смена состояния
+            (0.38, 0.90) // смена компактной формы
         };
         tune(&mut self.sw, g.w * s, resp, damp);
         tune(&mut self.sh, g.h * s, resp, damp);
@@ -843,16 +940,15 @@ impl Notch {
         self.glassy.set(if open { 1.0 } else { 0.6 });
         self.shadow.set(if open || self.view == View::Volume {
             1.0
-        } else if self.peek && !retract {
+        } else if summary {
             0.35
-        } else if self.cfg.style.floating() && !retract {
+        } else if self.cfg.style.floating() && !retract && !mini {
             0.25 // пилюля чуть парит над окнами
         } else {
             0.0
         });
-        self.hover_k.set(if self.hover { 1.0 } else { 0.0 });
-        // кружок второй активности (в раскрытом виде, в HUD и у тонкой чёлки его нет)
-        let show_bubble = !open && self.view != View::Volume && self.secondary.is_some() && !retract && self.cfg.style != Style::Thin;
+        self.hover_k.set(if self.hover && self.stage != Stage::Rest { 1.0 } else { 0.0 });
+        let show_bubble = closed_content && self.view != View::Volume && self.secondary.is_some();
         if show_bubble {
             self.bubble_kind = self.secondary;
             if self.bubble.target < 0.5 {
@@ -861,7 +957,12 @@ impl Notch {
         } else if self.bubble.target > 0.5 {
             tune(&mut self.bubble, 0.0, 0.22, 1.0);
         }
-        let face = Face { view: self.view, open };
+        let view = match self.view {
+            View::Music if !open && (!closed_content || !music_wings) => View::Idle,
+            View::Call if !open && !closed_content => View::Idle,
+            view => view,
+        };
+        let face = Face { view, open, summary: summary && matches!(view, View::Music | View::Call) };
         if face != self.face {
             self.face = face;
             // старое содержимое уходит быстро, новое войдёт, когда старое погаснет
@@ -869,11 +970,10 @@ impl Notch {
         } else if self.shown == self.face {
             tune(&mut self.content, 1.0, 0.32, 1.0);
         }
-        let closed_content = !open && !retract && self.cfg.style != Style::Thin;
         unsafe {
             // Волна рисуется только в закрытой чёлке с крыльями.
             // кадры по таймеру шли бы впустую (одна и та же картинка 24 раза в секунду)
-            if self.view == View::Music && closed_content && self.cfg.wings && self.music_playing() {
+            if face.view == View::Music && !open && self.music_playing() {
                 SetTimer(Some(self.hwnd), T_BARS, 42, None);
             } else {
                 let _ = KillTimer(Some(self.hwnd), T_BARS);
@@ -881,7 +981,7 @@ impl Notch {
             // прогресс трека в раскрытом виде, длительность звонка раз в секунду, пока её видно
             if open && self.view == View::Music {
                 SetTimer(Some(self.hwnd), T_PROGRESS, 500, None);
-            } else if self.view == View::Call && (open || closed_content) {
+            } else if face.view == View::Call {
                 SetTimer(Some(self.hwnd), T_PROGRESS, 1000, None);
             } else {
                 let _ = KillTimer(Some(self.hwnd), T_PROGRESS);
@@ -893,9 +993,9 @@ impl Notch {
 
     // ---------------- пропуск кликов ----------------
 
-    /// Закрытая форма в текущем виде (логические px, без подглядывания).
+    /// Форма в покое в текущем виде (логические px).
     fn closed_geo(&self) -> Geo {
-        target_geo(self.geo_in(false, false, false))
+        target_geo(self.geo_in(Stage::Rest, false))
     }
 
     /// Ширина закрытой чёлки (физические пиксели) в текущем виде.
@@ -931,21 +1031,27 @@ impl Notch {
         RECT { left: cx - half, top: self.wy, right: cx + half, bottom: self.wy + (BAND_H * self.s).round() as i32 }
     }
 
-    /// Курсор «над чёлкой» в призрачном режиме (с небольшим запасом).
-    fn over_rect(&self) -> RECT {
+    fn closed_shape(&self) -> Shape {
         let g = self.closed_geo();
-        let half = (g.w * self.s / 2.0 + 4.0 * self.s).round() as i32;
-        let cx = self.screen_cx();
-        RECT { left: cx - half, top: self.wy, right: cx + half, bottom: self.wy + ((g.gap + g.h.max(6.0) + 4.0) * self.s).round() as i32 }
+        Shape {
+            cx: self.g.w as f32 / 2.0,
+            w: (g.w - 2.0 * g.sh) * self.s,
+            h: g.h * self.s,
+            r: g.r * self.s,
+            ss: g.sh * self.s,
+            gap: g.gap * self.s,
+            floating: self.cfg.style.floating(),
+        }
     }
 
     fn ghost_wanted(&self) -> bool {
-        self.cfg.clickthrough && self.cover && !self.expanded && self.intro_step == 0 && self.exiting == 0 && !self.hidden_fullscreen
+        self.cfg.clickthrough && self.cover && self.stage == Stage::Rest
+            && self.intro_step == 0 && self.exiting == 0 && !self.fullscreen
     }
 
     /// Запомнить, где курсор, если форма или окно меняются под ним (см. still_pt).
     fn note_still(&mut self) {
-        if self.hover {
+        if self.hover || self.dwell_since.is_some() {
             return;
         }
         let mut p = POINT::default();
@@ -970,6 +1076,24 @@ impl Notch {
         self.need_frame = true;
     }
 
+    fn enter_hover(&mut self, x: f32, y: f32) {
+        self.hover = true;
+        self.mouse = (x, y);
+        self.hover_k.set(if self.stage == Stage::Rest { 0.0 } else { 1.0 });
+        self.outside_since = None;
+    }
+
+    fn clear_hover(&mut self) {
+        self.hover = false;
+        self.dwell_since = None;
+        self.mouse = (-1.0, -1.0);
+        self.hover_k.set(0.0);
+        for b in &mut self.btn_hot {
+            b.set(0.0);
+        }
+        self.release_press();
+    }
+
     /// Включить или выключить призрачный режим по текущему состоянию.
     fn sync_ghost(&mut self) {
         let want = self.ghost_wanted();
@@ -981,26 +1105,16 @@ impl Notch {
         if want {
             // клики уходят в окно под чёлкой; наведение дальше отслеживает таймер
             let mut p = POINT::default();
-            self.ghost_anchor = unsafe { GetCursorPos(&mut p) }.ok().map(|_| p);
-            self.ghost_opened = false;
-            self.hover = false;
-            self.hover_k.set(0.0);
-            for b in self.btn_hot.iter_mut() {
-                b.set(0.0);
-            }
-            self.release_press();
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), T_OPEN);
-            }
+            self.ghost_cursor = unsafe { GetCursorPos(&mut p) }.ok().map(|_| p);
+            self.clear_hover();
         } else {
             self.in_band = false;
-            self.ghost_anchor = None;
-            self.over_since = None;
+            self.ghost_cursor = None;
             self.ghost_block = false;
-            // окно снова ловит мышь: если курсор уже стоит над ним, это не наведение
-            self.note_still();
-            if !self.expanded && !self.hover {
-                self.peek = false;
+            if self.stage == Stage::Rest {
+                self.dwell_since = None;
+                // Окно снова ловит мышь. Положение курсора могло остаться прежним.
+                self.note_still();
             }
         }
         self.need_frame = true;
@@ -1013,74 +1127,114 @@ impl Notch {
         }
     }
 
-    /// Призрачная чёлка: курсор продержался над ней, раскрываемся и снова принимаем клики.
-    fn ghost_open(&mut self) {
-        self.over_since = None;
-        self.ghost_opened = true;
-        self.leave_armed = false;
-        self.expanded = true;
-        self.peek = true;
+    fn track_dwell(&mut self, p: POINT, now: Instant) {
+        let (wait, next) = match self.stage {
+            Stage::Rest => {
+                if (p.x - self.dwell_anchor.x).abs() > HOVER_STILL_PX
+                    || (p.y - self.dwell_anchor.y).abs() > HOVER_STILL_PX
+                {
+                    self.dwell_since = None;
+                }
+                (Duration::from_millis(u64::from(self.cfg.hover_ms.max(HOVER_MIN_MS))), Stage::Summary)
+            }
+            Stage::Summary if self.primary.is_some() => (EXPAND_DWELL, Stage::Open { clicked: false }),
+            _ => {
+                self.dwell_since = None;
+                return;
+            }
+        };
+        let Some(since) = self.dwell_since else {
+            self.dwell_since = Some(now);
+            self.dwell_anchor = p;
+            return;
+        };
+        if now.duration_since(since) >= wait {
+            self.stage = next;
+            self.dwell_since = Some(now);
+            self.enter_hover((p.x - self.wx) as f32, (p.y - self.wy) as f32);
+            self.retarget();
+        }
+    }
+
+    /// Общий таймер отслеживает курсор даже при пропуске кликов и после смены формы.
+    fn track_tick(&mut self, p: POINT, buttons: u8, pressed: bool, now: Instant) {
+        if self.intro_step > 0 || self.exiting > 0 {
+            return;
+        }
+        let (x, y) = ((p.x - self.wx) as f32, (p.y - self.wy) as f32);
+        let inside = self.point_in_shape(x, y);
+        if self.ghost {
+            self.in_band = rc_contains(&self.band_rect(), p);
+            let moved = self.ghost_cursor.replace(p) != Some(p);
+            if self.ghost_block {
+                if !self.closed_shape().contains(x, y, self.glass.is_some()) {
+                    self.ghost_block = false;
+                    self.retarget();
+                }
+                return;
+            }
+            if inside {
+                if buttons != 0 {
+                    // После клика по вкладке ждём, пока курсор уйдёт с исходной формы.
+                    self.ghost_block = true;
+                    self.dwell_since = None;
+                    self.retarget();
+                } else if moved || self.dwell_since.is_some() {
+                    // Рост чёлки под неподвижным курсором не начинает отсчёт.
+                    self.track_dwell(p, now);
+                }
+            } else {
+                self.dwell_since = None;
+            }
+            return;
+        }
+
+        if inside || self.point_in_bubble(x, y) {
+            self.outside_since = None;
+            if inside && buttons == 0 && (self.hover || self.stage == Stage::Summary) {
+                self.track_dwell(p, now);
+            } else {
+                self.dwell_since = None;
+            }
+        } else {
+            if self.hover {
+                self.clear_hover();
+            }
+            if self.stage == Stage::Rest {
+                return;
+            }
+            let outside = *self.outside_since.get_or_insert(now);
+            if (self.stage.is_open() && self.view == View::Music && pressed)
+                || now.duration_since(outside) >= LEAVE_DWELL
+            {
+                self.close_card();
+            }
+        }
+    }
+
+    fn close_card(&mut self) {
+        self.stage = Stage::Rest;
+        self.outside_since = None;
+        self.clear_hover();
+        self.note_still();
         self.retarget();
     }
 
-    /// Тик слежения за курсором (таймер служебного окна). p: позиция курсора на экране.
-    fn track_tick(&mut self, p: POINT) {
-        if self.hidden_fullscreen {
-            self.in_band = false;
+    fn set_fullscreen(&mut self, fullscreen: bool) {
+        if self.fullscreen == fullscreen || self.exiting > 0 {
             return;
         }
-        if self.ghost {
-            if self.ghost_anchor == Some(p) {
-                return;
-            }
-            self.ghost_anchor = None;
-            let band = rc_contains(&self.band_rect(), p);
-            if band != self.in_band {
-                // курсор подошёл: чёлка уезжает в тонкую полоску и открывает то, что под ней
-                self.in_band = band;
-                self.retarget();
-            }
-            if rc_contains(&self.over_rect(), p) {
-                if self.ghost_block {
-                    return;
-                }
-                if mouse_buttons_down() {
-                    // нажатие по вкладке или кнопке под чёлкой: это не наведение на чёлку
-                    self.ghost_block = true;
-                    self.over_since = None;
-                    return;
-                }
-                let dwell = Duration::from_millis((self.cfg.hover_ms.max(GHOST_DWELL_MIN_MS) + GHOST_DWELL_EXTRA_MS) as u64);
-                match self.over_since {
-                    None => {
-                        self.over_since = Some(Instant::now());
-                        self.over_anchor = p;
-                    }
-                    Some(_) if (p.x - self.over_anchor.x).abs() > GHOST_STILL_PX || (p.y - self.over_anchor.y).abs() > GHOST_STILL_PX => {
-                        // курсор едет мимо (по вкладкам): отсчёт заново
-                        self.over_since = Some(Instant::now());
-                        self.over_anchor = p;
-                    }
-                    Some(t) if t.elapsed() >= dwell => self.ghost_open(),
-                    _ => {}
-                }
-            } else {
-                self.over_since = None;
-                self.ghost_block = false;
-            }
-        } else {
-            self.in_band = false;
-            if self.ghost_opened && self.expanded && !self.hover && !self.leave_armed {
-                // раскрылись без движения мыши над окном: уход курсора ловим здесь
-                let (x, y) = ((p.x - self.wx) as f32, (p.y - self.wy) as f32);
-                if !self.point_in_shape(x, y) {
-                    self.leave_armed = true;
-                    unsafe {
-                        SetTimer(Some(self.hwnd), T_LEAVE, 150, None);
-                    }
-                }
+        self.fullscreen = fullscreen;
+        self.transient_until = None;
+        if self.intro_step > 0 {
+            self.intro_step = 0;
+            self.intro_t = None;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), T_INTRO);
             }
         }
+        self.close_card();
+        defer(Act::Topmost(self.hwnd));
     }
 
     /// Кружок второй активности: центр и радиус (физические px). wmain: полная ширина чёлки.
@@ -1164,16 +1318,15 @@ impl Notch {
     }
 
     pub fn wants_frames(&self) -> bool {
-        if self.hidden_fullscreen {
-            return false;
-        }
-        self.need_frame || self.intro_t.is_some() || self.mic_transition.is_some() || !self.springs_settled()
+        self.need_frame || self.intro_t.is_some() || self.mic_transition.is_some() || self.out_transition.is_some() || !self.springs_settled()
     }
 
     pub fn frame(&mut self) {
         let now = Instant::now();
-        if self.mic_transition.is_some_and(|(start, _)| now.duration_since(start) >= MIC_ANIMATION) {
-            self.mic_transition = None;
+        for transition in [&mut self.mic_transition, &mut self.out_transition] {
+            if transition.is_some_and(|(start, _)| now.duration_since(start) >= MUTE_ANIMATION) {
+                *transition = None;
+            }
         }
         let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.0, 0.05);
         self.last_frame = now;
@@ -1211,7 +1364,7 @@ impl Notch {
             self.exit_next();
             return;
         }
-        let level = if self.view == View::Music && self.music_playing() {
+        let level = if self.face.view == View::Music && self.music_playing() {
             if self.last_peak_sample.elapsed() >= Duration::from_millis(300) {
                 self.last_peak_sample = now;
                 self.music_peak = self.audio.borrow().peak().clamp(0.0, 1.0).sqrt();
@@ -1297,7 +1450,7 @@ impl Notch {
             let sq = self.squeeze.value.max(0.5);
             // содержимое рисуется в размерах без сжатия, сжатие делает общий масштаб
             let (w0, h0) = (w / sq, h / sq);
-            let closed_ok = self.cfg.style != Style::Thin && h0 > 16.0 * self.s;
+            let closed_ok = h0 > 16.0 * self.s;
             if a > 0.01 && h > 8.0 {
                 // содержимое не вылезает за форму; вход: прозрачность и масштаб 0.94 -> 1 от верхнего центра
                 let geo = self.g.d2d_factory.CreateRoundedRectangleGeometry(&rr).ok();
@@ -1320,7 +1473,7 @@ impl Notch {
                     (View::Idle, true) => self.draw_idle_open(cx, w0, h0, a),
                     (View::Music, true) => self.draw_music_open(cx, w0, h0, a),
                     (View::Call, true) => self.draw_call_open(cx, w0, h0, a),
-                    (View::Music, false) if self.cfg.wings && closed_ok => self.draw_music_wings(cx, w0, h0, a),
+                    (View::Music, false) if closed_ok => self.draw_music_wings(cx, w0, h0, a),
                     (View::Call, false) if closed_ok => self.draw_call_wings(cx, w0, h0, a),
                     (View::Volume, _) => self.draw_volume(cx, w0, h0, a),
                     _ => {}
@@ -1475,6 +1628,11 @@ impl Notch {
         let wave = rect(r - 8.0 * s - side, cy - side / 2.0, r - 8.0 * s, cy + side / 2.0);
         let alpha = (0.6 + 0.4 * self.music_level) * Self::stagger(a, 1);
         self.text("\u{F61F}", &self.fonts.icon, wave, color(1.0, 1.0, 1.0, alpha), DWRITE_TEXT_ALIGNMENT_CENTER);
+        if self.shown.summary && w >= 145.0 * s {
+            let label = if self.music_playing() { "Сейчас играет" } else { "На паузе" };
+            self.text(label, &self.fonts.small, rect(l + 32.0 * s, 0.0, r - 32.0 * s, h),
+                color(1.0, 1.0, 1.0, 0.85 * Self::stagger(a, 1)), DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
     }
 
     /// Компактная музыка как в Dynamic Island: обложка 50 слева, название и исполнитель рядом,
@@ -1530,32 +1688,34 @@ impl Notch {
             let k = self.press[i].value;
             let half = bw / 2.0 * k;
             let hot = self.btn_hot[i].value;
-            if hot > 0.01 {
-                unsafe {
-                    self.brush.SetColor(&color(1.0, 1.0, 1.0, 0.09 * hot * ba));
-                    let e = D2D1_ELLIPSE { point: windows_numerics::Vector2 { x: bx, y: by }, radiusX: half + 3.0 * s, radiusY: half + 3.0 * s };
-                    self.g.d2d.FillEllipse(&e, &self.brush);
-                }
-            }
+            self.draw_glass_button(bx, by, half + 3.0 * s * k, hot, 0.0, ba);
             let f = if *cmd == B_TOGGLE { &self.fonts.icon_big } else { &self.fonts.icon_mid };
             self.text(glyph, f, rect(bx - half, by - half, bx + half, by + half), color(1.0, 1.0, 1.0, (0.85 + 0.15 * hot) * ba), DWRITE_TEXT_ALIGNMENT_CENTER);
             self.buttons.push(Btn { rc: rect(bx - step / 2.0, by - bw / 2.0 - 3.0 * s, bx + step / 2.0, by + bw / 2.0 + 3.0 * s), cmd: *cmd });
         }
     }
 
-    /// Доля штриха и амплитуда однократного красного импульса.
-    fn mic_visual(&self, now: Instant) -> (f32, f32) {
-        let muted = self.call.as_ref().is_some_and(CallInfo::effective_mic_muted);
-        let end = if muted { 1.0 } else { 0.0 };
-        let Some((start, from)) = self.mic_transition else { return (end, 0.0) };
-        let t = (now.duration_since(start).as_secs_f32() / MIC_ANIMATION.as_secs_f32()).min(1.0);
-        let pulse = if muted { (std::f32::consts::PI * t).sin().max(0.0) } else { 0.0 };
-        (lerp(from, end, smooth(0.0, 1.0, t)), pulse)
+    fn draw_glass_button(&self, x: f32, y: f32, r: f32, hot: f32, muted: f32, a: f32) {
+        use windows_numerics::Vector2;
+        let d = &self.g.d2d;
+        let ellipse = D2D1_ELLIPSE { point: Vector2 { x, y }, radiusX: r, radiusY: r };
+        unsafe {
+            self.brush.SetColor(&color(0.84 + 0.12 * muted, 0.89 - 0.54 * muted, 0.97 - 0.64 * muted, (0.12 + 0.08 * hot + 0.06 * muted) * a));
+            d.FillEllipse(&ellipse, &self.brush);
+            if let Some(glint) = &self.button_glint {
+                glint.SetStartPoint(Vector2 { x, y: y - r });
+                glint.SetEndPoint(Vector2 { x, y: y + r });
+                glint.SetOpacity((0.78 + 0.22 * hot) * a);
+                d.FillEllipse(&ellipse, glint);
+            }
+            self.brush.SetColor(&color(0.94, 0.97, 1.0, (0.19 + 0.11 * hot) * a));
+            d.DrawEllipse(&ellipse, &self.brush, (0.7 * self.s).max(1.0), None);
+        }
     }
 
-    fn draw_mic(&self, rc: D2D_RECT_F, c: D2D1_COLOR_F, slash: f32, pulse: f32) {
+    fn draw_mute_icon(&self, glyph: &str, rc: D2D_RECT_F, c: D2D1_COLOR_F, slash: f32, pulse: f32) {
         use windows_numerics::Vector2;
-        self.text("\u{E720}", &self.fonts.icon, rc, c, DWRITE_TEXT_ALIGNMENT_CENTER);
+        self.text(glyph, &self.fonts.icon, rc, c, DWRITE_TEXT_ALIGNMENT_CENTER);
         let x = (rc.left + rc.right) / 2.0;
         let y = (rc.top + rc.bottom) / 2.0;
         let span = (rc.right - rc.left) * 0.37;
@@ -1578,13 +1738,14 @@ impl Notch {
     }
 
     fn draw_call_icon(&self, rc: D2D_RECT_F, a: f32) {
-        let (slash, pulse) = self.mic_visual(Instant::now());
+        let muted = self.call.as_ref().is_some_and(CallInfo::effective_mic_muted);
+        let (slash, pulse) = mute_visual(muted, self.mic_transition, Instant::now());
         let mic = smooth(0.0, 0.45, slash);
         if mic < 0.99 {
             self.text("\u{E717}", &self.fonts.icon, rc, color(GREEN.0, GREEN.1, GREEN.2, a * (1.0 - mic)), DWRITE_TEXT_ALIGNMENT_CENTER);
         }
         if mic > 0.01 {
-            self.draw_mic(rc, color(RED.0, RED.1, RED.2, a * mic), slash, pulse);
+            self.draw_mute_icon("\u{E720}", rc, color(RED.0, RED.1, RED.2, a * mic), slash, pulse);
         }
     }
 
@@ -1599,7 +1760,16 @@ impl Notch {
         let a0 = Self::stagger(a, 0);
         let rc = rect(l + 8.0 * s, cy - side / 2.0, l + 8.0 * s + side, cy + side / 2.0);
         self.draw_call_icon(rc, a0);
+        let (out, pulse) = mute_visual(c.out_muted, self.out_transition, Instant::now());
+        if out > 0.01 {
+            let rc = rect(rc.left + 22.0 * s, rc.top, rc.right + 22.0 * s, rc.bottom);
+            self.draw_mute_icon("\u{E7F6}", rc, color(RED.0, RED.1, RED.2, a0 * smooth(0.0, 0.45, out)), out, pulse);
+        }
         self.text(&c.duration_text(), &self.fonts.sub, rect(r - 80.0 * s, 0.0, r - 10.0 * s, h), color(GREEN.0, GREEN.1, GREEN.2, Self::stagger(a, 1)), DWRITE_TEXT_ALIGNMENT_TRAILING);
+        if self.shown.summary && w >= 165.0 * s {
+            self.text(&c.app, &self.fonts.small, rect(l + 54.0 * s, 0.0, r - 70.0 * s, h),
+                color(1.0, 1.0, 1.0, 0.85 * Self::stagger(a, 1)), DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
     }
 
     /// Раскрытый звонок: имя программы, длительность и действия звонка.
@@ -1622,9 +1792,11 @@ impl Notch {
         self.text("\u{E717}", &self.fonts.icon_mid, rect(l + pad, top, l + pad + av, top + av), color(1.0, 1.0, 1.0, a0), DWRITE_TEXT_ALIGNMENT_CENTER);
         let tx = l + pad + av + 11.0 * s;
         self.text(&c.app, &self.fonts.title, rect(tx, top + 1.0 * s, r - pad - 60.0 * s, top + 20.0 * s), color(1.0, 1.0, 1.0, Self::stagger(a, 1)), DWRITE_TEXT_ALIGNMENT_LEADING);
-        let (slash, pulse) = self.mic_visual(Instant::now());
+        let now = Instant::now();
         let muted = c.effective_mic_muted();
-        let can_toggle_out = c.can_toggle_out();
+        let (mic, mic_pulse) = mute_visual(muted, self.mic_transition, now);
+        let (out, out_pulse) = mute_visual(c.out_muted, self.out_transition, now);
+        let can_toggle_out = self.can_toggle_call_out(&c);
         let mic_needs_hotkey = c.is_discord() && !c.discord.can_toggle_mic && self.cfg.mic.is_none();
         let out_tip = if c.out_muted { "Включить звук звонка" } else { "Выключить звук звонка" };
         let sub = if can_toggle_out && self.btn_hot[1].target > 0.5 && self.btn_hot[1].value > 0.8 {
@@ -1649,35 +1821,27 @@ impl Notch {
         } else {
             "Выкл. микрофон"
         };
-        let mut items: Vec<(u8, &str, &str, f32)> = vec![(B_MIC, "", mic_label, slash)];
-        if can_toggle_out {
-            items.push((B_OUT, "\u{E7F6}", if c.out_muted { "Слышать" } else { "Не слышать" }, if c.out_muted { 1.0 } else { 0.0 }));
+        let mut items = vec![(B_MIC, "\u{E720}", mic_label, mic, mic_pulse, c.discord.deafened)];
+        if can_toggle_out || c.is_discord() || c.out_muted {
+            items.push((B_OUT, "\u{E7F6}", if c.out_muted { "Слышать" } else { "Не слышать" }, out, out_pulse, !can_toggle_out));
         }
-        items.push((B_OPEN, "\u{E8A7}", "Окно звонка", 0.0));
+        items.push((B_OPEN, "\u{E8A7}", "Окно звонка", 0.0, 0.0, false));
         let ba = Self::stagger(a, 3);
         let d = 34.0 * s;
         let step = 86.0 * s;
         let by = top + av + 10.0 * s + d / 2.0;
         let x0 = cx - step * (items.len() as f32 - 1.0) / 2.0;
-        for (i, &(cmd, glyph, label, selected)) in items.iter().enumerate() {
+        for (i, &(cmd, glyph, label, slash, pulse, dim)) in items.iter().enumerate() {
             let bx = x0 + step * i as f32;
-            let dim = cmd == B_MIC && c.discord.deafened;
             let k = if dim { 1.0 } else { self.press[i].value };
             let hot = if dim { 0.0 } else { self.btn_hot[i].value };
             let rad = d / 2.0 * k;
-            let fill_alpha = lerp(0.14 + 0.07 * hot, if dim { 0.50 } else { 0.88 + 0.08 * hot }, selected);
-            let fill = color(1.0, 1.0, 1.0, fill_alpha * ba);
-            let tone = 1.0 - selected;
-            let fg = color(tone, tone, tone, ba);
-            unsafe {
-                self.brush.SetColor(&fill);
-                let e = D2D1_ELLIPSE { point: windows_numerics::Vector2 { x: bx, y: by }, radiusX: rad, radiusY: rad };
-                self.g.d2d.FillEllipse(&e, &self.brush);
-            }
+            self.draw_glass_button(bx, by, rad, hot, slash, ba);
+            let fg = color(1.0, lerp(1.0, 0.6, slash), lerp(1.0, 0.57, slash), ba);
             let g = 9.0 * s * k;
             let grc = rect(bx - g, by - g, bx + g, by + g);
-            if cmd == B_MIC {
-                self.draw_mic(grc, fg, slash, pulse);
+            if cmd == B_MIC || cmd == B_OUT {
+                self.draw_mute_icon(glyph, grc, fg, slash, pulse);
             } else {
                 self.text(glyph, &self.fonts.icon, rect(bx - rad, by - rad, bx + rad, by + rad), fg, DWRITE_TEXT_ALIGNMENT_CENTER);
             }
@@ -1727,31 +1891,24 @@ impl Notch {
     // ---------------- ввод и события ----------------
 
     fn point_in_shape(&self, x: f32, y: f32) -> bool {
-        let Shape { cx, w, h, ss, gap, .. } = self.shape();
-        let m = 6.0 * self.s;
-        x >= cx - w / 2.0 - ss - m && x <= cx + w / 2.0 + ss + m && y >= (gap - m).max(0.0) && y <= gap + h + m
+        self.shape().contains(x, y, self.glass.is_some())
     }
 
     fn point_in_bubble(&self, x: f32, y: f32) -> bool {
         if self.bubble.target < 0.5 || self.bubble_kind.is_none() {
             return false;
         }
-        let (bx, by, rad) = self.bubble_geo(self.sw.value);
+        let (bx, by, rad) = self.bubble_geo(self.sw.value * self.squeeze.value);
+        let rad = rad * self.bubble.value.max(0.0) * self.bubble_press.value;
         let (dx, dy) = (x - bx, y - by);
-        dx * dx + dy * dy <= (rad + 4.0 * self.s) * (rad + 4.0 * self.s)
+        rad >= 0.5 && dx.hypot(dy) <= rad + HIT_MARGIN
     }
 
     fn button_at(&self, x: f32, y: f32) -> Option<usize> {
-        self.buttons.iter().position(|b| x >= b.rc.left && x <= b.rc.right && y >= b.rc.top && y <= b.rc.bottom)
-    }
-
-    /// Курсор сейчас внутри формы (по GetCursorPos, а не по последнему сообщению).
-    fn cursor_in_shape(&self) -> bool {
-        let mut p = POINT::default();
-        if unsafe { GetCursorPos(&mut p) }.is_err() {
-            return false;
+        if !self.face.open || self.shown != self.face {
+            return None;
         }
-        self.point_in_shape((p.x - self.wx) as f32, (p.y - self.wy) as f32)
+        self.buttons.iter().position(|b| x >= b.rc.left && x <= b.rc.right && y >= b.rc.top && y <= b.rc.bottom)
     }
 
     fn track_mouse_leave(&self) {
@@ -1773,11 +1930,7 @@ impl Notch {
                 }
             }
             B_OUT => self.toggle_call_out(),
-            B_OPEN => {
-                if let Some(c) = &self.call {
-                    calls::open_app(c);
-                }
-            }
+            B_OPEN => self.open_call(),
             _ => {}
         }
     }
@@ -1797,22 +1950,52 @@ impl Notch {
         false
     }
 
-    fn toggle_call_out(&self) {
-        let Some(call) = self.call.as_ref().filter(|call| call.can_toggle_out()) else { return };
+    fn can_toggle_call_out(&self, call: &CallInfo) -> bool {
         if call.is_discord() {
-            calls::command(calls::Cmd::Discord(call.exe.clone(), call.since, DiscordAction::Out, None));
+            call.can_use_discord(DiscordAction::Out, self.cfg.out)
         } else {
+            call.can_toggle_out()
+        }
+    }
+
+    fn toggle_call_out(&self) {
+        let Some(call) = &self.call else { return };
+        if call.is_discord() {
+            calls::toggle_discord_out(call);
+        } else if call.can_toggle_out() {
             calls::command(calls::Cmd::ToggleOut(call.since));
+        }
+    }
+
+    fn open_call(&self) {
+        if let Some(c) = &self.call {
+            let shape = self.shape();
+            let x = self.screen_cx();
+            let y = self.wy + shape.gap.round() as i32;
+            let half = (18.0 * self.s).round() as i32;
+            let h = (10.0 * self.s).round() as i32;
+            defer(Act::OpenCall(c.clone(), RECT { left: x - half, top: y, right: x + half, bottom: y + h }));
         }
     }
 
     fn on_message(&mut self, msg: u32, wp: WPARAM, lp: LPARAM, ev: &mut Vec<Ev>) -> Option<LRESULT> {
         match msg {
+            WM_NCHITTEST => {
+                let x = lp.0 as i16 as i32 - self.wx;
+                let y = (lp.0 >> 16) as i16 as i32 - self.wy;
+                let inside = self.point_in_shape(x as f32, y as f32) || self.point_in_bubble(x as f32, y as f32);
+                Some(LRESULT(if inside && !self.ghost { HTCLIENT as isize } else { HTTRANSPARENT as isize }))
+            }
             WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
             WM_MOUSEMOVE => {
                 let x = (lp.0 & 0xffff) as i16 as f32;
                 let y = ((lp.0 >> 16) & 0xffff) as i16 as f32;
                 if self.intro_step > 0 || self.exiting > 0 || self.ghost {
+                    return Some(LRESULT(0));
+                }
+                let inside = self.point_in_shape(x, y);
+                if !inside && !self.point_in_bubble(x, y) {
+                    self.clear_hover();
                     return Some(LRESULT(0));
                 }
                 let pt = POINT { x: self.wx + x as i32, y: self.wy + y as i32 };
@@ -1821,46 +2004,28 @@ impl Notch {
                     return Some(LRESULT(0));
                 }
                 self.still_pt = None;
-                self.mouse = (x, y);
                 if !self.hover {
                     // курсор вошёл: свежая проверка, не лежит ли под закрытой чёлкой чужое окно
                     // (события окон ловят не всё, например развёртывание уже активного окна)
-                    if self.cfg.clickthrough && !self.expanded {
+                    if inside && self.cfg.clickthrough && !self.fullscreen && self.stage == Stage::Rest {
                         self.cover = covered(&[(self.closed_screen_rect(), self.mon_rect())])[0];
                         self.sync_ghost();
                         if self.ghost {
-                            self.ghost_anchor = None; // сюда попали из движения мыши, отсчёт можно начать
+                            self.ghost_cursor = None; // сюда попали из движения мыши, отсчёт можно начать
                             self.in_band = true;
                             self.retarget();
                             return Some(LRESULT(0));
                         }
                     }
-                    self.hover = true;
-                    self.leave_armed = false;
                     if !self.popup_hover {
                         self.track_mouse_leave();
                     }
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd), T_LEAVE);
-                    }
                 }
-                let inside = self.point_in_shape(x, y);
-                if inside && !self.peek && !self.expanded && !mouse_buttons_down() {
-                    // сразу лёгкое «подглядывание», раскрытие через hover_ms непрерывного наведения
-                    self.peek = true;
-                    unsafe {
-                        SetTimer(Some(self.hwnd), T_OPEN, self.cfg.hover_ms.max(1), None);
-                    }
-                    self.retarget();
-                } else if !inside && self.peek && !self.expanded {
-                    // ушёл с формы на кружок или в запас окна: не раскрываться
-                    self.peek = false;
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd), T_OPEN);
-                    }
-                    self.retarget();
+                self.enter_hover(x, y);
+                if !inside {
+                    self.dwell_since = None;
                 }
-                let hot = self.button_at(x, y);
+                let hot = if inside { self.button_at(x, y) } else { None };
                 for i in 0..NB {
                     self.btn_hot[i].set(if hot == Some(i) { 1.0 } else { 0.0 });
                 }
@@ -1869,23 +2034,8 @@ impl Notch {
             }
             WM_MOUSELEAVE_ if self.popup_hover => Some(LRESULT(0)),
             WM_MOUSELEAVE_ => {
-                self.hover = false;
-                self.mouse = (-1.0, -1.0);
-                for b in self.btn_hot.iter_mut() {
-                    b.set(0.0);
-                }
-                self.hover_k.set(0.0);
-                // кнопку отпустили за окном: сжатие не должно залипнуть
-                self.release_press();
-                self.need_frame = true;
-                if self.ghost {
-                    // окно стало прозрачным для мыши: наведением занимается таймер
-                    return Some(LRESULT(0));
-                }
-                self.leave_armed = true;
-                unsafe {
-                    let _ = KillTimer(Some(self.hwnd), T_OPEN);
-                    SetTimer(Some(self.hwnd), T_LEAVE, 150, None);
+                if !self.ghost {
+                    self.clear_hover();
                 }
                 Some(LRESULT(0))
             }
@@ -1895,10 +2045,8 @@ impl Notch {
                 if self.intro_step > 0 || self.exiting > 0 {
                     return Some(LRESULT(0));
                 }
-                unsafe {
-                    let _ = KillTimer(Some(self.hwnd), T_OPEN);
-                }
-                if let Some(i) = self.button_at(x, y) {
+                self.dwell_since = None;
+                if let Some(i) = self.button_at(x, y).filter(|_| self.point_in_shape(x, y)) {
                     self.pressed = Some(i);
                     tune(&mut self.press[i], 0.88, 0.18, 1.0);
                 } else if self.point_in_bubble(x, y) {
@@ -1917,7 +2065,7 @@ impl Notch {
                 let y = ((lp.0 >> 16) & 0xffff) as i16 as f32;
                 if let Some(i) = self.pressed.take() {
                     tune(&mut self.press[i], 1.0, 0.30, 0.55); // отпускание с отскоком
-                    if self.button_at(x, y) == Some(i) {
+                    if self.point_in_shape(x, y) && self.button_at(x, y) == Some(i) {
                         let cmd = self.buttons[i].cmd;
                         self.button_cmd(cmd, ev);
                     }
@@ -1931,10 +2079,9 @@ impl Notch {
                     self.body_pressed = false;
                     // отскок: перелёт за 1.0 и обратно
                     tune(&mut self.squeeze, 1.0, 0.38, 0.45);
-                    if self.point_in_shape(x, y) && !self.expanded && self.intro_step == 0 && self.exiting == 0 {
+                    if self.point_in_shape(x, y) && !self.stage.is_open() && self.intro_step == 0 && self.exiting == 0 {
                         // клик по свёрнутой чёлке: раскрыть сразу
-                        self.expanded = true;
-                        self.peek = true;
+                        self.stage = Stage::Open { clicked: true };
                         self.retarget();
                     }
                 }
@@ -1954,51 +2101,12 @@ impl Notch {
             }
             WM_TIMER => {
                 match wp.0 {
-                    T_OPEN => unsafe {
-                        let _ = KillTimer(Some(self.hwnd), T_OPEN);
-                        // раскрываемся, только если курсор всё ещё на форме и ничего не перетаскивают
-                        if self.hover && self.peek && !self.expanded {
-                            if self.cursor_in_shape() && !mouse_buttons_down() {
-                                self.expanded = true;
-                            } else {
-                                self.peek = false;
-                            }
-                            self.retarget();
-                        }
-                    },
-                    T_LEAVE => unsafe {
-                        let _ = KillTimer(Some(self.hwnd), T_LEAVE);
-                        self.leave_armed = false;
-                        if self.expanded && (menu::is_open() || crate::ccenter::is_open() || crate::mixer::is_open()) {
-                            // пока открыто меню или панель, карточка чёлки остаётся доступной
-                            self.leave_armed = true;
-                            SetTimer(Some(self.hwnd), T_LEAVE, 300, None);
-                        } else if !self.hover && !self.ghost {
-                            let mut p = POINT::default();
-                            if GetCursorPos(&mut p).is_ok() && WindowFromPoint(p) == self.hwnd
-                                && self.point_in_shape((p.x - self.wx) as f32, (p.y - self.wy) as f32)
-                            {
-                                self.hover = true;
-                                self.track_mouse_leave();
-                            } else {
-                                self.expanded = false;
-                                self.peek = false;
-                                self.ghost_opened = false;
-                                self.retarget();
-                            }
-                        }
-                    },
                     T_TRANSIENT => unsafe {
                         let _ = KillTimer(Some(self.hwnd), T_TRANSIENT);
                         self.transient_until = None;
                         self.retarget();
                     },
-                    T_PROGRESS => self.need_frame = true,
-                    T_BARS => {
-                        if !self.hidden_fullscreen {
-                            self.need_frame = true;
-                        }
-                    }
+                    T_PROGRESS | T_BARS => self.need_frame = true,
                     T_INTRO => self.intro_next(),
                     T_EXIT => self.exit_next(),
                     _ => {}
@@ -2051,7 +2159,7 @@ impl Notch {
                 };
                 items.push(item(MI_MIC, mic_label, '\u{E720}'));
             }
-            if c.can_toggle_out() {
+            if self.can_toggle_call_out(c) {
                 items.push(item(MI_OUT, if c.out_muted { "Включить звук звонка" } else { "Выключить звук звонка" }, '\u{E7F6}'));
             }
             items.push(item(MI_OPEN_CALL, &format!("Открыть {}", c.app), '\u{E8A7}'));
@@ -2103,6 +2211,7 @@ struct Island {
     fast_on: bool,
     cover_armed: bool,
     popup_mouse_down: bool,
+    tracked_buttons: u8,
     quitting: bool,
     quit_posted: bool,
     /// после смены устройства вывода громкость «меняется» сама: HUD не показываем
@@ -2243,26 +2352,19 @@ impl Island {
     fn update_fullscreen(&mut self) {
         let fullscreen = fullscreen_foreground();
         for n in &mut self.notches {
-            let hide = fullscreen.is_some_and(|(monitor, rc)| {
-                monitor == n.hmon && rc.left <= n.mon.left && rc.top <= n.mon.top && rc.right >= n.mon.right && rc.bottom >= n.mon.bottom
+            let full = fullscreen.is_some_and(|rc| {
+                rc.left <= n.mon.left && rc.top <= n.mon.top && rc.right >= n.mon.right && rc.bottom >= n.mon.bottom
             });
-            if hide != n.hidden_fullscreen {
-                n.hidden_fullscreen = hide;
-                defer(Act::Show(n.hwnd, !hide));
-                n.retarget();
-            }
+            n.set_fullscreen(full);
         }
     }
 
     fn housekeeping(&mut self) {
         self.update_fullscreen();
         for n in &mut self.notches {
-            if !n.hidden_fullscreen {
-                // поверх остальных (MyDockFinder тоже «поверх всех»); окно может оказаться под
-                // неподвижным курсором, и Windows пришлёт WM_MOUSEMOVE: это не наведение
-                n.note_still();
-                defer(Act::Topmost(n.hwnd));
-            }
+            // Окно может оказаться под неподвижным курсором. Это не начало наведения.
+            n.note_still();
+            defer(Act::Topmost(n.hwnd));
             // раскрытая чёлка с часами: обновить минуты
             if n.face.open && n.view == View::Idle {
                 n.need_frame = true;
@@ -2297,34 +2399,38 @@ impl Island {
         }
     }
 
-    /// Тик слежения за курсором (только пока есть призрачные чёлки).
+    /// Единый снимок курсора и кнопок для всех мониторов.
     fn track(&mut self) {
         let mut p = POINT::default();
         if unsafe { GetCursorPos(&mut p) }.is_err() {
             return;
         }
         // курсор только что зашёл в полосу у призрачной чёлки: проверим, лежит ли под ней ещё окно
-        let entered = self.notches.iter().any(|n| n.ghost && !n.in_band && !n.hidden_fullscreen && rc_contains(&n.band_rect(), p));
+        let entered = self.notches.iter().any(|n| n.ghost && !n.in_band && rc_contains(&n.band_rect(), p));
         if entered {
             self.update_cover();
         }
+        let buttons = mouse_buttons();
+        let pressed = buttons & !std::mem::replace(&mut self.tracked_buttons, buttons) != 0;
+        let now = Instant::now();
         for n in self.notches.iter_mut() {
-            n.track_tick(p);
+            n.track_tick(p, buttons, pressed, now);
         }
     }
 
-    /// Таймеры слежения: 50 мс, пока курсор у призрачной чёлки; 250 мс, пока есть призрачные; иначе ничего.
+    /// Быстрый таймер действует во время наведения, показа карточки и рядом с призрачной чёлкой.
     fn update_timers(&mut self) {
-        let live = |n: &Notch| !n.hidden_fullscreen && n.exiting == 0;
+        let live = |n: &Notch| n.exiting == 0;
         let need_fast = self
             .notches
             .iter()
-            .any(|n| live(n) && ((n.ghost && (n.in_band || n.over_since.is_some())) || (n.ghost_opened && n.expanded && !n.hover && !n.leave_armed)));
+            .any(|n| live(n) && (n.hover || n.stage != Stage::Rest || (n.ghost && n.in_band)));
         let need_slow = !need_fast && self.notches.iter().any(|n| live(n) && n.ghost);
         unsafe {
             if need_fast != self.fast_on {
                 self.fast_on = need_fast;
                 if need_fast {
+                    self.tracked_buttons = mouse_buttons();
                     SetTimer(Some(self.hub), T_FAST, FAST_MS, None);
                 } else {
                     let _ = KillTimer(Some(self.hub), T_FAST);
@@ -2360,7 +2466,7 @@ impl Island {
             return;
         }
         self.cfg = new;
-        calls::set_discord_hotkeys(new.mic, new.leave);
+        calls::set_discord_hotkeys(new.mic, new.out, new.leave);
         crate::log(&format!("чёлка: настройки {new:?}"));
         if (new.size - old.size).abs() > 0.001 || new.all_screens != old.all_screens || new.clickthrough != old.clickthrough {
             // размер, число чёлок и стиль окна (WS_EX_LAYERED) меняются пересозданием окон
@@ -2390,11 +2496,7 @@ impl Island {
                 }
             }
             MI_OUT => self.notches[notch].toggle_call_out(),
-            MI_OPEN_CALL => {
-                if let Some(c) = calls::snapshot() {
-                    calls::open_app(&c);
-                }
-            }
+            MI_OPEN_CALL => self.notches[notch].open_call(),
             MI_AUTOSTART => set_autostart(!autostart_enabled()),
             MI_RESTART => restart_self(),
             MI_EXIT => self.begin_exit_all(),
@@ -2574,7 +2676,7 @@ unsafe fn foreign_rect(h: HWND, pid: u32) -> Option<(RECT, bool)> {
     Some((r, c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd"))
 }
 
-fn fullscreen_foreground() -> Option<(isize, RECT)> {
+fn fullscreen_foreground() -> Option<RECT> {
     unsafe {
         let h = GetForegroundWindow();
         let (rc, taskbar) = foreign_rect(h, GetCurrentProcessId())?;
@@ -2589,8 +2691,7 @@ fn fullscreen_foreground() -> Option<(isize, RECT)> {
         {
             return None;
         }
-        let monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONULL).0 as isize;
-        Some((monitor, rc))
+        Some(rc)
     }
 }
 
@@ -2673,13 +2774,13 @@ fn with_isl<R>(f: impl FnOnce(&mut Island) -> R) -> Option<R> {
 /// Половина зоны строки меню в физических пикселях, включая зазор вокруг закрытой чёлки.
 pub(crate) fn menubar_half_gap(hmon: isize) -> f32 {
     with_isl(|i| {
-        let Some(n) = i.notches.iter().find(|n| n.hmon == hmon && !n.hidden_fullscreen) else { return 0.0 };
+        let Some(n) = i.notches.iter().find(|n| n.hmon == hmon) else { return 0.0 };
         let g = n.closed_geo();
         if g.h == 0.0 {
             return 0.0;
         }
         let mut half = g.w / 2.0;
-        if n.secondary.is_some() && n.view != View::Volume && n.cfg.style != Style::Thin {
+        if !n.fullscreen && n.secondary.is_some() && n.view != View::Volume && n.cfg.style != Style::Thin {
             let (x, _, r) = n.bubble_geo(g.w * n.s);
             half = (x + r - n.g.w as f32 / 2.0) / n.s;
         }
@@ -2689,7 +2790,7 @@ pub(crate) fn menubar_half_gap(hmon: isize) -> f32 {
 
 pub(crate) fn raise_over_popup() {
     with_isl(|i| {
-        for n in i.notches.iter().filter(|n| !n.hidden_fullscreen) {
+        for n in &i.notches {
             defer(Act::Topmost(n.hwnd));
         }
     });
@@ -2717,7 +2818,7 @@ pub(crate) fn route_popup_mouse(popup: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         let mut target = None;
         for n in &mut i.notches {
             let (x, y) = (p.x - n.wx, p.y - n.wy);
-            if hit == n.hwnd && !n.ghost && !n.hidden_fullscreen && (n.point_in_shape(x as f32, y as f32) || n.point_in_bubble(x as f32, y as f32)) {
+            if hit == n.hwnd && !n.ghost && (n.point_in_shape(x as f32, y as f32) || n.point_in_bubble(x as f32, y as f32)) {
                 n.popup_hover = true;
                 let local = LPARAM((x as u16 as u32 | (y as u16 as u32) << 16) as isize);
                 target = Some((n.hwnd, local));
@@ -2795,9 +2896,6 @@ fn run_deferred() {
                             SetWindowLongPtrW(h, GWL_EXSTYLE, nex);
                         }
                     }
-                    Act::Show(h, on) => {
-                        let _ = ShowWindow(h, if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
-                    }
                     Act::Topmost(h) => {
                         // поверх экрана блокировки чёлку не поднимаем
                         if !crate::lockscreen::is_showing() {
@@ -2806,6 +2904,7 @@ fn run_deferred() {
                     }
                     Act::Rebuild(force) => rebuild(force),
                     Act::OpenSettings(hinst) => crate::settings::open(hinst, crate::settings::SECTION_NOTCH),
+                    Act::OpenCall(info, origin) => calls::open_app(&info, origin),
                 }
             }
         }
@@ -2846,6 +2945,7 @@ fn rebuild(force: bool) {
     let count = fresh.len();
     with_isl(|isl| {
         isl.notches = fresh;
+        isl.update_fullscreen();
         isl.update_cover();
         isl.update_timers();
     });
@@ -2868,7 +2968,7 @@ pub fn start(hinst: HINSTANCE) -> Result<()> {
     let media = Rc::new(Media::start(hub));
     let audio = Rc::new(RefCell::new(Audio::new(hub)));
     let cfg = Cfg::load();
-    calls::set_discord_hotkeys(cfg.mic, cfg.leave);
+    calls::set_discord_hotkeys(cfg.mic, cfg.out, cfg.leave);
     calls::start(hub, cfg.calls);
     let places = places(&cfg);
     let mut notches = Vec::new();
@@ -2897,13 +2997,16 @@ pub fn start(hinst: HINSTANCE) -> Result<()> {
         fast_on: false,
         cover_armed: false,
         popup_mouse_down: false,
+        tracked_buttons: 0,
         quitting: false,
         quit_posted: false,
         vol_quiet_until: None,
         last_reconnect: Instant::now(),
     };
     isl.set_hooks(true);
+    isl.update_fullscreen();
     isl.update_cover();
+    isl.update_timers();
     unsafe {
         SetTimer(Some(hub), T_HOUSE, 1000, None);
     }
@@ -3046,6 +3149,21 @@ mod tests {
         let c = cfg_of(&[("notch_volume_ms", "2500.0"), ("notch_hover_ms", "5000")], 1.0);
         assert_eq!(c.volume_ms, 2500);
         assert_eq!(c.hover_ms, 1000);
+    }
+
+    #[test]
+    fn island_hit_test_follows_the_visible_contour() {
+        let classic = Shape { cx: 100.0, w: 160.0, h: 28.0, r: 10.0, ss: 6.0, gap: 0.0, floating: false };
+        assert!(classic.contains(185.0, 0.0, true));
+        assert!(!classic.contains(185.0, 7.0, true));
+        assert!(!classic.contains(180.0, 28.0, true));
+        assert!(classic.contains(100.0, 29.0, true));
+        assert!(!classic.contains(100.0, 30.0, true));
+
+        let pill = Shape { h: 26.0, r: 13.0, ss: 0.0, gap: 5.0, floating: true, ..classic };
+        assert!(pill.contains(100.0, 4.0, true));
+        assert!(!pill.contains(100.0, 1.0, true));
+        assert!(!pill.contains(20.0, 5.0, true));
     }
 
     #[test]
@@ -3256,7 +3374,7 @@ mod tests {
 
     #[test]
     fn island_geo_rules() {
-        let base = GeoIn { style: Style::Classic, view: View::Idle, open: false, wings: true, width: 1.0, progress: true, peek: false, retract: false };
+        let base = GeoIn { style: Style::Classic, view: View::Idle, open: false, wings: true, width: 1.0, progress: true, summary: false, fullscreen: false, retract: false };
         let g = target_geo(base);
         assert_eq!((g.w, g.h, g.gap), (176.0, 28.0, 0.0));
         // крылья у музыки и у звонка, ширина множится
@@ -3274,15 +3392,25 @@ mod tests {
         assert!(p.gap > 0.0 && p.sh == 0.0 && p.r * 2.0 >= p.h);
         // тонкая
         assert!(target_geo(GeoIn { style: Style::Thin, view: View::Music, ..base }).h <= 6.0);
-        // «только при активности»: в покое не видна, при наведении полоска, с музыкой как обычно
+        // «Только при активности»: в покое не видна, после задержки обычная форма.
         assert_eq!(target_geo(GeoIn { style: Style::Activity, ..base }).h, 0.0);
-        assert!(target_geo(GeoIn { style: Style::Activity, peek: true, ..base }).h > 0.0);
+        assert_eq!(target_geo(GeoIn { style: Style::Activity, summary: true, ..base }), g);
         assert_eq!(target_geo(GeoIn { style: Style::Activity, view: View::Music, ..base }).h, 28.0);
         // призрачная чёлка у курсора: тонкая полоска, а не прозрачность
         assert_eq!(target_geo(GeoIn { retract: true, ..base }).h, RETRACT_H);
         assert_eq!(target_geo(GeoIn { retract: true, open: true, ..base }).h, 74.0);
         // громкость не зависит от стиля тонкой
         assert_eq!(target_geo(GeoIn { style: Style::Thin, view: View::Volume, ..base }).h, 40.0);
+
+        let full_music = GeoIn { fullscreen: true, view: View::Music, wings: false, ..base };
+        let mini = target_geo(full_music);
+        assert_eq!((mini.w, mini.h, mini.gap), (120.0, 6.0, 0.0));
+        let summary = target_geo(GeoIn { summary: true, ..full_music });
+        assert_eq!((summary.w, summary.h), (264.0, 28.0));
+        assert_eq!(target_geo(GeoIn { open: true, ..full_music }), m);
+        assert_eq!(target_geo(GeoIn { style: Style::Thin, summary: true, ..base }), g);
+        let full_pill = target_geo(GeoIn { fullscreen: true, style: Style::Pill, ..base });
+        assert_eq!((full_pill.h, full_pill.sh, full_pill.gap), (6.0, 0.0, 0.0));
     }
 
     /// Скрытое окно чёлки (не показывается), все виды в PNG и общий лист на синеватом фоне
@@ -3370,8 +3498,13 @@ mod tests {
                 fake_music(&n, sh.music);
                 fake_call(sh.call, sh.muted);
                 ROT.with(|r| r.set(sh.rot));
-                n.expanded = sh.open;
-                n.peek = sh.open || sh.peek;
+                n.stage = if sh.open {
+                    Stage::Open { clicked: true }
+                } else if sh.peek {
+                    Stage::Summary
+                } else {
+                    Stage::Rest
+                };
                 n.transient_until = if sh.vol { Some(Instant::now() + Duration::from_secs(30)) } else { None };
                 n.cover = sh.ghost;
                 n.in_band = false;

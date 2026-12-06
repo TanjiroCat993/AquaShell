@@ -46,7 +46,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::anim::Spring;
-use crate::dockglass::{DockGlass, DockParams};
+use crate::dockglass::{DockGlass, DockParams, PopupBackdrop};
 use crate::gfx::{color, rect, Gfx};
 
 const CLASS: PCWSTR = w!("AquaShellPreview");
@@ -64,19 +64,19 @@ const LEAVE_MS: u64 = 250;
 
 // Размеры в логических пикселях (умножаются на масштаб монитора).
 /// внутренний отступ панели
-const PAD: f32 = 10.0;
+const PAD: f32 = 12.0;
 /// между карточками
-const GAP: f32 = 6.0;
+const GAP: f32 = 9.0;
 /// отступ миниатюры от края карточки (рамки наведения)
-const CARD_PAD: f32 = 7.0;
-const TITLE_GAP: f32 = 5.0;
-const TITLE_H: f32 = 18.0;
-const TITLE_PX: f32 = 12.0;
+const CARD_PAD: f32 = 9.0;
+const TITLE_GAP: f32 = 8.0;
+const TITLE_H: f32 = 22.0;
+const TITLE_PX: f32 = 13.0;
 const RADIUS: f32 = 18.0;
 /// скругление карточки (плитки наведения): радиус миниатюры плюс отступ, чтобы углы шли параллельно
-const CARD_R: f32 = 15.0;
+const CARD_R: f32 = 19.0;
 /// скругление самой картинки окна (как окна macOS)
-const THUMB_R: f32 = 10.0;
+const THUMB_R: f32 = 11.0;
 /// кнопки «закрыть» и «закрепить» справа сверху на миниатюре
 const BTN_D: f32 = 20.0;
 const BTN_M: f32 = 6.0;
@@ -95,6 +95,8 @@ const MIN_ASPECT: f32 = 0.42;
 const MAX_ASPECT: f32 = 0.80;
 const DEFAULT_ASPECT: f32 = 0.625;
 const ICON_PX: f32 = 48.0;
+pub(crate) const DEFAULT_THUMB_W: f32 = 280.0;
+pub(crate) const DEFAULT_DELAY_MS: u32 = 1200;
 
 // ---------------- настройки ----------------
 
@@ -112,8 +114,8 @@ fn parse_config(get: &dyn Fn(&str) -> Option<String>) -> Config {
     let num = |k: &str, d: f32| get(k).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(d);
     Config {
         enabled: get("dock_preview").map(|v| v.trim() != "0").unwrap_or(true),
-        size: num("dock_preview_size", 220.0).clamp(120.0, 360.0),
-        delay_ms: num("dock_preview_delay_ms", 0.0).clamp(0.0, 3000.0) as u32,
+        size: num("dock_preview_size", DEFAULT_THUMB_W).clamp(120.0, 360.0),
+        delay_ms: num("dock_preview_delay_ms", DEFAULT_DELAY_MS as f32).clamp(0.0, 3000.0) as u32,
         liquid: get("dock_liquid").map(|v| v.trim() != "0").unwrap_or(true),
     }
 }
@@ -463,7 +465,7 @@ struct Pv {
     excluded: bool,
     g: Gfx,
     glass: Option<DockGlass>,
-    background: Option<u64>,
+    background: Option<PopupBackdrop>,
     pending_thumbs: Option<mpsc::Receiver<Thumbnails>>,
     brush: ID2D1SolidColorBrush,
     title_fmt: IDWriteTextFormat,
@@ -506,7 +508,7 @@ struct Pv {
 
 fn text_format(dw: &IDWriteFactory, size: f32) -> Result<IDWriteTextFormat> {
     unsafe {
-        let f = dw.CreateTextFormat(w!("Segoe UI Variable Text"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("ru-ru"))?;
+        let f = dw.CreateTextFormat(w!("Segoe UI Variable Text"), None, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("ru-ru"))?;
         f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
         f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
@@ -852,6 +854,7 @@ impl Pv {
             || !self.dy.settled()
             || !self.content.settled()
             || !self.liquid.settled()
+            || self.background.as_ref().is_some_and(|b| b.fading_at(self.last_frame))
             || self.cards.iter().any(|c| !c.settled())
     }
 
@@ -1089,9 +1092,8 @@ impl Pv {
 
     /// Фон стекла сейчас: обои (режим «видно на скриншотах») или снимок экрана под окном.
     fn refresh_backdrop(&mut self) {
-        if let Some(gl) = &self.glass {
-            if let Some(frame) = gl.popup_backdrop(&self.g, self.mon, self.win.left, self.win.top, !self.excluded, self.background) {
-                self.background = Some(frame);
+        if let (Some(gl), Some(background)) = (&self.glass, &mut self.background) {
+            if background.update(gl, &self.g) {
                 self.kick();
             }
         }
@@ -1105,6 +1107,11 @@ impl Pv {
         let same_anchor = self.anchor == (ax, ay);
         self.anchor = (ax, ay);
         let overlap = was_visible && self.cards.iter().any(|c| !c.removing && wins.iter().any(|w| w.0 == c.hwnd));
+        if !was_visible || (!overlap && !same_anchor) {
+            self.background = self.glass.as_ref().map(|_| PopupBackdrop::new(
+                HMONITOR(self.hmon as *mut _), self.mon, self.win.left, self.win.top, !self.excluded,
+            ));
+        }
         self.pending_thumbs = None;
         let mut old: Vec<Card> = std::mem::take(&mut self.cards);
         if !overlap {
@@ -1166,7 +1173,6 @@ impl Pv {
             self.hover_part = Part::Body;
             self.pressed = None;
             self.liquid.snap(0.0);
-            self.background = None;
             self.region = (0, 0, 0, 0);
             self.t0 = Instant::now();
             if !self.window_on {
@@ -1212,6 +1218,9 @@ impl Pv {
 
     /// Конец скрытия: миниатюры освобождены, окно спрятано, таймеров нет.
     fn finish_hide(&mut self, post: &mut Post) {
+        self.shown = false;
+        SHOWN.with(|v| v.set(false));
+        self.pending_thumbs = None;
         self.cards.clear();
         self.stop_watch();
         self.window_on = false;
@@ -1276,7 +1285,8 @@ impl Pv {
         let p = self.panel();
         let radius = (RADIUS * s).min(p.h() / 2.0).max(0.0);
         let lq = self.liquid.value.clamp(0.0, 1.0);
-        let glass = self.glass.as_ref().filter(|_| self.test || self.background.is_some());
+        let glass = &self.glass;
+        let mix = if self.test && glass.is_some() { 1.0 } else { self.background.as_ref().map_or(0.0, PopupBackdrop::mix) };
         let rects: Vec<(CardLay, f32)> = self.cards.iter().map(|c| (self.card_now(c), self.card_alpha(c))).collect();
         let (cr, tr_, icon_px) = (CARD_R * s, THUMB_R * s, ICON_PX * s);
         self.g.clear();
@@ -1297,7 +1307,7 @@ impl Pv {
                     opacity: op,
                     ..Default::default()
                 };
-                gl.draw(&self.g, &params);
+                gl.draw_popup(&self.g, &params, mix);
                 // карточка под курсором: своя стеклянная плитка (линза поверх панели)
                 for (c, (r, a)) in self.cards.iter().zip(&rects) {
                     let hv = c.hov.value.clamp(0.0, 1.0);
@@ -1312,7 +1322,7 @@ impl Pv {
                         opacity: hv * a * 0.92,
                         ..params
                     };
-                    gl.draw(&self.g, &card);
+                    gl.draw_popup(&self.g, &card, mix);
                 }
             }
         }
@@ -1332,8 +1342,8 @@ impl Pv {
                         continue;
                     }
                     let hv = c.hov.value.clamp(0.0, 1.0);
-                    if hv > 0.003 && glass.is_none() {
-                        self.fill_rr(r.card, cr, color(1.0, 1.0, 1.0, 0.10 * hv * a));
+                    if hv > 0.003 {
+                        self.fill_rr(r.card, cr, color(1.0, 1.0, 1.0, 0.10 * hv * a * (1.0 - mix)));
                     }
                     let rc = round_rect(r.thumb);
                     let tb = R::new(rc.left as f32, rc.top as f32, rc.right as f32, rc.bottom as f32);
@@ -1363,10 +1373,10 @@ impl Pv {
                         self.stroke_rr(R::new(r.card.l + e, r.card.t + e, r.card.r - e, r.card.b - e), cr - e, color(1.0, 1.0, 1.0, 0.22 * hv * a), 1.0 * s);
                     }
                     let badge = if c.pinned { BADGE_W * s } else { 0.0 };
-                    let inset = 4.0 * s;
+                    let inset = 5.0 * s;
                     let mut tr = R::new(r.title.l + inset + badge, r.title.t, r.title.r - inset - badge, r.title.b);
                     if tr.w() > 4.0 {
-                        self.brush.SetColor(&color(1.0, 1.0, 1.0, 0.92 * a));
+                        self.brush.SetColor(&color(1.0, 1.0, 1.0, 0.88 * a));
                         d.DrawText(&c.title, &self.title_fmt, &tr.d2d(), &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                     }
                     if c.pinned {
@@ -1642,7 +1652,7 @@ impl Pv {
         unsafe {
             let _ = GetCursorPos(&mut pt);
         }
-        if screen_hit(pt) || cursor_over_dock(pt) || crate::menu::is_open() {
+        if screen_hit(pt) || cursor_over_dock(pt) {
             self.away_since = None;
         } else {
             let t = *self.away_since.get_or_insert_with(Instant::now);
@@ -2030,6 +2040,9 @@ pub(crate) fn refresh_titles(wins: &[crate::winlist::AppWindow]) {
 }
 
 fn show_inner(anchor_center_x: i32, anchor_bottom_y: i32, wins: Vec<(isize, String)>, hmon: HMONITOR, visible: bool, icon: Option<&crate::icons::Icon>, started: Instant) -> Result<()> {
+    if crate::menu::blocks_preview() {
+        return Ok(());
+    }
     let cfg = config();
     if !cfg.enabled || wins.is_empty() || hmon.0.is_null() {
         hide();
@@ -2131,6 +2144,20 @@ pub fn hide() {
     });
 }
 
+/// Убрать карточки и миниатюры DWM до показа меню, сохранив подготовленные поверхности.
+pub(crate) fn hide_for_menu() {
+    let mut post = Post::default();
+    let hwnd = STATE.with(|m| {
+        let mut state = m.try_borrow_mut().ok()?;
+        let preview = state.as_mut().filter(|p| p.window_on)?;
+        preview.finish_hide(&mut post);
+        Some(preview.hwnd)
+    });
+    if let Some(hwnd) = hwnd {
+        apply(hwnd, post);
+    }
+}
+
 /// Панель показана (между show и hide; во время растворения уже false).
 pub fn is_visible() -> bool {
     SHOWN.with(|v| v.get())
@@ -2225,7 +2252,7 @@ mod tests {
     #[test]
     fn preview_config_defaults_and_clamps() {
         let c = parse_config(&|_| None);
-        assert_eq!(c, Config { enabled: true, size: 220.0, delay_ms: 0, liquid: true });
+        assert_eq!(c, Config { enabled: true, size: 280.0, delay_ms: 1200, liquid: true });
         let get = |k: &str| match k {
             "dock_preview" => Some("0".to_string()),
             "dock_preview_size" => Some("999".to_string()),
@@ -2240,21 +2267,25 @@ mod tests {
             "dock_preview_delay_ms" => Some("мусор".to_string()),
             _ => None,
         };
-        assert_eq!(parse_config(&get2), Config { enabled: true, size: 120.0, delay_ms: 0, liquid: true });
+        assert_eq!(parse_config(&get2), Config { enabled: true, size: 120.0, delay_ms: 1200, liquid: true });
+        for (value, expected) in [("-50", 0), ("4500", 3000)] {
+            let get = |k: &str| (k == "dock_preview_delay_ms").then(|| value.to_string());
+            assert_eq!(parse_config(&get).delay_ms, expected);
+        }
     }
 
     #[test]
     fn preview_layout_single() {
-        let l = layout(&[0.625], 220.0, 1.0, 2000.0, 1000.0);
+        let l = layout(&[0.625], DEFAULT_THUMB_W, 1.0, 2000.0, 1000.0);
         assert_eq!((l.rows, l.cols, l.cards.len()), (1, 1, 1));
-        assert_eq!(l.thumb_w, 220.0);
-        // 2*PAD + 2*CARD_PAD + 220
-        assert!(close(l.w, 254.0), "ширина {}", l.w);
-        // 2*PAD + 2*CARD_PAD + 138 + TITLE_GAP + TITLE_H
-        assert!(close(l.h, 20.0 + 14.0 + 138.0 + 5.0 + 18.0), "высота {}", l.h);
+        assert_eq!(l.thumb_w, 280.0);
+        // 2*PAD + 2*CARD_PAD + 280
+        assert!(close(l.w, 322.0), "ширина {}", l.w);
+        // 2*PAD + 2*CARD_PAD + 175 + TITLE_GAP + TITLE_H
+        assert!(close(l.h, 247.0), "высота {}", l.h);
         let c = l.cards[0];
-        assert!(close(c.card.l, 10.0) && close(c.card.t, 10.0));
-        assert!(close(c.thumb.w(), 220.0) && close(c.thumb.h(), 137.5));
+        assert!(close(c.card.l, 12.0) && close(c.card.t, 12.0));
+        assert!(close(c.thumb.w(), 280.0) && close(c.thumb.h(), 175.0));
         // заголовок под миниатюрой; кнопки справа сверху на миниатюре: булавка слева от крестика
         assert!(c.title.t >= c.thumb.b);
         assert!(inside(c.thumb, c.close) && inside(c.thumb, c.pin), "кнопки на миниатюре");

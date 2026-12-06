@@ -64,6 +64,10 @@ const fn ctrl_shift(vk: u8) -> Chord {
 const fn ctrl_alt(vk: u8) -> Chord {
     Chord { ctrl: true, shift: false, alt: true, vk: vk as u16 }
 }
+const fn plain(vk: VIRTUAL_KEY) -> Chord {
+    Chord { ctrl: false, shift: false, alt: false, vk: vk.0 }
+}
+
 const VK_COMMA: u8 = 0xBC;
 
 const fn keys(menu: &'static str, label: &'static str, glyph: char, k: &'static [Chord]) -> AppAction {
@@ -158,7 +162,7 @@ static DISCORD: [AppAction; 8] = [
     keys("Вид", "Поиск в канале", G_SEARCH, &[ctrl(b'F')]),
     keys("Вид", "Входящие", G_MAIL, &[ctrl(b'I')]),
     discord("Микрофон вкл/выкл", G_MIC, How::Discord(DiscordAction::Mic)),
-    discord("Звук вкл/выкл", G_VOLUME, How::Discord(DiscordAction::Out)),
+    discord("Не слышать", G_VOLUME, How::Discord(DiscordAction::Out)),
     menubar_only(discord("Отключиться от голосового канала", '\u{E778}', How::Discord(DiscordAction::Leave))),
     menubar_only(discord("Открыть Discord", G_NEWWIN, How::OpenDiscord)),
     menubar_only(discord("Настройки голоса и видео", G_SETTINGS, How::DiscordVoiceSettings)),
@@ -174,6 +178,12 @@ static TELEGRAM: [AppAction; 5] = [
 ];
 
 static EXPLORER: [AppAction; 2] = [keys("Файл", "Новое окно", G_NEWWIN, &[ctrl(b'N')]), keys("Файл", "Новая вкладка", G_ADD, &[ctrl(b'T')])];
+
+// Настройки и выход доступны в меню Roblox, которое открывается клавишей Esc.
+static ROBLOX: [AppAction; 2] = [
+    menubar_only(keys("Игра", "Меню игры и настройки", G_SETTINGS, &[plain(VK_ESCAPE)])),
+    menubar_only(keys("Окно", "Полноэкранный режим", G_NEWWIN, &[plain(VK_F11)])),
+];
 
 /// Действия для программы по полному пути exe (или просто имени файла).
 pub fn for_exe(exe_path: &str) -> &'static [AppAction] {
@@ -196,12 +206,15 @@ pub fn for_exe(exe_path: &str) -> &'static [AppAction] {
         "discord.exe" | "discordcanary.exe" | "discordptb.exe" => &DISCORD,
         "telegram.exe" | "ayugram.exe" | "kotatogram.exe" | "64gram.exe" | "materialgram.exe" => &TELEGRAM,
         "explorer.exe" => &EXPLORER,
+        "robloxplayerbeta.exe" => &ROBLOX,
         _ => &[],
     }
 }
 
 fn key_name(vk: u16) -> String {
     match vk {
+        vk if vk == VK_ESCAPE.0 => "Esc".into(),
+        vk if vk == VK_F11.0 => "F11".into(),
         0x09 => "Tab".into(),
         0xBC => ",".into(),
         0x30..=0x39 | 0x41..=0x5A => char::from(vk as u8).to_string(),
@@ -467,11 +480,15 @@ mod tests {
         assert_eq!(discord[7].hint(), "Ctrl+,");
         assert_eq!(for_exe("code.exe")[2].hint(), "Ctrl+K Ctrl+O");
         assert_eq!(for_exe("Claude.exe")[3].hint(), "Ctrl+,");
+        let roblox = for_exe("RobloxPlayerBeta.exe");
+        assert_eq!(menus(roblox), ["Игра"]);
+        assert_eq!(roblox.iter().map(AppAction::hint).collect::<Vec<_>>(), ["Esc", "F11"]);
+        assert!(dock_items("RobloxPlayerBeta.exe", &[]).is_empty());
         assert!(for_exe("notepad.exe").is_empty());
         assert!(std::ptr::eq(for_exe("C:\\Users\\a\\AppData\\Local\\Programs\\Antigravity IDE\\Antigravity.exe"), &ANTIGRAVITY_IDE[..]));
         assert!(std::ptr::eq(for_exe("C:\\Users\\a\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe"), &ANTIGRAVITY_APP[..]));
         // у каждой программы нет двух пунктов с одной подписью
-        for t in [&CHROMIUM[..], &EDGE[..], &FIREFOX[..], &CLAUDE[..], &VSCODE[..], &ANTIGRAVITY_IDE[..], &ANTIGRAVITY_APP[..], &DISCORD[..], &TELEGRAM[..], &EXPLORER[..]] {
+        for t in [&CHROMIUM[..], &EDGE[..], &FIREFOX[..], &CLAUDE[..], &VSCODE[..], &ANTIGRAVITY_IDE[..], &ANTIGRAVITY_APP[..], &DISCORD[..], &TELEGRAM[..], &EXPLORER[..], &ROBLOX[..]] {
             for (i, a) in t.iter().enumerate() {
                 assert!(t.iter().skip(i + 1).all(|b| b.label != a.label), "{}", a.label);
             }

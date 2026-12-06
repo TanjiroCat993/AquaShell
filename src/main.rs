@@ -31,6 +31,7 @@ mod pins;
 mod aboutpc;
 mod appactions;
 mod notify;
+mod trafficlights;
 
 use std::io::Write;
 
@@ -77,6 +78,7 @@ fn apply_settings_if_changed() {
         settings::reload_settings();
         iconpick::reload_settings();
         notify::reload_settings();
+        trafficlights::reload_settings();
     }
 }
 
@@ -201,6 +203,7 @@ fn main() -> Result<()> {
         log("запущен");
         dock::start(hinst);
         genie::start(hinst);
+        trafficlights::start(hinst);
         menubar::start(hinst);
         notify::start(hinst);
         ccenter::prewarm();
@@ -209,7 +212,7 @@ fn main() -> Result<()> {
         'outer: loop {
             apply_settings_if_changed();
             lockscreen::update();
-            let animating = island::wants_frames() || dock::wants_frames() || settings::wants_frames() || menubar::wants_frames() || ccenter::wants_frames() || mixer::wants_frames() || preview::wants_frames() || iconpick::wants_frames() || genie::wants_frames() || aboutpc::wants_frames() || lockscreen::wants_frames() || notify::wants_frames();
+            let animating = island::wants_frames() || dock::wants_frames() || settings::wants_frames() || menubar::wants_frames() || ccenter::wants_frames() || mixer::wants_frames() || preview::wants_frames() || iconpick::wants_frames() || genie::wants_frames() || aboutpc::wants_frames() || lockscreen::wants_frames() || notify::wants_frames() || trafficlights::wants_frames();
             if animating {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_QUIT {
@@ -246,6 +249,9 @@ fn main() -> Result<()> {
                 if notify::wants_frames() {
                     notify::frame();
                 }
+                if trafficlights::wants_frames() {
+                    trafficlights::frame();
+                }
                 lockscreen::update();
                 dock::wait_vblank();
             } else {
@@ -262,6 +268,7 @@ fn main() -> Result<()> {
         lockscreen::shutdown();
         aboutpc::shutdown();
         iconpick::shutdown();
+        trafficlights::shutdown();
         genie::shutdown();
         island::shutdown();
         preview::shutdown();

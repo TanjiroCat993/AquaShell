@@ -93,6 +93,10 @@ impl Rf {
     pub fn h(&self) -> f32 {
         self.b - self.t
     }
+
+    fn flip_y(self) -> Self {
+        Self::new(self.l, -self.b, self.r, -self.t)
+    }
 }
 
 fn smooth(x: f32) -> f32 {
@@ -293,6 +297,8 @@ struct Anim {
     /// размер кадра DWM (часть src берём из него в долях)
     sz: SIZE,
     icon: Rf,
+    from_top: bool,
+    visible_restore: bool,
     /// доля пути (0 окно, 1 значок): откуда и куда
     from: f32,
     to: f32,
@@ -1044,6 +1050,8 @@ impl St {
             src: RECT::default(),
             sz: SIZE::default(),
             icon: icon.unwrap_or_else(|| fallback_icon(win)),
+            from_top: false,
+            visible_restore: false,
             from: 0.0,
             to: 1.0,
             t0: Instant::now(),
@@ -1126,6 +1134,8 @@ impl St {
                 src,
                 sz,
                 icon,
+                from_top: false,
+                visible_restore: false,
                 from,
                 to,
                 t0: Instant::now(),
@@ -1168,7 +1178,19 @@ impl St {
             let rc = round_bands(&[r])[0];
             items.push((a.src, rc, alpha));
         } else {
-            let bands = genie_frame(a.win, a.icon, p, &a.splits);
+            let mut bands = if a.from_top {
+                // Развернуть порядок полос и вернуть координаты в экранную систему.
+                let splits: Vec<f32> = a.splits.iter().rev().map(|v| 1.0 - v).collect();
+                genie_frame(a.win.flip_y(), a.icon.flip_y(), p, &splits)
+            } else {
+                genie_frame(a.win, a.icon, p, &a.splits)
+            };
+            if a.from_top {
+                bands.reverse();
+                for (band, _) in &mut bands {
+                    *band = band.flip_y();
+                }
+            }
             let n = a.thumbs.len();
             let rects: Vec<Rf> = bands.iter().map(|b| b.0).collect();
             for (k, rc) in round_bands(&rects).into_iter().enumerate() {
@@ -1222,9 +1244,19 @@ impl St {
                     if unsafe { shot.srv.GetDevice().map(|d| d.GetDeviceRemovedReason().is_err()).unwrap_or(true) } {
                         continue;
                     }
+                    let n = row_count(a.win.h()).min(row_budget);
                     let rows = match a.mode {
                         Mode::Scale => scale_rows(a.win, a.icon, p),
-                        _ => genie_rows(a.win, a.icon, p, row_count(a.win.h()).min(row_budget)),
+                        _ if a.from_top => {
+                            let mut rows = genie_rows(a.win.flip_y(), a.icon.flip_y(), p, n);
+                            rows.reverse();
+                            for row in &mut rows {
+                                row.y = -row.y;
+                                row.v = 1.0 - row.v;
+                            }
+                            rows
+                        }
+                        _ => genie_rows(a.win, a.icon, p, n),
                     };
                     tex_cmds(&rows, a, shot, p, back, &mut verts, &mut cmds);
                 }
@@ -1248,7 +1280,11 @@ impl St {
                 }
                 _ => continue,
             }
-            let b = anim_bounds(a.win, a.icon);
+            let b = if a.from_top {
+                anim_bounds(a.win.flip_y(), a.icon.flip_y()).flip_y()
+            } else {
+                anim_bounds(a.win, a.icon)
+            };
             bounds = Some(match bounds {
                 Some(o) => Rf::new(o.l.min(b.l), o.t.min(b.t), o.r.max(b.r), o.b.max(b.b)),
                 None => b,
@@ -1555,6 +1591,11 @@ fn frame_inner() {
             let iconic = unsafe { IsIconic(hw).as_bool() };
             let visible = unsafe { IsWindowVisible(hw).as_bool() };
             match a.phase {
+                Phase::Running if a.visible_restore && (iconic || !visible) => {
+                    // Пользователь мог свернуть окно или убрать его в трей во время анимации.
+                    a.phase = Phase::Done;
+                    continue;
+                }
                 Phase::Minimizing(since) => {
                     if iconic {
                         a.live = None;
@@ -1578,7 +1619,7 @@ fn frame_inner() {
                     }
                     continue;
                 }
-                Phase::Running if a.live.is_none() && !iconic => {
+                Phase::Running if a.live.is_none() && !iconic && !a.visible_restore => {
                     // Alt+Tab и превью могут развернуть настоящее окно до конца анимации.
                     if a.restoring() && !visible {
                         acts.push(Deferred::Activate(a.hwnd));
@@ -1602,6 +1643,14 @@ fn frame_inner() {
                 let shot = crate::gfx::shared_device().ok().and_then(|(d, c)| g.poll(&d, &c));
                 let expired = waited > WAIT_MAX || g.failed() || shot.is_some();
                 if let Some(shot) = shot.filter(|shot| a.live_frame(shot)) {
+                    if a.visible_restore {
+                        if visible_geometry(a.hwnd) != a.live {
+                            a.phase = Phase::Done;
+                            acts.push(Deferred::Activate(a.hwnd));
+                            continue;
+                        }
+                        a.live = None;
+                    }
                     crate::log(&format!(
                         "джинн: кадр {}×{} пикселей, окно {:.0}×{:.0} пикселей, уровней мипмапов {}, захват {:.1} мс",
                         shot.w, shot.h, a.win.w(), a.win.h(), shot.mip_levels, waited * 1000.0
@@ -1618,10 +1667,14 @@ fn frame_inner() {
                                 continue;
                             }
                         }
-                        crate::log(&format!("джинн: нет готового кадра {:#x}, сворачиваю окно", a.hwnd));
-                        // После сворачивания DWM может отдать последний кадр даже у окна без WGC.
                         a.phase = Phase::Done;
-                        acts.push(Deferred::Minimize { hwnd: a.hwnd, capture_after: true });
+                        if a.visible_restore {
+                            acts.push(Deferred::Activate(a.hwnd));
+                        } else {
+                            crate::log(&format!("джинн: нет готового кадра {:#x}, сворачиваю окно", a.hwnd));
+                            // После сворачивания DWM может отдать последний кадр окна без WGC.
+                            acts.push(Deferred::Minimize { hwnd: a.hwnd, capture_after: true });
+                        }
                         continue;
                     }
                     crate::log(&format!("джинн: кадр окна {:#x} не пришёл, полосы DWM", a.hwnd));
@@ -1820,11 +1873,26 @@ pub fn cancel_minimize(hwnd: isize) -> bool {
 
 /// Развернуть свёрнутое окно обратным джинном. false означает обычное разворачивание через winlist.
 pub fn restore(hwnd: isize, icon: RECT) -> bool {
+    restore_from(hwnd, icon, false)
+}
+
+/// Развернуть или вывести вперёд окно звонка. Чёлка находится над окном.
+pub fn restore_from_top(hwnd: isize, origin: RECT) -> bool {
+    let started = restore_from(hwnd, origin, true);
+    if started {
+        wake();
+    }
+    started
+}
+
+fn restore_from(hwnd: isize, icon: RECT, from_top: bool) -> bool {
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         STATE.with(|s| {
             let Ok(mut state) = s.try_borrow_mut() else { return false };
             let Some(st) = state.as_mut() else { return false };
-            if st.mode == Mode::System || !unsafe { IsIconic(hwnd_of(hwnd)).as_bool() } {
+            let hw = hwnd_of(hwnd);
+            let iconic = unsafe { IsIconic(hw).as_bool() };
+            if st.mode == Mode::System || (!from_top && !iconic) {
                 return false;
             }
             let now = Instant::now();
@@ -1849,9 +1917,22 @@ pub fn restore(hwnd: isize, icon: RECT) -> bool {
                 a.phase = Phase::Running;
                 return true;
             }
-            let pre = take_prefetch(hwnd);
-            if let Some(a) = st.make_anim(hwnd, Some(Rf::from_rect(icon)), true, pre) {
-                crate::log(&format!("джинн: разворачиваю окно {hwnd:#x} из дока"));
+            let icon = Some(Rf::from_rect(icon));
+            let anim = if iconic {
+                st.make_anim(hwnd, icon, true, take_prefetch(hwnd))
+            } else if unsafe { GetForegroundWindow() } != hw && crate::winlist::is_on_current_desktop(hw) {
+                st.make_live_anim(hwnd, icon).map(|mut a| {
+                    a.from = 1.0;
+                    a.to = 0.0;
+                    a.visible_restore = true;
+                    a
+                })
+            } else {
+                return false;
+            };
+            if let Some(mut a) = anim {
+                a.from_top = from_top && a.icon.t + a.icon.b <= a.win.t + a.win.b;
+                crate::log(&format!("джинн: разворачиваю окно {hwnd:#x}"));
                 st.anims.push(a);
                 true
             } else {
@@ -2396,6 +2477,8 @@ mod tests {
                     src: RECT { left: 0, top: 0, right: tw as i32, bottom: th as i32 },
                     sz: SIZE { cx: tw as i32, cy: th as i32 },
                     icon: *i,
+                    from_top: false,
+                    visible_restore: false,
                     from: 0.0,
                     to: 1.0,
                     t0: Instant::now(),
@@ -2561,7 +2644,7 @@ mod tests {
             let q = q.unwrap();
             let w = Rf::new(20.0, 10.0, 1380.0, 714.0);
             let i = Rf::new(700.0, 736.0, 756.0, 792.0);
-            let a = Anim { hwnd: 0, pid: 0, mode: Mode::Genie, win: w, src: RECT { left: 0, top: 0, right: tw as i32, bottom: th as i32 }, sz: SIZE { cx: tw as i32, cy: th as i32 }, icon: i, from: 0.0, to: 1.0, t0: Instant::now(), dur: 0.5, thumbs: Vec::new(), splits: Vec::new(), last: Vec::new(), phase: Phase::Running, dark: true, radius: 8.0, source: Src::Strips, mesh_presented: false, live: None };
+            let a = Anim { hwnd: 0, pid: 0, mode: Mode::Genie, win: w, src: RECT { left: 0, top: 0, right: tw as i32, bottom: th as i32 }, sz: SIZE { cx: tw as i32, cy: th as i32 }, icon: i, from_top: false, visible_restore: false, from: 0.0, to: 1.0, t0: Instant::now(), dur: 0.5, thumbs: Vec::new(), splits: Vec::new(), last: Vec::new(), phase: Phase::Running, dark: true, radius: 8.0, source: Src::Strips, mesh_presented: false, live: None };
             let (mut cpu, mut total) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
             let n = 60;
             for f in 0..n {

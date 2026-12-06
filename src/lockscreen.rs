@@ -7,7 +7,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use windows::core::{w, Error, PCWSTR, PWSTR, Result};
+use windows::core::{w, Error, Interface, PCWSTR, PWSTR, Result};
 use windows::Win32::Foundation::*;
 use windows::Win32::Globalization::GetDateFormatEx;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -46,6 +46,7 @@ const WAKE_TIMER: usize = 1;
 const SHOW_TIME: Duration = Duration::from_millis(350);
 const HIDE_TIME: Duration = Duration::from_millis(450);
 const PREVIEW_TIME: Duration = Duration::from_secs(3);
+const MINUTE_TRANSITION: Duration = Duration::from_millis(280);
 fn sounds_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join("Music").join("MacSounds")
 }
@@ -104,7 +105,9 @@ pub fn shutdown() {
 
 pub fn wants_frames() -> bool {
     EVENTS.with(|events| !events.borrow().is_empty())
-        || STATE.with(|slot| slot.borrow().as_ref().and_then(|s| s.overlay.as_ref()).is_some_and(|o| o.animation.is_some()))
+        || STATE.with(|slot| slot.borrow().as_ref().and_then(|s| s.overlay.as_ref()).is_some_and(|o| {
+            o.animation.is_some() || o.previous_time.is_some()
+        }))
 }
 
 // Обработчики окон только ставят события в очередь: показ, фокус и DestroyWindow могут
@@ -609,6 +612,7 @@ struct Overlay {
     previous_focus: HWND,
     account: Account,
     clock: Clock,
+    previous_time: Option<(Vec<u16>, Instant)>,
     amount: f32,
     animation: Option<Transition>,
     preview_until: Option<Instant>,
@@ -629,7 +633,7 @@ impl Overlay {
             for (index, (_, bounds, _)) in monitors.into_iter().enumerate() {
                 let mut window = MonitorWindow::new(hinst, bounds, wallpaper.as_ref(), &account, index == primary)?;
                 window.set_time(&clock.time);
-                window.draw(&clock, &account, amount, 0.0)?;
+                window.draw(&clock, None, &account, amount, 0.0)?;
                 windows.push(window);
             }
             let focus = windows.get(primary).ok_or_else(|| Error::from(E_FAIL))?.hwnd;
@@ -639,7 +643,10 @@ impl Overlay {
             if activate && SetForegroundWindow(focus).as_bool() {
                 let _ = SetFocus(Some(focus));
             }
-            let mut overlay = Self { windows, previous_focus, account, clock, amount, animation: None, preview_until: None };
+            let mut overlay = Self {
+                windows, previous_focus, account, clock, previous_time: None,
+                amount, animation: None, preview_until: None,
+            };
             if activate {
                 overlay.animate_to(1.0, SHOW_TIME);
             }
@@ -678,6 +685,7 @@ impl Overlay {
                 for window in &mut self.windows {
                     window.set_time(&clock.time);
                 }
+                self.previous_time = Some((std::mem::take(&mut self.clock.time), Instant::now()));
             }
             self.clock = clock;
         }
@@ -703,9 +711,23 @@ impl Overlay {
             }
             redraw = true;
         }
+        let mut previous = None;
+        if let Some((time, start)) = &self.previous_time {
+            let fraction = now.saturating_duration_since(*start).as_secs_f32() / MINUTE_TRANSITION.as_secs_f32();
+            if fraction < 1.0 {
+                let progress = fraction * fraction * (3.0 - 2.0 * fraction);
+                previous = Some((time.as_slice(), progress));
+            }
+            redraw = true;
+        }
         if redraw {
             for window in &self.windows {
-                window.draw(&self.clock, &self.account, self.amount, shift)?;
+                window.draw(&self.clock, previous, &self.account, self.amount, shift)?;
+            }
+        }
+        if previous.is_none() && self.previous_time.take().is_some() {
+            for window in &mut self.windows {
+                window.previous_clock_face = None;
             }
         }
         Ok(true)
@@ -732,14 +754,16 @@ struct MonitorWindow {
     sharp: Option<ID2D1Bitmap1>,
     blurred: Option<ID2D1Bitmap1>,
     desktop: D2D1_COLOR_F,
-    glass: Glass,
+    clock_glass: Glass,
     scale: f32,
     date_format: IDWriteTextFormat,
     time_format: IDWriteTextFormat,
     time_font: Option<IDWriteFontFace>,
     clock_face: Option<ClockFace>,
+    previous_clock_face: Option<ClockFace>,
     clock_y: f32,
     time_size: f32,
+    clock_stretch: f32,
     sign_in: Option<SignIn>,
 }
 
@@ -774,36 +798,46 @@ impl MonitorWindow {
         let channel = |shift: u32| ((desktop >> shift) & 255) as f32 / 255.0;
         let desktop = color(channel(0), channel(8), channel(16), 1.0);
         let sharp = wallpaper.and_then(|bmp| d.CreateBitmapFromWicBitmap(bmp, Some(&bitmap_properties(D2D1_BITMAP_OPTIONS_NONE))).ok());
-        let blurred = sharp.as_ref().and_then(|bitmap| {
-            match blur_wallpaper(&gfx, bitmap, desktop) {
-                Ok(blurred) => Some(blurred),
-                Err(error) => {
-                    crate::log(&format!("экран блокировки: размытие недоступно ({:#x})", error.code().0));
-                    None
-                }
-            }
+        let log_blur_error = |error: &Error| {
+            crate::log(&format!("экран блокировки: размытие недоступно ({:#x})", error.code().0));
+        };
+        let sample = sharp.as_ref().and_then(|bitmap| {
+            wallpaper_sample(&gfx, bitmap, desktop).inspect_err(log_blur_error).ok()
         });
+        let blurred = sample.as_ref().and_then(|bitmap| {
+            blur_bitmap(d, bitmap, bitmap.GetPixelSize(), 12.0).inspect_err(log_blur_error).ok()
+        });
+        let clock_sample = sample.as_ref().and_then(|bitmap| {
+            blur_bitmap(d, bitmap, bitmap.GetPixelSize(), 1.25).ok()
+        });
+        let clock_glass = Glass::new(
+            &gfx, clock_sample.as_ref().or(sample.as_ref()).or(sharp.as_ref()),
+            &[(0.0, 0.56), (0.23, 0.37), (0.70, 0.22), (1.0, 0.31)],
+            &[(0.0, 0.97), (0.23, 0.62), (0.59, 0.27), (0.84, 0.15), (1.0, 0.40)],
+        )?;
 
-        let glass = Glass::new(&gfx, sharp.as_ref())?;
-        let clock_y = height * if primary { 0.235 } else { 0.5 };
-        let time_size = (height * 0.25).min(width * 0.31);
+        let clock_y = height * if primary { 0.255 } else { 0.5 };
+        let time_size = (height * 0.255).min(width * 0.28);
+        let clock_stretch = (height * 0.42 / time_size).clamp(1.65, 1.95);
         let (family, time_font) = clock_font(&gfx.dwrite);
-        let date_format = text_format(&gfx.dwrite, family, DWRITE_FONT_WEIGHT_MEDIUM, 26.0 * scale)?;
+        let date_format = text_format(&gfx.dwrite, w!("Segoe UI"), DWRITE_FONT_WEIGHT_MEDIUM, 26.0 * scale)?;
         let time_format = text_format(&gfx.dwrite, family, DWRITE_FONT_WEIGHT_SEMI_BOLD, time_size)?;
-        let sign_in = primary.then(|| SignIn::new(&gfx, account, scale)).transpose()?;
+        let sign_in = primary.then(|| SignIn::new(&gfx, account, scale, sharp.as_ref())).transpose()?;
         Ok(Self {
-            hwnd, gfx, opacity, brush, sharp, blurred, desktop, glass, scale,
-            date_format, time_format, time_font, clock_face: None, clock_y, time_size, sign_in,
+            hwnd, gfx, opacity, brush, sharp, blurred, desktop, clock_glass, scale,
+            date_format, time_format, time_font, clock_face: None, previous_clock_face: None,
+            clock_y, time_size, clock_stretch, sign_in,
         })
     }
 
     fn set_time(&mut self, time: &[u16]) {
+        self.previous_clock_face = self.clock_face.take();
         self.clock_face = self.time_font.as_ref().and_then(|font| {
-            ClockFace::new(&self.gfx, font, time, self.time_size, self.clock_y, self.scale).ok()
+            ClockFace::new(&self.gfx, font, time, self.time_size, self.clock_y, self.clock_stretch, self.scale).ok()
         });
     }
 
-    fn draw(&self, clock: &Clock, account: &Account, amount: f32, shift: f32) -> Result<()> {
+    fn draw(&self, clock: &Clock, previous: Option<(&[u16], f32)>, account: &Account, amount: f32, shift: f32) -> Result<()> {
         let d = &self.gfx.d2d;
         let w = self.gfx.w as f32;
         let h = self.gfx.h as f32;
@@ -821,7 +855,8 @@ impl MonitorWindow {
             self.brush.SetColor(&color(0.0, 0.0, 0.0, 0.20 * amount));
             d.FillRectangle(&bounds, &self.brush);
 
-            d.SetTransform(&translation(0.0, shift * s));
+            let transform = translation(0.0, shift * s);
+            d.SetTransform(&transform);
             let text = |value: &[u16], fmt: &IDWriteTextFormat, area: D2D_RECT_F, alpha: f32| {
                 let shadow = rect(area.left, area.top + s, area.right, area.bottom + s);
                 self.brush.SetColor(&color(0.0, 0.0, 0.0, 0.52 * alpha * amount));
@@ -829,23 +864,37 @@ impl MonitorWindow {
                 self.brush.SetColor(&color(1.0, 1.0, 1.0, alpha * amount));
                 d.DrawText(value, fmt, &area, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
             };
-            let time_top = self.clock_face.as_ref().map_or(self.clock_y - self.time_size * 0.36, |face| face.bounds.top);
+            let time_top = self.clock_face.as_ref().map_or(
+                self.clock_y - self.time_size * self.clock_stretch * 0.36, |face| face.bounds.top,
+            );
             let date_bottom = time_top - 10.0 * s;
             text(&clock.date, &self.date_format, rect(0.0, date_bottom - 36.0 * s, w, date_bottom), 0.96);
-            if let Some(face) = &self.clock_face {
-                if let Some((shadow, area)) = &face.shadow {
-                    d.DrawBitmap(shadow, Some(area), amount, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+            let draw_time = |time: &[u16], face: Option<&ClockFace>, alpha: f32| {
+                if let Some(face) = face {
+                    if let Some((shadow, area)) = &face.shadow {
+                        d.DrawBitmap(shadow, Some(area), amount * alpha, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+                    }
+                    self.clock_glass.prepare(face.bounds, amount * alpha, 1.0);
+                    if let Some((lens, _)) = &self.clock_glass.lens {
+                        d.FillGeometry(&face.outline, lens, None);
+                    }
+                    d.FillGeometry(&face.outline, &self.clock_glass.tint, None);
+                    d.DrawGeometry(&face.outline, &self.clock_glass.rim, 1.45 * s, None);
+                } else {
+                    let half = self.time_size * 0.76;
+                    d.SetTransform(&Matrix3x2 {
+                        m22: self.clock_stretch,
+                        m32: transform.m32 + self.clock_y * (1.0 - self.clock_stretch),
+                        ..transform
+                    });
+                    text(time, &self.time_format, rect(0.0, self.clock_y - half, w, self.clock_y + half), 0.94 * alpha);
+                    d.SetTransform(&transform);
                 }
-                self.glass.prepare(face.bounds, amount, 1.0);
-                if let Some((lens, _)) = &self.glass.lens {
-                    d.FillGeometry(&face.outline, lens, None);
-                }
-                d.FillGeometry(&face.outline, &self.glass.tint, None);
-                d.DrawGeometry(&face.outline, &self.glass.rim, 1.35 * s, None);
-            } else {
-                let half = self.time_size * 0.76;
-                text(&clock.time, &self.time_format, rect(0.0, self.clock_y - half, w, self.clock_y + half), 0.94);
+            };
+            if let Some((time, progress)) = previous {
+                draw_time(time, self.previous_clock_face.as_ref(), 1.0 - progress);
             }
+            draw_time(&clock.time, self.clock_face.as_ref(), previous.map_or(1.0, |(_, progress)| progress));
 
             if let Some(ui) = &self.sign_in {
                 ui.draw(self, account, amount, text);
@@ -869,6 +918,7 @@ struct SignIn {
     avatar: Option<ID2D1BitmapBrush1>,
     circle: D2D1_ELLIPSE,
     button: D2D1_ROUNDED_RECT,
+    glass: Glass,
     name_format: IDWriteTextFormat,
     initial_format: IDWriteTextFormat,
     label_format: IDWriteTextFormat,
@@ -876,7 +926,7 @@ struct SignIn {
 }
 
 impl SignIn {
-    unsafe fn new(gfx: &Gfx, account: &Account, scale: f32) -> Result<Self> {
+    unsafe fn new(gfx: &Gfx, account: &Account, scale: f32, wallpaper: Option<&ID2D1Bitmap1>) -> Result<Self> {
         let (w, h) = (gfx.w as f32, gfx.h as f32);
         let cx = w / 2.0;
         let bottom = h - (h * 0.07).clamp(30.0 * scale, 95.0 * scale);
@@ -894,6 +944,11 @@ impl SignIn {
         let family = w!("Segoe UI");
         Ok(Self {
             avatar, circle, button,
+            glass: Glass::new(
+                gfx, wallpaper,
+                &[(0.0, 0.53), (0.42, 0.25), (0.75, 0.18), (1.0, 0.32)],
+                &[(0.0, 0.91), (0.37, 0.46), (0.70, 0.21), (1.0, 0.58)],
+            )?,
             name_format: text_format(&gfx.dwrite, family, DWRITE_FONT_WEIGHT_SEMI_BOLD, 19.0 * scale)?,
             initial_format: text_format(&gfx.dwrite, family, DWRITE_FONT_WEIGHT_MEDIUM, 33.0 * scale)?,
             label_format: text_format(&gfx.dwrite, family, DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.0 * scale)?,
@@ -928,14 +983,14 @@ impl SignIn {
         let a = self.button.rect;
         text(&account.name, &self.name_format, rect(16.0 * s, cy + 42.0 * s, window.gfx.w as f32 - 16.0 * s, a.top - 6.0 * s), 1.0);
 
-        window.glass.prepare(a, amount, 0.56);
-        if let Some((lens, _)) = &window.glass.lens {
+        self.glass.prepare(a, amount, 0.56);
+        if let Some((lens, _)) = &self.glass.lens {
             d.FillRoundedRectangle(&self.button, lens);
         }
         brush.SetColor(&color(0.08, 0.11, 0.16, 0.35 * amount));
         d.FillRoundedRectangle(&self.button, brush);
-        d.FillRoundedRectangle(&self.button, &window.glass.tint);
-        d.DrawRoundedRectangle(&self.button, &window.glass.rim, 1.15 * s, None);
+        d.FillRoundedRectangle(&self.button, &self.glass.tint);
+        d.DrawRoundedRectangle(&self.button, &self.glass.rim, 1.15 * s, None);
         text(&self.label, &self.label_format, rect(a.left + 10.0 * s, a.top, a.right - 31.0 * s, a.bottom), 1.0);
 
         let y = (a.top + a.bottom) / 2.0;
@@ -955,14 +1010,14 @@ struct Glass {
 }
 
 impl Glass {
-    unsafe fn new(gfx: &Gfx, wallpaper: Option<&ID2D1Bitmap1>) -> Result<Self> {
+    unsafe fn new(gfx: &Gfx, wallpaper: Option<&ID2D1Bitmap1>, tint: &[(f32, f32)], rim: &[(f32, f32)]) -> Result<Self> {
         let d = &gfx.d2d;
         let lens = wallpaper.and_then(|bitmap| {
             let base = cover_transform(bitmap.GetSize(), gfx.w as f32, gfx.h as f32);
             bitmap_brush(d, bitmap, base).ok().map(|brush| (brush, base))
         });
-        let tint = glass_gradient(d, &[(0.0, 0.53), (0.42, 0.25), (0.75, 0.18), (1.0, 0.32)])?;
-        let rim = glass_gradient(d, &[(0.0, 0.91), (0.37, 0.46), (0.70, 0.21), (1.0, 0.58)])?;
+        let tint = glass_gradient(d, tint)?;
+        let rim = glass_gradient(d, rim)?;
         Ok(Self { lens, tint, rim })
     }
 
@@ -1014,23 +1069,58 @@ struct ClockFace {
 }
 
 impl ClockFace {
-    fn new(gfx: &Gfx, font: &IDWriteFontFace, time: &[u16], size: f32, y: f32, scale: f32) -> Result<Self> {
-        let codepoints: Vec<_> = time.iter().copied().map(u32::from).collect();
-        let mut glyphs = vec![0; time.len()];
+    fn new(gfx: &Gfx, font: &IDWriteFontFace, time: &[u16], size: f32, y: f32, stretch: f32, scale: f32) -> Result<Self> {
+        let codepoints = (*b"0123456789:").map(u32::from);
+        let mut indices = [0; 11];
+        let mut metrics = [DWRITE_GLYPH_METRICS::default(); 11];
+        let mut font_metrics = DWRITE_FONT_METRICS::default();
         unsafe {
-            font.GetGlyphIndices(codepoints.as_ptr(), codepoints.len() as u32, glyphs.as_mut_ptr())?;
+            font.GetGlyphIndices(codepoints.as_ptr(), codepoints.len() as u32, indices.as_mut_ptr())?;
+            if indices.contains(&0) {
+                return Err(Error::from(E_FAIL));
+            }
+            font.GetDesignGlyphMetrics(indices.as_ptr(), indices.len() as u32, metrics.as_mut_ptr(), false)?;
+            font.GetMetrics(&mut font_metrics);
+
+            // Фиксированная ширина ячейки удерживает двоеточие и соседние цифры на месте.
+            let digit = metrics[..10].iter().map(|m| m.advanceWidth).max().unwrap_or_default() as f32;
+            let colon = metrics[10].advanceWidth as f32;
+            let total = digit * 4.0 + colon;
+            let em = font_metrics.designUnitsPerEm as f32;
+            if total == 0.0 || em == 0.0 || font_metrics.capHeight == 0 {
+                return Err(Error::from(E_FAIL));
+            }
+            let size = size.min(gfx.w as f32 * 0.84 * em / total);
+            let px = size / em;
+            let mut glyphs = Vec::with_capacity(time.len());
+            let mut advances = Vec::with_capacity(time.len());
+            let mut offsets = Vec::with_capacity(time.len());
+            for &ch in time {
+                let index = codepoints.iter().position(|&cp| cp == u32::from(ch)).ok_or_else(|| Error::from(E_FAIL))?;
+                let cell = if index == 10 { colon } else { digit };
+                glyphs.push(indices[index]);
+                advances.push(cell * px);
+                offsets.push(DWRITE_GLYPH_OFFSET {
+                    advanceOffset: (cell - metrics[index].advanceWidth as f32) * px * 0.5,
+                    ascenderOffset: 0.0,
+                });
+            }
             let path = gfx.d2d_factory.CreatePathGeometry()?;
             let sink = path.Open()?;
-            font.GetGlyphRunOutline(size, glyphs.as_ptr(), None, None, glyphs.len() as u32, false, false, &sink)?;
+            font.GetGlyphRunOutline(
+                size, glyphs.as_ptr(), Some(advances.as_ptr()), Some(offsets.as_ptr()),
+                glyphs.len() as u32, false, false, &sink,
+            )?;
             sink.Close()?;
-            let bounds = path.GetBounds(None)?;
-            let transform = translation(
-                (gfx.w as f32 - bounds.left - bounds.right) / 2.0,
-                y - (bounds.top + bounds.bottom) / 2.0,
-            );
+            let half_width = total * px * 0.5;
+            let half_height = font_metrics.capHeight as f32 * px * stretch * 0.5;
+            let cx = gfx.w as f32 * 0.5;
+            let transform = Matrix3x2 {
+                m22: stretch, m31: cx - half_width, m32: y + half_height, ..Matrix3x2::identity()
+            };
             let outline = gfx.d2d_factory.CreateTransformedGeometry(&path, &transform)?;
-            let bounds = outline.GetBounds(None)?;
-            let shadow = clock_shadow(&gfx.d2d, &outline, bounds, scale).ok();
+            let shadow = clock_shadow(&gfx.d2d, &outline, outline.GetBounds(None)?, scale).ok();
+            let bounds = rect(cx - half_width, y - half_height, cx + half_width, y + half_height);
             Ok(Self { outline, bounds, shadow })
         }
     }
@@ -1040,20 +1130,38 @@ fn clock_font(dw: &IDWriteFactory) -> (PCWSTR, Option<IDWriteFontFace>) {
     unsafe {
         let mut collection = None;
         let _ = dw.GetSystemFontCollection(&mut collection, false);
-        if let Some(collection) = collection {
-            for family in [w!("Segoe UI Variable Display"), w!("Segoe UI")] {
-                let (mut index, mut exists) = (0, windows::core::BOOL(0));
-                if collection.FindFamilyName(family, &mut index, &mut exists).is_ok() && exists.as_bool() {
-                    let face = collection.GetFontFamily(index).and_then(|f| f.GetFirstMatchingFont(
-                        DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-                    )).and_then(|f| f.CreateFontFace());
-                    if let Ok(face) = face {
-                        return (family, Some(face));
-                    }
-                }
+        let find = |family: PCWSTR| {
+            let collection = collection.as_ref()?;
+            let (mut index, mut exists) = (0, windows::core::BOOL(0));
+            collection.FindFamilyName(family, &mut index, &mut exists).ok()?;
+            if !exists.as_bool() {
+                return None;
+            }
+            collection.GetFontFamily(index).and_then(|f| f.GetFirstMatchingFont(
+                DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+            )).and_then(|f| f.CreateFontFace()).ok()
+        };
+        for family in [w!("SF Pro Display"), w!("Segoe UI Variable Display")] {
+            if let Some(face) = find(family) {
+                return (family, Some(face));
             }
         }
-        (w!("Segoe UI"), None)
+        // В типографской коллекции Display Semibold может быть экземпляром общего семейства.
+        let family = w!("Segoe UI Variable");
+        let axes = [
+            DWRITE_FONT_AXIS_VALUE { axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT, value: 600.0 },
+            DWRITE_FONT_AXIS_VALUE { axisTag: DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE, value: 36.0 },
+        ];
+        let face = dw.cast::<IDWriteFactory6>()
+            .and_then(|f| f.GetSystemFontCollection(false, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC))
+            .and_then(|c| c.GetMatchingFonts(family, &axes))
+            .and_then(|fonts| fonts.GetFontSet())
+            .and_then(|fonts| fonts.CreateFontFace(0))
+            .and_then(|face| face.cast::<IDWriteFontFace>());
+        if let Ok(face) = face {
+            return (family, Some(face));
+        }
+        (w!("Segoe UI"), find(w!("Segoe UI")))
     }
 }
 
@@ -1093,10 +1201,9 @@ unsafe fn draw_fill(d: &ID2D1DeviceContext, bitmap: &ID2D1Bitmap1, target: D2D_R
     d.DrawBitmap(bitmap, Some(&target), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, Some(&crop), None);
 }
 
-unsafe fn blur_wallpaper(gfx: &Gfx, sharp: &ID2D1Bitmap1, desktop: D2D1_COLOR_F) -> Result<ID2D1Bitmap1> {
+unsafe fn wallpaper_sample(gfx: &Gfx, sharp: &ID2D1Bitmap1, desktop: D2D1_COLOR_F) -> Result<ID2D1Bitmap1> {
     let d = &gfx.d2d;
-    // Маленькая копия в раскладке Fill. Эффект рисуется один раз в отдельный
-    // bitmap, во время перехода меняется только доля резкого и размытого слоёв.
+    // Одна уменьшенная копия обоев для стекла часов и размытия при появлении экрана.
     let size = D2D_SIZE_U { width: gfx.w.div_ceil(4), height: gfx.h.div_ceil(4) };
     let small = d.CreateBitmap(size, None, 0, &bitmap_properties(D2D1_BITMAP_OPTIONS_TARGET))?;
     let old_target = d.GetTarget()?;
@@ -1107,7 +1214,7 @@ unsafe fn blur_wallpaper(gfx: &Gfx, sharp: &ID2D1Bitmap1, desktop: D2D1_COLOR_F)
     let drawn = d.EndDraw(None, None);
     d.SetTarget(&old_target);
     drawn?;
-    blur_bitmap(d, &small, size, 12.0)
+    Ok(small)
 }
 
 unsafe fn clock_shadow(d: &ID2D1DeviceContext, outline: &ID2D1TransformedGeometry, bounds: D2D_RECT_F, scale: f32) -> Result<(ID2D1Bitmap1, D2D_RECT_F)> {
