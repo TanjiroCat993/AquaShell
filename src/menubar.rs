@@ -616,6 +616,30 @@ fn is_desktop_class(c: &str) -> bool {
     matches!(c, "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
 }
 
+/// Окна оболочки Windows (Пуск, поиск, панель задач, Alt+Tab, представление задач, центр уведомлений):
+/// для строки меню они не «программа», активное приложение остаётся прежним.
+fn is_shell_overlay(root: HWND) -> bool {
+    let cls = class_of(root);
+    if matches!(
+        cls.as_str(),
+        "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "XamlExplorerHostIslandWindow" | "MultitaskingViewFrame" | "TaskSwitcherWnd"
+            | "TaskListThumbnailWnd" | "TopLevelWindowForOverflowXamlIsland" | "NotifyIconOverflowWindow" | "ForegroundStaging"
+            | "Windows.UI.Input.InputSite.WindowClass" | "TaskListOverlayWnd"
+    ) {
+        return true;
+    }
+    if cls == "Windows.UI.Core.CoreWindow" {
+        let exe = exe_path(pid_of(root)).to_lowercase();
+        let name = exe.rsplit(['\\', '/']).next().unwrap_or("");
+        return matches!(
+            name,
+            "startmenuexperiencehost.exe" | "searchhost.exe" | "searchapp.exe" | "shellexperiencehost.exe" | "shellhost.exe"
+                | "textinputhost.exe" | "lockapp.exe"
+        );
+    }
+    false
+}
+
 /// Классическое меню Win32 (один уровень). Пустые и картинки пропускаем.
 fn read_menu(hm: HMENU) -> Vec<Entry> {
     let mut out = Vec::new();
@@ -1457,7 +1481,7 @@ impl Bars {
     fn on_foreground(&mut self) {
         let fg = unsafe { GetForegroundWindow() };
         let own = unsafe { GetCurrentProcessId() };
-        let ours = fg.0.is_null() || pid_of(fg) == own;
+        let mut ours = fg.0.is_null() || pid_of(fg) == own;
         let mut fg_root = HWND::default();
         let mut fg_mon = 0isize;
         let mut fg_desktop = false;
@@ -1466,6 +1490,12 @@ impl Bars {
             if fg_root.0.is_null() {
                 fg_root = fg;
             }
+            // Пуск, поиск, Alt+Tab: активная программа в строке остаётся прежней
+            if !is_desktop_class(&class_of(fg_root)) && is_shell_overlay(fg_root) {
+                ours = true;
+            }
+        }
+        if !ours {
             fg_desktop = is_desktop_class(&class_of(fg_root));
             if fg_desktop || winlist::is_on_current_desktop(fg_root) {
                 self.sh.fg = fg_root.0 as isize;
@@ -2171,8 +2201,16 @@ impl Bars {
         let xy = || ((lp.0 & 0xFFFF) as u16 as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as f32);
         match msg {
             WM_MOUSEMOVE => {
-                let (x, _) = xy();
+                let (x, y) = xy();
                 let b = &mut self.bars[bi];
+                // реакция только на саму строку: ни полей, ни теней вокруг её прямоугольника
+                if !b.on_bar(x, y) {
+                    if b.hover.is_some() {
+                        b.hover = None;
+                        self.sync_pills();
+                    }
+                    return Some(LRESULT(0));
+                }
                 if !b.tracking {
                     let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
                     unsafe {
@@ -2718,6 +2756,11 @@ impl Bar {
                 self.hl_a.set(0.0);
             }
         }
+    }
+
+    /// Точка клиентской области (x, y) реально на строке (0..ширина, 0..высота без запаса).
+    fn on_bar(&self, x: f32, y: f32) -> bool {
+        x >= 0.0 && y >= 0.0 && x < self.g.w as f32 && y < self.g.h as f32
     }
 
     fn hit(&self, x: f32) -> Option<Kind> {

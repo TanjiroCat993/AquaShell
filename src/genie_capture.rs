@@ -38,6 +38,7 @@ pub struct Shot {
     _tex: ID3D11Texture2D,
     pub w: u32,
     pub h: u32,
+    pub mip_levels: u32,
 }
 
 /// Итог настройки захвата в фоновом потоке.
@@ -192,7 +193,8 @@ impl Grab {
         self.station.0.is_null()
     }
 
-    /// Начать захват последнего кадра окна src (можно и свёрнутого). d3d: общее устройство (gfx.rs).
+    /// Захват тестового окна в исходном размере кадра DWM.
+    #[cfg(test)]
     pub fn start(src: isize, d3d: &ID3D11Device) -> Result<Grab> {
         Grab::start_at_size(src, d3d, Some)
     }
@@ -207,8 +209,13 @@ impl Grab {
             if sz.cx < 8 || sz.cy < 8 || sz.cx > 16384 || sz.cy > 16384 {
                 return Err(windows::core::Error::from(E_INVALIDARG));
             }
-            g.size = sz;
             SetWindowPos(g.station, None, FAR - sz.cx, FAR - sz.cy, sz.cx, sz.cy, SWP_NOACTIVATE | SWP_NOZORDER)?;
+            let mut client = RECT::default();
+            GetClientRect(g.station, &mut client)?;
+            if client.right - client.left != sz.cx || client.bottom - client.top != sz.cy {
+                return Err(windows::core::Error::from(E_INVALIDARG));
+            }
+            g.size = sz;
             let props = DWM_THUMBNAIL_PROPERTIES {
                 dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY,
                 rcDestination: RECT { left: 0, top: 0, right: sz.cx, bottom: sz.cy },
@@ -258,7 +265,7 @@ impl Grab {
             let mut sd = D3D11_TEXTURE2D_DESC::default();
             unsafe { src.GetDesc(&mut sd) };
             let (w, h) = (cs.Width as u32, cs.Height as u32);
-            if cs.Width <= 0 || cs.Height <= 0 || w > sd.Width || h > sd.Height
+            if cs.Width <= 0 || cs.Height <= 0 || w > sd.Width || h > sd.Height || sd.Format != DXGI_FORMAT_B8G8R8A8_UNORM
                 || (self.thumb != 0 && (cs.Width != self.size.cx || cs.Height != self.size.cy))
             {
                 return Err(windows::core::Error::from(E_INVALIDARG));
@@ -314,12 +321,17 @@ impl Drop for Grab {
 /// Текстура с полной цепочкой мип-уровней из части (0, 0, w, h) текстуры src.
 pub fn shot_from(d3d: &ID3D11Device, ctx: &ID3D11DeviceContext, src: &ID3D11Texture2D, w: u32, h: u32) -> Result<Shot> {
     unsafe {
+        let format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        if d3d.CheckFormatSupport(format)? & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN.0 as u32 == 0 {
+            return Err(windows::core::Error::from(E_FAIL));
+        }
+        let mip_levels = u32::BITS - w.max(h).leading_zeros();
         let desc = D3D11_TEXTURE2D_DESC {
             Width: w,
             Height: h,
-            MipLevels: 0,
+            MipLevels: mip_levels,
             ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
@@ -335,7 +347,7 @@ pub fn shot_from(d3d: &ID3D11Device, ctx: &ID3D11DeviceContext, src: &ID3D11Text
         d3d.CreateShaderResourceView(&tex, None, Some(&mut srv))?;
         let srv = srv.ok_or_else(|| windows::core::Error::from(E_POINTER))?;
         ctx.GenerateMips(&srv);
-        Ok(Shot { srv, _tex: tex, w, h })
+        Ok(Shot { srv, _tex: tex, w, h, mip_levels })
     }
 }
 

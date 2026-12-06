@@ -154,7 +154,7 @@ fn genie_x(win: Rf, icon: Rf, curve: f32, y: f32) -> (f32, f32) {
 
 /// Число строк сетки по высоте окна (строка 5 px, кривая краёв гладкая).
 pub fn row_count(win_h: f32) -> usize {
-    ((win_h / 5.0).round().max(0.0) as usize).clamp(96, 160)
+    ((win_h / 3.0).ceil().max(0.0) as usize).clamp(96, 768)
 }
 
 /// Число полос-миниатюр запасного пути по высоте окна (полоса около 3 px).
@@ -1094,10 +1094,7 @@ impl St {
             let source = match pre {
                 Some(p) => p,
                 None => match crate::gfx::shared_device().and_then(|(d, _)| {
-                    Grab::start_at_size(h, &d, |raw| Some(SIZE {
-                        cx: (raw.cx as f32 * k).round() as i32,
-                        cy: (raw.cy as f32 * k).round() as i32,
-                    }))
+                    Grab::start_at_size(h, &d, |raw| Some(texture_size(raw, win, src)))
                 }) {
                     Ok(g) => Src::Wait(g),
                     Err(e) => {
@@ -1212,7 +1209,7 @@ impl St {
         let mut verts: Vec<Vtx> = Vec::new();
         let mut cmds: Vec<Cmd> = Vec::new();
         let mut bounds: Option<Rf> = None;
-        let multi = self.anims.len() >= 3;
+        let row_budget = 1536 / self.anims.len().max(1);
         for a in self.anims.iter() {
             if matches!(a.phase, Phase::Done) {
                 continue;
@@ -1227,7 +1224,7 @@ impl St {
                     }
                     let rows = match a.mode {
                         Mode::Scale => scale_rows(a.win, a.icon, p),
-                        _ => genie_rows(a.win, a.icon, p, if multi { 96 } else { row_count(a.win.h()) }),
+                        _ => genie_rows(a.win, a.icon, p, row_count(a.win.h()).min(row_budget)),
                     };
                     tex_cmds(&rows, a, shot, p, back, &mut verts, &mut cmds);
                 }
@@ -1295,6 +1292,12 @@ impl St {
         }
         true
     }
+}
+
+fn texture_size(raw: SIZE, win: Rf, source: RECT) -> SIZE {
+    let sx = win.w() / (source.right - source.left).max(1) as f32;
+    let sy = win.h() / (source.bottom - source.top).max(1) as f32;
+    SIZE { cx: (raw.cx as f32 * sx).round() as i32, cy: (raw.cy as f32 * sy).round() as i32 }
 }
 
 fn physical_thumbnail_size(h: isize, seen: Seen, raw: SIZE) -> Option<SIZE> {
@@ -1595,19 +1598,19 @@ fn frame_inner() {
 
             if let Src::Wait(g) = &mut a.source {
                 let waited = g.t0.elapsed().as_secs_f32();
+                let direct = g.is_direct();
                 let shot = crate::gfx::shared_device().ok().and_then(|(d, c)| g.poll(&d, &c));
-                if let Some(shot) = shot {
-                    if !a.live_frame(&shot) {
-                        crate::log(&format!("джинн: размер кадра {:#x} изменился", a.hwnd));
-                        a.phase = Phase::Done;
-                        acts.push(Deferred::Minimize { hwnd: a.hwnd, capture_after: true });
-                        continue;
-                    }
+                let expired = waited > WAIT_MAX || g.failed() || shot.is_some();
+                if let Some(shot) = shot.filter(|shot| a.live_frame(shot)) {
+                    crate::log(&format!(
+                        "джинн: кадр {}×{} пикселей, окно {:.0}×{:.0} пикселей, уровней мипмапов {}, захват {:.1} мс",
+                        shot.w, shot.h, a.win.w(), a.win.h(), shot.mip_levels, waited * 1000.0
+                    ));
                     a.source = Src::Tex(shot);
                     a.t0 = now;
-                } else if waited > WAIT_MAX || g.failed() {
+                } else if expired {
                     if let Some(seen) = a.live {
-                        if g.is_direct() && visible_geometry(a.hwnd) == Some(seen) {
+                        if direct && visible_geometry(a.hwnd) == Some(seen) {
                             if let Ok(grab) = crate::gfx::shared_device().and_then(|(d, _)| {
                                 Grab::start_at_size(a.hwnd, &d, |raw| physical_thumbnail_size(a.hwnd, seen, raw))
                             }) {
@@ -1721,7 +1724,12 @@ pub fn prefetch(hwnd: isize) {
             if p.iter().any(|e| e.0 == hwnd) || p.len() >= 3 {
                 return false;
             }
-            match crate::gfx::shared_device().and_then(|(d, _)| Grab::start(hwnd, &d)) {
+            match crate::gfx::shared_device().and_then(|(d, _)| {
+                Grab::start_at_size(hwnd, &d, |raw| {
+                    let (win, src) = seen_geometry(hwnd, raw).or_else(|| placement_geometry(hwnd, raw))?;
+                    Some(texture_size(raw, win, src))
+                })
+            }) {
                 Ok(g) => {
                     p.push((hwnd, Pre::Grab(g), Instant::now()));
                     true

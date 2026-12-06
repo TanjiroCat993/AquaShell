@@ -154,20 +154,20 @@ fn describe(current: Option<&str>) -> String {
 
 /// Иконка без своей замены, как её берёт док (картинки MyDockFinder, потом оболочка).
 fn default_icon(key: &str, path: &str, px: u32) -> Option<Icon> {
-    let mdf = |rel: &str| -> Option<Icon> {
+    let mdf = |rel: &str, plain: bool| -> Option<Icon> {
         let p = format!("{MDF}\\{rel}");
         if std::path::Path::new(&p).exists() {
-            icons::from_file(&p, px)
+            if plain { icons::from_file_plain(&p, px) } else { icons::from_file(&p, px) }
         } else {
             None
         }
     };
     if key == EXPLORER {
-        if let Some(i) = mdf("icons\\mac-icon\\app\\Finder.png") {
+        if let Some(i) = mdf("icons\\mac-icon\\app\\Finder.png", true) {
             return Some(i);
         }
     }
-    mdf(&format!("runpng\\{}.png", exe_stem(path))).or_else(|| match key.strip_prefix("aumid:") {
+    mdf(&format!("runpng\\{}.png", exe_stem(path)), false).or_else(|| match key.strip_prefix("aumid:") {
         Some(_) => path.strip_prefix("shell:AppsFolder\\").and_then(|a| icons::for_aumid(a, px)),
         None => icons::for_path(path, px),
     })

@@ -48,7 +48,7 @@ use windows_numerics::Matrix3x2;
 
 use crate::anim::{lerp, Spring};
 use crate::audio::{Audio, WM_APP_VOLUME};
-use crate::calls::{self, CallInfo, Hotkey, WM_APP_CALL};
+use crate::calls::{self, CallInfo, DiscordAction, Hotkey, WM_APP_CALL};
 use crate::gfx::{color, rect, Gfx};
 use crate::glass::{Glass, Params};
 use crate::media::{Cmd, Media, WM_APP_MEDIA};
@@ -107,6 +107,7 @@ const NB: usize = 6;
 /// зелёный звонка и красный «покинуть»
 const GREEN: (f32, f32, f32) = (0.204, 0.780, 0.349);
 const RED: (f32, f32, f32) = (1.0, 0.271, 0.227);
+const MIC_ANIMATION: Duration = Duration::from_millis(300);
 const SLOW_MS: u32 = 250;
 const FAST_MS: u32 = 50;
 
@@ -275,7 +276,7 @@ pub struct Cfg {
     /// показывать звонки Discord и Telegram
     pub calls: bool,
     pub mic: Option<Hotkey>,
-    /// сочетание «покинуть звонок» (то же, что человек назначил в Discord), None: кнопки нет
+    /// Запасное сочетание для отключения от голосового канала из строки меню.
     pub leave: Option<Hotkey>,
 }
 
@@ -357,7 +358,6 @@ const B_NEXT: u8 = 3;
 const B_MIC: u8 = 10;
 const B_OUT: u8 = 11;
 const B_OPEN: u8 = 12;
-const B_LEAVE: u8 = 13;
 
 thread_local! {
     static ISL: RefCell<Option<Island>> = const { RefCell::new(None) };
@@ -444,6 +444,7 @@ pub struct Notch {
     bubble_kind: Option<Live>,
     /// звонок (снимок calls.rs, обновляется в retarget)
     call: Option<CallInfo>,
+    mic_transition: Option<(Instant, f32)>,
     /// где стоял курсор, когда форма или окно поменялись под ним: WM_MOUSEMOVE в той же точке
     /// не наведение (Windows шлёт его сама, когда под неподвижным курсором оказалось наше окно)
     still_pt: Option<POINT>,
@@ -604,6 +605,7 @@ impl Notch {
             secondary: None,
             bubble_kind: None,
             call: None,
+            mic_transition: None,
             still_pt: None,
             hidden_fullscreen: false,
             region_rc: (0, 0, 0, 0),
@@ -788,7 +790,17 @@ impl Notch {
     }
 
     fn retarget(&mut self) {
-        self.call = if self.cfg.calls { calls::snapshot() } else { None };
+        let call = if self.cfg.calls { calls::snapshot() } else { None };
+        match (&self.call, &call) {
+            (Some(old), Some(new)) if old.exe == new.exe && old.since == new.since => {
+                if old.effective_mic_muted() != new.effective_mic_muted() {
+                    let now = Instant::now();
+                    self.mic_transition = Some((now, self.mic_visual(now).0));
+                }
+            }
+            _ => self.mic_transition = None,
+        }
+        self.call = call;
         self.sync_ghost();
         if self.intro_step > 0 || self.exiting > 0 {
             return;
@@ -1155,11 +1167,14 @@ impl Notch {
         if self.hidden_fullscreen {
             return false;
         }
-        self.need_frame || self.intro_t.is_some() || !self.springs_settled()
+        self.need_frame || self.intro_t.is_some() || self.mic_transition.is_some() || !self.springs_settled()
     }
 
     pub fn frame(&mut self) {
         let now = Instant::now();
+        if self.mic_transition.is_some_and(|(start, _)| now.duration_since(start) >= MIC_ANIMATION) {
+            self.mic_transition = None;
+        }
         let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.0, 0.05);
         self.last_frame = now;
         self.need_frame = false;
@@ -1346,14 +1361,9 @@ impl Notch {
         let k = rad / rad0;
         match kind {
             Live::Call => {
-                let muted = self.call.as_ref().map(|c| c.mic_muted).unwrap_or(false);
                 let g = 8.0 * s * k;
                 let rc = rect(bx - g, by - g, bx + g, by + g);
-                if muted {
-                    self.draw_mic(rc, true, color(RED.0, RED.1, RED.2, ca));
-                } else {
-                    self.text("\u{E717}", &self.fonts.icon, rc, color(GREEN.0, GREEN.1, GREEN.2, ca), DWRITE_TEXT_ALIGNMENT_CENTER);
-                }
+                self.draw_call_icon(rc, ca);
             }
             Live::Music => {
                 let rr = (rad - 4.0 * s * k).max(1.0);
@@ -1533,10 +1543,49 @@ impl Notch {
         }
     }
 
-    /// Значок микрофона; off: перечёркнутый.
-    fn draw_mic(&self, rc: D2D_RECT_F, off: bool, c: D2D1_COLOR_F) {
-        let f = if rc.bottom - rc.top > 20.0 * self.s { &self.fonts.icon_mid } else { &self.fonts.icon };
-        self.text(if off { "\u{F781}" } else { "\u{E720}" }, f, rc, c, DWRITE_TEXT_ALIGNMENT_CENTER);
+    /// Доля штриха и амплитуда однократного красного импульса.
+    fn mic_visual(&self, now: Instant) -> (f32, f32) {
+        let muted = self.call.as_ref().is_some_and(CallInfo::effective_mic_muted);
+        let end = if muted { 1.0 } else { 0.0 };
+        let Some((start, from)) = self.mic_transition else { return (end, 0.0) };
+        let t = (now.duration_since(start).as_secs_f32() / MIC_ANIMATION.as_secs_f32()).min(1.0);
+        let pulse = if muted { (std::f32::consts::PI * t).sin().max(0.0) } else { 0.0 };
+        (lerp(from, end, smooth(0.0, 1.0, t)), pulse)
+    }
+
+    fn draw_mic(&self, rc: D2D_RECT_F, c: D2D1_COLOR_F, slash: f32, pulse: f32) {
+        use windows_numerics::Vector2;
+        self.text("\u{E720}", &self.fonts.icon, rc, c, DWRITE_TEXT_ALIGNMENT_CENTER);
+        let x = (rc.left + rc.right) / 2.0;
+        let y = (rc.top + rc.bottom) / 2.0;
+        let span = (rc.right - rc.left) * 0.37;
+        unsafe {
+            if slash > 0.01 {
+                let start = Vector2 { x: x - span, y: y + span };
+                let end = Vector2 { x: lerp(start.x, x + span, slash), y: lerp(start.y, y - span, slash) };
+                self.brush.SetColor(&color(0.0, 0.0, 0.0, 0.72 * c.a));
+                self.g.d2d.DrawLine(start, end, &self.brush, 3.1 * self.s, None);
+                self.brush.SetColor(&color(RED.0, RED.1, RED.2, c.a));
+                self.g.d2d.DrawLine(start, end, &self.brush, 1.6 * self.s, None);
+            }
+            if pulse > 0.01 {
+                let r = span * (1.2 + 0.7 * pulse);
+                let ring = D2D1_ELLIPSE { point: Vector2 { x, y }, radiusX: r, radiusY: r };
+                self.brush.SetColor(&color(RED.0, RED.1, RED.2, 0.38 * pulse * c.a));
+                self.g.d2d.DrawEllipse(&ring, &self.brush, self.s, None);
+            }
+        }
+    }
+
+    fn draw_call_icon(&self, rc: D2D_RECT_F, a: f32) {
+        let (slash, pulse) = self.mic_visual(Instant::now());
+        let mic = smooth(0.0, 0.45, slash);
+        if mic < 0.99 {
+            self.text("\u{E717}", &self.fonts.icon, rc, color(GREEN.0, GREEN.1, GREEN.2, a * (1.0 - mic)), DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+        if mic > 0.01 {
+            self.draw_mic(rc, color(RED.0, RED.1, RED.2, a * mic), slash, pulse);
+        }
     }
 
     /// Свёрнутый звонок: слева зелёная трубка (или красный выключенный микрофон), справа длительность.
@@ -1549,11 +1598,7 @@ impl Notch {
         let side = 18.0 * s;
         let a0 = Self::stagger(a, 0);
         let rc = rect(l + 8.0 * s, cy - side / 2.0, l + 8.0 * s + side, cy + side / 2.0);
-        if c.mic_muted {
-            self.draw_mic(rc, true, color(RED.0, RED.1, RED.2, a0));
-        } else {
-            self.text("\u{E717}", &self.fonts.icon, rc, color(GREEN.0, GREEN.1, GREEN.2, a0), DWRITE_TEXT_ALIGNMENT_CENTER);
-        }
+        self.draw_call_icon(rc, a0);
         self.text(&c.duration_text(), &self.fonts.sub, rect(r - 80.0 * s, 0.0, r - 10.0 * s, h), color(GREEN.0, GREEN.1, GREEN.2, Self::stagger(a, 1)), DWRITE_TEXT_ALIGNMENT_TRAILING);
     }
 
@@ -1577,51 +1622,53 @@ impl Notch {
         self.text("\u{E717}", &self.fonts.icon_mid, rect(l + pad, top, l + pad + av, top + av), color(1.0, 1.0, 1.0, a0), DWRITE_TEXT_ALIGNMENT_CENTER);
         let tx = l + pad + av + 11.0 * s;
         self.text(&c.app, &self.fonts.title, rect(tx, top + 1.0 * s, r - pad - 60.0 * s, top + 20.0 * s), color(1.0, 1.0, 1.0, Self::stagger(a, 1)), DWRITE_TEXT_ALIGNMENT_LEADING);
+        let (slash, pulse) = self.mic_visual(Instant::now());
+        let muted = c.effective_mic_muted();
+        let can_toggle_out = c.can_toggle_out();
+        let mic_needs_hotkey = c.is_discord() && !c.discord.can_toggle_mic && self.cfg.mic.is_none();
         let out_tip = if c.out_muted { "Включить звук звонка" } else { "Выключить звук звонка" };
-        let sub = if c.has_out && self.btn_hot[1].target > 0.5 && self.btn_hot[1].value > 0.8 {
+        let sub = if can_toggle_out && self.btn_hot[1].target > 0.5 && self.btn_hot[1].value > 0.8 {
             out_tip
-        } else if c.is_discord() && self.cfg.mic.is_none() {
-            "Задайте сочетание микрофона"
-        } else if c.mic_muted {
+        } else if c.discord.deafened {
+            "Звук и микрофон выключены"
+        } else if muted {
             "Микрофон выключен"
+        } else if mic_needs_hotkey {
+            "Задайте сочетание микрофона"
         } else {
             "Звонок"
         };
         self.text(sub, &self.fonts.sub, rect(tx, top + 20.0 * s, r - pad, top + 38.0 * s), color(1.0, 1.0, 1.0, 0.6 * Self::stagger(a, 2)), DWRITE_TEXT_ALIGNMENT_LEADING);
         self.text(&c.duration_text(), &self.fonts.title, rect(r - pad - 70.0 * s, top, r - pad, top + av), color(GREEN.0, GREEN.1, GREEN.2, Self::stagger(a, 1)), DWRITE_TEXT_ALIGNMENT_TRAILING);
-        // кнопки: (команда, значок, подпись, включено (белая заливка), красная)
-        let mic_label = if c.is_discord() && self.cfg.mic.is_none() {
+        let mic_label = if c.discord.deafened {
+            "Микрофон выкл."
+        } else if mic_needs_hotkey {
             "Микрофон"
-        } else if c.mic_muted {
+        } else if muted {
             "Вкл. микрофон"
         } else {
             "Выкл. микрофон"
         };
-        let mut items: Vec<(u8, &str, &str, bool, bool)> = vec![(B_MIC, "", mic_label, c.mic_muted, false)];
-        if c.has_out {
-            items.push((B_OUT, "\u{E7F6}", if c.out_muted { "Слышать" } else { "Не слышать" }, c.out_muted, false));
+        let mut items: Vec<(u8, &str, &str, f32)> = vec![(B_MIC, "", mic_label, slash)];
+        if can_toggle_out {
+            items.push((B_OUT, "\u{E7F6}", if c.out_muted { "Слышать" } else { "Не слышать" }, if c.out_muted { 1.0 } else { 0.0 }));
         }
-        items.push((B_OPEN, "\u{E8A7}", "Окно звонка", false, false));
-        if c.is_discord() && self.cfg.leave.is_some() {
-            items.push((B_LEAVE, "\u{E778}", "Выйти из звонка", false, true));
-        }
+        items.push((B_OPEN, "\u{E8A7}", "Окно звонка", 0.0));
         let ba = Self::stagger(a, 3);
         let d = 34.0 * s;
         let step = 86.0 * s;
         let by = top + av + 10.0 * s + d / 2.0;
         let x0 = cx - step * (items.len() as f32 - 1.0) / 2.0;
-        for (i, (cmd, glyph, label, on, red)) in items.iter().enumerate() {
+        for (i, &(cmd, glyph, label, selected)) in items.iter().enumerate() {
             let bx = x0 + step * i as f32;
-            let k = self.press[i].value;
-            let hot = self.btn_hot[i].value;
+            let dim = cmd == B_MIC && c.discord.deafened;
+            let k = if dim { 1.0 } else { self.press[i].value };
+            let hot = if dim { 0.0 } else { self.btn_hot[i].value };
             let rad = d / 2.0 * k;
-            let (fill, fg) = if *red {
-                (color(RED.0, RED.1, RED.2, 0.95 * ba), color(1.0, 1.0, 1.0, ba))
-            } else if *on {
-                (color(1.0, 1.0, 1.0, (0.88 + 0.08 * hot) * ba), color(0.0, 0.0, 0.0, ba))
-            } else {
-                (color(1.0, 1.0, 1.0, (0.14 + 0.07 * hot) * ba), color(1.0, 1.0, 1.0, ba))
-            };
+            let fill_alpha = lerp(0.14 + 0.07 * hot, if dim { 0.50 } else { 0.88 + 0.08 * hot }, selected);
+            let fill = color(1.0, 1.0, 1.0, fill_alpha * ba);
+            let tone = 1.0 - selected;
+            let fg = color(tone, tone, tone, ba);
             unsafe {
                 self.brush.SetColor(&fill);
                 let e = D2D1_ELLIPSE { point: windows_numerics::Vector2 { x: bx, y: by }, radiusX: rad, radiusY: rad };
@@ -1629,13 +1676,13 @@ impl Notch {
             }
             let g = 9.0 * s * k;
             let grc = rect(bx - g, by - g, bx + g, by + g);
-            if *cmd == B_MIC {
-                self.draw_mic(grc, *on, fg);
+            if cmd == B_MIC {
+                self.draw_mic(grc, fg, slash, pulse);
             } else {
                 self.text(glyph, &self.fonts.icon, rect(bx - rad, by - rad, bx + rad, by + rad), fg, DWRITE_TEXT_ALIGNMENT_CENTER);
             }
             self.text(label, &self.fonts.small, rect(bx - step / 2.0, by + d / 2.0 + 1.0 * s, bx + step / 2.0, by + d / 2.0 + 15.0 * s), color(1.0, 1.0, 1.0, 0.62 * ba), DWRITE_TEXT_ALIGNMENT_CENTER);
-            self.buttons.push(Btn { rc: rect(bx - step / 2.0 + 4.0 * s, by - d / 2.0 - 2.0 * s, bx + step / 2.0 - 4.0 * s, by + d / 2.0 + 15.0 * s), cmd: *cmd });
+            self.buttons.push(Btn { rc: rect(bx - step / 2.0 + 4.0 * s, by - d / 2.0 - 2.0 * s, bx + step / 2.0 - 4.0 * s, by + d / 2.0 + 15.0 * s), cmd });
         }
     }
 
@@ -1725,16 +1772,10 @@ impl Notch {
                     ev.push(Ev::Menu(MI_SETTINGS));
                 }
             }
-            B_OUT => calls::command(calls::Cmd::ToggleOut),
+            B_OUT => self.toggle_call_out(),
             B_OPEN => {
                 if let Some(c) = &self.call {
                     calls::open_app(c);
-                }
-            }
-            B_LEAVE => {
-                if let Some(hk) = self.cfg.leave.filter(|_| self.call.as_ref().is_some_and(CallInfo::is_discord)) {
-                    hk.send();
-                    calls::command(calls::Cmd::Rescan);
                 }
             }
             _ => {}
@@ -1745,14 +1786,24 @@ impl Notch {
     fn toggle_call_mic(&self) -> bool {
         let Some(call) = &self.call else { return false };
         if call.is_discord() {
-            let Some(hotkey) = self.cfg.mic else { return true };
-            if hotkey.send() {
-                calls::command(calls::Cmd::DiscordMicSent(call.since));
+            if call.can_use_discord(DiscordAction::Mic, self.cfg.mic) {
+                calls::command(calls::Cmd::Discord(call.exe.clone(), call.since, DiscordAction::Mic, self.cfg.mic));
+            } else {
+                return !call.discord.deafened;
             }
         } else {
-            calls::command(calls::Cmd::ToggleMic);
+            calls::command(calls::Cmd::ToggleMic(call.since));
         }
         false
+    }
+
+    fn toggle_call_out(&self) {
+        let Some(call) = self.call.as_ref().filter(|call| call.can_toggle_out()) else { return };
+        if call.is_discord() {
+            calls::command(calls::Cmd::Discord(call.exe.clone(), call.since, DiscordAction::Out, None));
+        } else {
+            calls::command(calls::Cmd::ToggleOut(call.since));
+        }
     }
 
     fn on_message(&mut self, msg: u32, wp: WPARAM, lp: LPARAM, ev: &mut Vec<Ev>) -> Option<LRESULT> {
@@ -1990,15 +2041,17 @@ impl Notch {
             items.push(sep());
         }
         if let Some(c) = &self.call {
-            let mic_label = if c.is_discord() && self.cfg.mic.is_none() {
-                "Задать сочетание микрофона…"
-            } else if c.mic_muted {
-                "Включить микрофон"
-            } else {
-                "Выключить микрофон"
-            };
-            items.push(item(MI_MIC, mic_label, '\u{E720}'));
-            if c.has_out {
+            if !c.discord.deafened {
+                let mic_label = if c.is_discord() && !c.discord.can_toggle_mic && self.cfg.mic.is_none() {
+                    "Задать сочетание микрофона…"
+                } else if c.effective_mic_muted() {
+                    "Включить микрофон"
+                } else {
+                    "Выключить микрофон"
+                };
+                items.push(item(MI_MIC, mic_label, '\u{E720}'));
+            }
+            if c.can_toggle_out() {
                 items.push(item(MI_OUT, if c.out_muted { "Включить звук звонка" } else { "Выключить звук звонка" }, '\u{E7F6}'));
             }
             items.push(item(MI_OPEN_CALL, &format!("Открыть {}", c.app), '\u{E8A7}'));
@@ -2307,6 +2360,7 @@ impl Island {
             return;
         }
         self.cfg = new;
+        calls::set_discord_hotkeys(new.mic, new.leave);
         crate::log(&format!("чёлка: настройки {new:?}"));
         if (new.size - old.size).abs() > 0.001 || new.all_screens != old.all_screens || new.clickthrough != old.clickthrough {
             // размер, число чёлок и стиль окна (WS_EX_LAYERED) меняются пересозданием окон
@@ -2335,7 +2389,7 @@ impl Island {
                     defer(Act::OpenSettings(self.hinst));
                 }
             }
-            MI_OUT => calls::command(calls::Cmd::ToggleOut),
+            MI_OUT => self.notches[notch].toggle_call_out(),
             MI_OPEN_CALL => {
                 if let Some(c) = calls::snapshot() {
                     calls::open_app(&c);
@@ -2814,6 +2868,7 @@ pub fn start(hinst: HINSTANCE) -> Result<()> {
     let media = Rc::new(Media::start(hub));
     let audio = Rc::new(RefCell::new(Audio::new(hub)));
     let cfg = Cfg::load();
+    calls::set_discord_hotkeys(cfg.mic, cfg.leave);
     calls::start(hub, cfg.calls);
     let places = places(&cfg);
     let mut notches = Vec::new();
@@ -3270,6 +3325,7 @@ mod tests {
                     mic_muted: muted,
                     out_muted: muted,
                     has_out: true,
+                    discord: calls::DiscordStatus { deafened: muted, can_toggle_mic: true, can_toggle_out: true, can_leave: true },
                 }));
             };
             struct Shot {

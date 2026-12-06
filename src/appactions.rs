@@ -14,6 +14,8 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::calls::{self, DiscordAction};
+
 /// Первый и последний id пунктов действий в меню дока (jumplist занимает 2000..2099).
 pub const DOCK_FIRST: u32 = 2100;
 pub const DOCK_LAST: u32 = 2199;
@@ -33,6 +35,9 @@ pub enum How {
     Keys(&'static [Chord]),
     /// открыть ссылку программы (ShellExecute)
     Uri(&'static str),
+    Discord(DiscordAction),
+    OpenDiscord,
+    DiscordVoiceSettings,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -66,9 +71,6 @@ const fn keys(menu: &'static str, label: &'static str, glyph: char, k: &'static 
 }
 const fn doubtful(a: AppAction) -> AppAction {
     AppAction { doubt: true, ..a }
-}
-const fn background(a: AppAction) -> AppAction {
-    AppAction { background: true, ..a }
 }
 const fn menubar_only(a: AppAction) -> AppAction {
     AppAction { menubar_only: true, ..a }
@@ -145,12 +147,21 @@ static ANTIGRAVITY_APP: [AppAction; 2] = [
     keys("Агент", "К полю ввода", G_CMD, &[ctrl(b'L')]),
 ];
 
-static DISCORD: [AppAction; 5] = [
+const DISCORD_SETTINGS_KEYS: &[Chord] = &[ctrl(VK_COMMA)];
+
+const fn discord(label: &'static str, glyph: char, how: How) -> AppAction {
+    AppAction { how, ..keys("Звонок", label, glyph, &[]) }
+}
+
+static DISCORD: [AppAction; 8] = [
     keys("Вид", "Поиск", G_SEARCH, &[ctrl(b'K')]),
     keys("Вид", "Поиск в канале", G_SEARCH, &[ctrl(b'F')]),
     keys("Вид", "Входящие", G_MAIL, &[ctrl(b'I')]),
-    background(keys("Звонок", "Микрофон вкл/выкл", G_MIC, &[ctrl_shift(b'M')])),
-    background(keys("Звонок", "Звук вкл/выкл", G_VOLUME, &[ctrl_shift(b'D')])),
+    discord("Микрофон вкл/выкл", G_MIC, How::Discord(DiscordAction::Mic)),
+    discord("Звук вкл/выкл", G_VOLUME, How::Discord(DiscordAction::Out)),
+    menubar_only(discord("Отключиться от голосового канала", '\u{E778}', How::Discord(DiscordAction::Leave))),
+    menubar_only(discord("Открыть Discord", G_NEWWIN, How::OpenDiscord)),
+    menubar_only(discord("Настройки голоса и видео", G_SETTINGS, How::DiscordVoiceSettings)),
 ];
 
 /// Telegram и форки (AyuGram): shortcuts-default.json; у настроек сочетания нет, открываем ссылку tg://settings.
@@ -219,9 +230,24 @@ impl AppAction {
     pub fn hint(&self) -> String {
         match self.how {
             How::Keys(k) => k.iter().map(|c| c.text()).collect::<Vec<_>>().join(" "),
-            How::Uri(_) => String::new(),
+            How::DiscordVoiceSettings => DISCORD_SETTINGS_KEYS[0].text(),
+            _ => String::new(),
         }
     }
+
+    pub fn enabled(&self, hwnd: isize, exe_path: &str) -> bool {
+        let has_window = || hwnd != 0 && unsafe { IsWindow(Some(HWND(hwnd as *mut _))).as_bool() };
+        match self.how {
+            How::Discord(action) => has_window() && discord_call(exe_path).is_some_and(|call| call.can_use_discord(action, calls::discord_hotkey(action))),
+            How::OpenDiscord | How::DiscordVoiceSettings => has_window(),
+            _ => true,
+        }
+    }
+}
+
+fn discord_call(exe_path: &str) -> Option<calls::CallInfo> {
+    let exe = exe_path.rsplit(['\\', '/']).next()?;
+    calls::snapshot().filter(|call| call.is_discord() && call.exe.eq_ignore_ascii_case(exe))
 }
 
 /// Заголовки меню действий по порядку (без «Окно»: те пункты идут в общее меню «Окно»).
@@ -324,43 +350,67 @@ pub fn run(hwnd: isize, a: &'static AppAction) {
         // сочетание не сверено с документацией этой версии программы: в логе видно, если не сработало
         crate::log(&format!("действие программы «{}»: сочетание {} не проверено", a.label, a.hint()));
     }
-    match a.how {
+    let k = match a.how {
         How::Uri(u) => {
             crate::log(&format!("действие программы: {} ({u})", a.label));
             crate::winlist::launch(u, "");
+            return;
         }
-        How::Keys(k) => {
-            if hwnd == 0 || !unsafe { IsWindow(Some(HWND(hwnd as *mut _))).as_bool() } {
-                return;
-            }
+        How::Discord(action) => {
             let h = HWND(hwnd as *mut _);
-            let target = root_of(h);
-            let pid = pid_of(h);
-            if target == 0 || pid == 0 || !crate::winlist::is_on_current_desktop(HWND(target as *mut _)) {
-                return;
+            if hwnd != 0 && unsafe { IsWindow(Some(h)).as_bool() } {
+                let exe_path = calls::exe_path(pid_of(h));
+                let hotkey = calls::discord_hotkey(action);
+                if let Some(call) = discord_call(&exe_path).filter(|c| c.can_use_discord(action, hotkey)) {
+                    calls::command(calls::Cmd::Discord(call.exe, call.since, action, hotkey));
+                }
             }
-            crate::menu::finish_closing();
-            let prev = unsafe { GetForegroundWindow() }.0 as isize;
-            if !front_is(target, pid) {
-                crate::winlist::activate(target);
-            }
-            let label = a.label;
-            let back = a.background && prev != 0 && root_of(HWND(prev as *mut _)) != target;
-            let spawned = std::thread::Builder::new().name("appaction".into()).spawn(move || send_keys(target, pid, k, label, if back { prev } else { 0 }));
-            if spawned.is_err() {
-                crate::log("действие программы: поток не создан");
-            }
+            return;
         }
+        How::OpenDiscord => {
+            if a.enabled(hwnd, "") {
+                crate::menu::finish_closing();
+                crate::winlist::activate(hwnd);
+            }
+            return;
+        }
+        How::Keys(k) => k,
+        How::DiscordVoiceSettings => DISCORD_SETTINGS_KEYS,
+    };
+    let h = HWND(hwnd as *mut _);
+    if hwnd == 0 || !unsafe { IsWindow(Some(h)).as_bool() } {
+        return;
+    }
+    let target = root_of(h);
+    let pid = pid_of(h);
+    if target == 0 || pid == 0 || !crate::winlist::is_on_current_desktop(HWND(target as *mut _)) {
+        return;
+    }
+    crate::menu::finish_closing();
+    let prev = unsafe { GetForegroundWindow() }.0 as isize;
+    if !front_is(target, pid) {
+        crate::winlist::activate(target);
+    }
+    let label = a.label;
+    let back = a.background && prev != 0 && root_of(HWND(prev as *mut _)) != target;
+    let voice_settings = matches!(a.how, How::DiscordVoiceSettings);
+    let spawned = std::thread::Builder::new().name("appaction".into()).spawn(move || {
+        if send_keys(target, pid, k, label, if back { prev } else { 0 }) && voice_settings && front_is(target, pid) {
+            calls::select_discord_voice_settings(target);
+        }
+    });
+    if spawned.is_err() {
+        crate::log("действие программы: поток не создан");
     }
 }
 
-fn send_keys(target: isize, pid: u32, k: &'static [Chord], label: &str, restore: isize) {
+fn send_keys(target: isize, pid: u32, k: &'static [Chord], label: &str, restore: isize) -> bool {
     // окно впереди (до 600 мс) и пользователь не держит модификаторы (до 600 мс)
     let t0 = Instant::now();
     while !front_is(target, pid) {
         if t0.elapsed() > Duration::from_millis(600) {
             crate::log(&format!("действие программы «{label}»: окно не вышло вперёд, клавиши не посланы"));
-            return;
+            return false;
         }
         std::thread::sleep(Duration::from_millis(15));
     }
@@ -370,20 +420,20 @@ fn send_keys(target: isize, pid: u32, k: &'static [Chord], label: &str, restore:
     while modifiers_held() {
         if t1.elapsed() >= Duration::from_millis(600) {
             crate::log(&format!("действие программы «{label}»: модификаторы удерживаются, клавиши не посланы"));
-            return;
+            return false;
         }
         std::thread::sleep(Duration::from_millis(15));
     }
     for (i, c) in k.iter().enumerate() {
         if !front_is(target, pid) {
             crate::log(&format!("действие программы «{label}»: окно ушло с переднего плана, остановлено"));
-            return;
+            return false;
         }
         let inp = chord_inputs(c);
         let sent = unsafe { SendInput(&inp, std::mem::size_of::<INPUT>() as i32) };
         if sent as usize != inp.len() {
             crate::log(&format!("действие программы «{label}»: SendInput принял {sent} из {}", inp.len()));
-            return;
+            return false;
         }
         if i + 1 < k.len() {
             std::thread::sleep(Duration::from_millis(40));
@@ -395,6 +445,7 @@ fn send_keys(target: isize, pid: u32, k: &'static [Chord], label: &str, restore:
             crate::winlist::activate(restore);
         }
     }
+    true
 }
 
 #[cfg(test)]
@@ -409,7 +460,11 @@ mod tests {
             let hints: Vec<_> = actions.iter().filter(|a| a.menu == "Вкладки").map(AppAction::hint).collect();
             assert_eq!(hints, ["Ctrl+T", "Ctrl+Shift+T", "Ctrl+Tab", "Ctrl+Shift+Tab", "Ctrl+W"]);
         }
-        assert_eq!(for_exe("C:\\x\\Discord.exe")[3].hint(), "Ctrl+Shift+M");
+        let discord = for_exe("C:\\x\\Discord.exe");
+        assert!(matches!(discord[3].how, How::Discord(DiscordAction::Mic)));
+        assert!(!discord[3].menubar_only && !discord[4].menubar_only);
+        assert!(discord[5..].iter().all(|a| a.menubar_only));
+        assert_eq!(discord[7].hint(), "Ctrl+,");
         assert_eq!(for_exe("code.exe")[2].hint(), "Ctrl+K Ctrl+O");
         assert_eq!(for_exe("Claude.exe")[3].hint(), "Ctrl+,");
         assert!(for_exe("notepad.exe").is_empty());

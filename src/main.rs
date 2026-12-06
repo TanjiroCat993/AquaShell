@@ -30,6 +30,7 @@ mod genie_draw;
 mod pins;
 mod aboutpc;
 mod appactions;
+mod notify;
 
 use std::io::Write;
 
@@ -75,6 +76,7 @@ fn apply_settings_if_changed() {
         mixer::reload_settings();
         settings::reload_settings();
         iconpick::reload_settings();
+        notify::reload_settings();
     }
 }
 
@@ -165,7 +167,21 @@ fn main() -> Result<()> {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                     continue;
                 }
-                return Ok(());
+                // мьютекс занят, но окон оболочки нет: прежний процесс завис при выходе
+                // (такой «зомби» не убивается и держит мьютекс до перезагрузки). Ждём 3 с,
+                // вдруг другой экземпляр только запускается, и если окна так и нет, работаем без мьютекса.
+                let alive = (0..30).any(|_| {
+                    if FindWindowW(w!("AquaShellIsland"), PCWSTR::null()).is_ok_and(|h| !h.0.is_null()) {
+                        return true;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    false
+                });
+                if alive {
+                    return Ok(());
+                }
+                log("запуск: прежний процесс завис при выходе и держит мьютекс, запускаюсь без него");
+                break HANDLE::default();
             }
             break m;
         };
@@ -186,13 +202,14 @@ fn main() -> Result<()> {
         dock::start(hinst);
         genie::start(hinst);
         menubar::start(hinst);
+        notify::start(hinst);
         ccenter::prewarm();
 
         let mut msg = MSG::default();
         'outer: loop {
             apply_settings_if_changed();
             lockscreen::update();
-            let animating = island::wants_frames() || dock::wants_frames() || settings::wants_frames() || menubar::wants_frames() || ccenter::wants_frames() || mixer::wants_frames() || preview::wants_frames() || iconpick::wants_frames() || genie::wants_frames() || aboutpc::wants_frames() || lockscreen::wants_frames();
+            let animating = island::wants_frames() || dock::wants_frames() || settings::wants_frames() || menubar::wants_frames() || ccenter::wants_frames() || mixer::wants_frames() || preview::wants_frames() || iconpick::wants_frames() || genie::wants_frames() || aboutpc::wants_frames() || lockscreen::wants_frames() || notify::wants_frames();
             if animating {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_QUIT {
@@ -226,6 +243,9 @@ fn main() -> Result<()> {
                 if aboutpc::wants_frames() {
                     aboutpc::frame();
                 }
+                if notify::wants_frames() {
+                    notify::frame();
+                }
                 lockscreen::update();
                 dock::wait_vblank();
             } else {
@@ -238,6 +258,7 @@ fn main() -> Result<()> {
                 DispatchMessageW(&msg);
             }
         }
+        notify::shutdown();
         lockscreen::shutdown();
         aboutpc::shutdown();
         iconpick::shutdown();
@@ -255,6 +276,9 @@ fn main() -> Result<()> {
             }
         }
         let _ = PCWSTR::null();
+        // всё уже убрано: завершаемся сразу, без выгрузки DLL и деструкторов
+        // (на выходе процесс дважды повисал навсегда с одним потоком и держал мьютекс)
+        let _ = windows::Win32::System::Threading::TerminateProcess(windows::Win32::System::Threading::GetCurrentProcess(), 0);
     }
     Ok(())
 }

@@ -142,7 +142,7 @@ unsafe extern "system" fn find_core(h: HWND, l: LPARAM) -> BOOL {
 /// Окно подходит для дока по правилам Alt+Tab.
 fn eligible(h: HWND, own_pid: u32) -> bool {
     unsafe {
-        if !IsWindowVisible(h).as_bool() {
+        if pid_of(h) == own_pid || !IsWindowVisible(h).as_bool() {
             return false;
         }
         let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
@@ -157,12 +157,6 @@ fn eligible(h: HWND, own_pid: u32) -> bool {
         if ex & WS_EX_NOACTIVATE.0 != 0 && !app {
             return false;
         }
-        if GetWindowTextLengthW(h) == 0 {
-            return false;
-        }
-        if pid_of(h) == own_pid {
-            return false;
-        }
         !SKIP_CLASS.contains(&class_name(h).as_str())
     }
 }
@@ -170,13 +164,17 @@ fn eligible(h: HWND, own_pid: u32) -> bool {
 struct EnumCtx {
     own: u32,
     accept: fn(HWND) -> bool,
-    out: Vec<HWND>,
+    out: Vec<(HWND, String)>,
 }
 
 unsafe extern "system" fn enum_top(h: HWND, l: LPARAM) -> BOOL {
     let ctx = &mut *(l.0 as *mut EnumCtx);
-    if eligible(h, ctx.own) && (ctx.accept)(h) {
-        ctx.out.push(h);
+    if eligible(h, ctx.own) {
+        // GetWindowTextW берёт кэш заголовка чужого окна. Свои HWND отсеяны до вызова.
+        let title = window_text(h);
+        if !title.is_empty() && (ctx.accept)(h) {
+            ctx.out.push((h, title));
+        }
     }
     BOOL(1)
 }
@@ -219,7 +217,7 @@ fn collect_windows(accept: fn(HWND) -> bool) -> Vec<AppWindow> {
     let mut live_pids: Vec<u32> = Vec::new();
     let mut live_wins: Vec<isize> = Vec::new();
     let mut out = Vec::with_capacity(ctx.out.len());
-    for h in ctx.out {
+    for (h, title) in ctx.out {
         let mut pid = pid_of(h);
         // UWP: рамка ApplicationFrameHost, настоящий процесс у дочернего CoreWindow
         if class_name(h) == "ApplicationFrameWindow" {
@@ -240,7 +238,7 @@ fn collect_windows(accept: fn(HWND) -> bool) -> Vec<AppWindow> {
         }
         let minimized = unsafe { IsIconic(h).as_bool() };
         let aumid = aumids.entry(h.0 as isize).or_insert_with(|| aumid_of(h)).clone();
-        out.push(AppWindow { hwnd: h.0 as isize, title: window_text(h), exe, aumid, monitor: monitor_of(h, minimized), minimized });
+        out.push(AppWindow { hwnd: h.0 as isize, title, exe, aumid, monitor: monitor_of(h, minimized), minimized });
     }
     // в кэше только живое (PID и окна переиспользуются системой)
     exes.retain(|p, _| live_pids.contains(p));

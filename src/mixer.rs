@@ -466,6 +466,18 @@ impl InlineMixer {
         }
     }
 
+    /// Колесо над строкой приложения: 2% за щелчок, с Shift 1%. true, если громкость изменилась.
+    pub(crate) fn wheel_volume(&mut self, i: usize, delta: i32, fine: bool, now: Instant) -> bool {
+        let Some(r) = self.rows.get_mut(i) else { return false };
+        let steps = r.wheel.feed(delta, if fine { 1 } else { 2 }, now);
+        if steps == 0 {
+            return false;
+        }
+        let v = ((r.g.vol * 100.0).round() + steps as f32) / 100.0;
+        r.set_volume(v);
+        true
+    }
+
     pub(crate) fn draw_icon_and_name(&self, res: &Res, i: usize, rc: D2D_RECT_F) {
         let row = &self.rows[i];
         let ir = rect(rc.left + 10.0, rc.top + 8.0, rc.left + 38.0, rc.top + 36.0);
@@ -719,6 +731,7 @@ impl St {
         self.op = retune(&self.op, 0.18, 1.0, 0.0);
         self.sc = retune(&self.sc, 0.18, 1.0, 0.97);
         self.drag = None;
+        crate::sound::volume_tick_hold(false);
         self.pressed = None;
         post.capture = Some(false);
         unsafe {
@@ -788,6 +801,11 @@ impl St {
                 let (x0, x1, _) = row_slider(master_rect());
                 let t = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
                 cc::set_volume(t, true);
+                // «тук» играет после отпускания ползунка
+                if self.drag == Some(h) {
+                    crate::sound::volume_tick_hold(true);
+                }
+                crate::sound::volume_tick_request();
                 self.master = cc::local_volume();
                 self.master_t.set(t);
                 self.master_mk.set(if self.master.1 { 1.0 } else { 0.0 });
@@ -826,14 +844,15 @@ impl St {
         self.need_frame = true;
     }
 
-    fn wheel(&mut self, delta: i32, lx: f32, ly: f32) {
+    /// Колесо: громкость 2% за щелчок, с Shift 1%.
+    fn wheel(&mut self, delta: i32, fine: bool, lx: f32, ly: f32) {
         match wheel_target(self.rows.len(), lx, ly) {
             Some(None) if self.has_output => {
-                cc::volume_wheel(delta);
+                cc::volume_wheel_ex(delta, fine);
                 self.refresh_master();
             }
             Some(Some(i)) => {
-                let steps = self.rows[i].wheel.feed(delta, 2, Instant::now());
+                let steps = self.rows[i].wheel.feed(delta, if fine { 1 } else { 2 }, Instant::now());
                 if steps != 0 {
                     let v = ((self.rows[i].g.vol * 100.0).round() + steps as f32) / 100.0;
                     self.set_row(i, v);
@@ -846,6 +865,9 @@ impl St {
     fn end_drag(&mut self) {
         if let Some(h) = self.drag.take() {
             self.press[h.idx()].set(0.0);
+            if h == Hit::MasterSlider {
+                crate::sound::volume_tick_hold(false);
+            }
             self.need_frame = true;
         }
     }
@@ -1073,7 +1095,7 @@ impl St {
                     let _ = ScreenToClient(self.hwnd, &mut pt);
                 }
                 let (lx, ly) = self.to_logical(pt.x, pt.y);
-                self.wheel(delta, lx, ly);
+                self.wheel(delta, wp.0 & 0x0004 != 0, lx, ly);
                 self.need_frame = true;
                 Some(LRESULT(0))
             }
@@ -1728,8 +1750,8 @@ mod tests {
             let i = 0;
             let rc = row_rect(i);
             let before = st.rows[i].g.vol;
-            st.wheel(60, 30.0, (rc.top + rc.bottom) / 2.0);
-            st.wheel(60, 30.0, (rc.top + rc.bottom) / 2.0);
+            st.wheel(60, false, 30.0, (rc.top + rc.bottom) / 2.0);
+            st.wheel(60, false, 30.0, (rc.top + rc.bottom) / 2.0);
             assert!((st.rows[i].g.vol - (before + 0.02).min(1.0)).abs() < 0.001, "колесо: {} -> {}", before, st.rows[i].g.vol);
             assert!(st.rows[i].held());
             drop(st);

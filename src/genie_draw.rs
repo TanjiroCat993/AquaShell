@@ -113,13 +113,19 @@ VO vs_main(VI i) {
 float4 ps_main(VO i) : SV_Target {
     if (mode > 1.5) return back * i.a;
     if (mode > 0.5) return float4(0.0, 0.0, 0.0, i.a);
-    float4 c = T.Sample(S, i.uv);
+    float2 crop = max(uvr.zw - uvr.xy, 1e-6);
+    float2 halfTexel = 0.5 * crop / max(srcpx, 1.0);
+    float2 uv = clamp(i.uv, uvr.xy + halfTexel, uvr.zw - halfTexel);
+    // Производные берём до ограничения UV, иначе вдоль края теряются мип-уровни.
+    float4 c = T.SampleGrad(S, uv, ddx(i.uv), ddy(i.uv));
     c = c + back * (1.0 - c.a);
     float m = 1.0;
     if (radius > 0.0) {
-        float2 q = (i.uv - uvr.xy) / max(uvr.zw - uvr.xy, 1e-6) * srcpx;
+        float2 q = (i.uv - uvr.xy) / crop * srcpx;
         float2 d = max(radius - min(q, srcpx - q), 0.0);
-        m = saturate(radius + 0.5 - length(d));
+        float dist = length(d);
+        float pixel = max(fwidth(dist), 1.0);
+        m = saturate(0.5 + (radius - dist) / pixel);
     }
     return c * (m * i.a);
 }

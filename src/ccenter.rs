@@ -558,13 +558,19 @@ pub fn volume_nudge(delta: i32) {
     let nv = ((v * 100.0).round() + delta as f32).clamp(0.0, 100.0) / 100.0;
     set_volume(nv, delta > 0);
     crate::mixer::post_audio();
+    crate::sound::volume_tick_request();
 }
 
 /// Колесо над значком звука или ползунком: delta из WM_MOUSEWHEEL как есть (120 за щелчок = 2%).
 pub fn volume_wheel(delta: i32) {
+    volume_wheel_ex(delta, false);
+}
+
+/// То же, но fine (Shift) даёт шаг 1% вместо 2%.
+pub fn volume_wheel_ex(delta: i32, fine: bool) {
     let steps = MASTER_WHEEL.with(|c| {
         let mut w = c.get();
-        let n = w.feed(delta, 2, Instant::now());
+        let n = w.feed(delta, if fine { 1 } else { 2 }, Instant::now());
         c.set(w);
         n
     });
@@ -2166,6 +2172,7 @@ impl St {
         self.op = retune(&self.op, 0.18, 1.0, 0.0);
         self.sc = retune(&self.sc, 0.18, 1.0, 0.97);
         self.drag = None;
+        crate::sound::volume_tick_hold(false);
         self.pressed = None;
         post.capture = Some(false);
         self.need_frame = true;
@@ -2253,6 +2260,11 @@ impl St {
         match h {
             Hit::VolSlider => {
                 set_volume(t, true);
+                // «тук» играет после отпускания ползунка
+                if self.drag == Some(h) {
+                    crate::sound::volume_tick_hold(true);
+                }
+                crate::sound::volume_tick_request();
                 self.vol = local_volume();
                 self.vol_t.set(t);
                 crate::mixer::post_audio();
@@ -2377,6 +2389,9 @@ impl St {
     fn end_drag(&mut self) {
         if let Some(h) = self.drag.take() {
             self.press[h.idx()].set(0.0);
+            if h == Hit::VolSlider {
+                crate::sound::volume_tick_hold(false);
+            }
             self.need_frame = true;
         }
     }
@@ -2930,12 +2945,21 @@ impl St {
                 }
                 let (lx, ly) = self.to_logical(pt.x, pt.y);
                 let now = Instant::now();
+                let fine = wp.0 & 0x0004 != 0; // MK_SHIFT
                 if inside(self.mix_clip(), lx, ly) {
-                    if self.mix_open && self.drag.is_none() && self.mix.len() > self.mix_rows() {
-                        let steps = self.mix_wheel.feed(delta, 1, now);
-                        self.mix_scroll = self.mix_scroll.saturating_add_signed(-steps as isize).min(self.mix.len() - self.mix_rows());
-                        self.set_hover(self.hit(lx, ly));
-                        self.need_frame = true;
+                    if self.mix_open && self.drag.is_none() {
+                        // над ползунком и правой частью строки: громкость программы (2%, Shift 1%);
+                        // над значком и названием: прокрутка списка
+                        let row = (0..self.mix_rows()).find(|&i| inside(self.mix_row(i), lx, ly)).filter(|&i| lx >= self.mix_track(i).0 - 10.0);
+                        if let Some(i) = row {
+                            self.mix.wheel_volume(self.mix_scroll + i, delta, fine, now);
+                            self.need_frame = true;
+                        } else if self.mix.len() > self.mix_rows() {
+                            let steps = self.mix_wheel.feed(delta, 1, now);
+                            self.mix_scroll = self.mix_scroll.saturating_add_signed(-steps as isize).min(self.mix.len() - self.mix_rows());
+                            self.set_hover(self.hit(lx, ly));
+                            self.need_frame = true;
+                        }
                     }
                     return Some(LRESULT(0));
                 }
@@ -2948,7 +2972,7 @@ impl St {
                     }
                     Kind::Volume => {
                         if self.has_output {
-                            volume_wheel(delta);
+                            volume_wheel_ex(delta, fine);
                             let _ = self.refresh_audio();
                         }
                     }
@@ -2964,7 +2988,7 @@ impl St {
                                 .min_by(|a, b| ((a.1).1 .2 - ly).abs().total_cmp(&((b.1).1 .2 - ly).abs()))
                                 .map(|(i, _)| i)
                                 .unwrap_or(0);
-                            let steps = self.wheel.feed(delta, 5, now);
+                            let steps = self.wheel.feed(delta, if fine { 1 } else { 5 }, now);
                             if steps != 0 {
                                 let d = &mut self.bright.1[i];
                                 let p = (d.value as i32 + steps).clamp(0, 100) as u32;
@@ -2975,7 +2999,7 @@ impl St {
                                 }
                             }
                         } else if (inside(self.lay.snd, lx, ly) || inside(self.lay.mixer, lx, ly)) && self.has_output {
-                            volume_wheel(delta);
+                            volume_wheel_ex(delta, fine);
                             let _ = self.refresh_audio();
                         }
                     }
