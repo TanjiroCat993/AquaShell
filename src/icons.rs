@@ -49,6 +49,11 @@ fn wide(s: &str) -> Vec<u16> {
 /// size: сторона в пикселях (например 128 или 256).
 /// Сначала родной значок программы в самом крупном размере (native_icon), потом оболочка.
 pub fn for_path(path: &str, size: u32) -> Option<Icon> {
+    for_path_original(path, size).map(dock_shape)
+}
+
+/// Значок исходной формы для компактных списков приложений.
+pub(crate) fn for_path_original(path: &str, size: u32) -> Option<Icon> {
     if size == 0 {
         return None;
     }
@@ -65,6 +70,7 @@ pub fn for_aumid(aumid: &str, size: u32) -> Option<Icon> {
     package_logo_for_aumid(aumid, size)
         .map(|ic| sourced(ic, aumid, "логотип пакета AUMID"))
         .or_else(|| shell_icon(&format!("shell:AppsFolder\\{aumid}"), size.max(256), size).map(|ic| sourced(ic, aumid, "AppsFolder по AUMID")))
+        .map(dock_shape)
 }
 
 fn sourced(icon: Icon, _name: &str, _source: &str) -> Icon {
@@ -113,11 +119,15 @@ pub fn for_window(hwnd: isize, size: u32) -> Option<Icon> {
     let icon = fit(ic, size)?;
     #[cfg(debug_assertions)]
     crate::log(&format!("значок окна {hwnd:#x}: WM_GETICON или класс окна"));
-    Some(icon)
+    Some(dock_shape(icon))
 }
 
 /// Своя картинка PNG/ICO с диска (например, иконки из MyDockFinder\runpng), вписанная в квадрат size.
 pub fn from_file(path: &str, size: u32) -> Option<Icon> {
+    from_file_original(path, size).map(dock_shape)
+}
+
+fn from_file_original(path: &str, size: u32) -> Option<Icon> {
     if size == 0 {
         return None;
     }
@@ -133,6 +143,19 @@ pub fn from_file(path: &str, size: u32) -> Option<Icon> {
 /// Человеческое имя приложения: FileDescription из ресурсов версии exe, иначе имя ярлыка/файла без расширения.
 /// Для "shell:AppsFolder\\<aumid>" или AUMID: отображаемое имя пакета.
 pub fn display_name(path_or_aumid: &str) -> String {
+    pretty_name(display_name_raw(path_or_aumid))
+}
+
+/// Короткие человеческие имена вместо длинных описаний из exe (общая таблица для дока, строки меню и микшера).
+fn pretty_name(n: String) -> String {
+    let l = n.to_lowercase();
+    if l.contains("yandex") && (l.contains("alice") || l.contains("voice assistant") || l == "yandex" || l.contains("browser")) {
+        return "Яндекс Браузер".into();
+    }
+    n
+}
+
+fn display_name_raw(path_or_aumid: &str) -> String {
     let s = path_or_aumid.trim();
     if s.is_empty() {
         return String::new();
@@ -533,10 +556,14 @@ fn fit(ic: Icon, size: u32) -> Option<Icon> {
 
 /// Границы непрозрачного содержимого (альфа > 8): (left, top, right, bottom), right/bottom не включительно.
 fn content_box(ic: &Icon) -> Option<(u32, u32, u32, u32)> {
+    alpha_box(ic, 8)
+}
+
+fn alpha_box(ic: &Icon, threshold: u8) -> Option<(u32, u32, u32, u32)> {
     let (mut l, mut t, mut r, mut b) = (u32::MAX, u32::MAX, 0u32, 0u32);
     for y in 0..ic.h {
         for x in 0..ic.w {
-            if ic.pixels[((y * ic.w + x) * 4 + 3) as usize] > 8 {
+            if ic.pixels[((y * ic.w + x) * 4 + 3) as usize] > threshold {
                 l = l.min(x);
                 t = t.min(y);
                 r = r.max(x + 1);
@@ -545,6 +572,98 @@ fn content_box(ic: &Icon) -> Option<(u32, u32, u32, u32)> {
         }
     }
     (r > l && b > t).then_some((l, t, r, b))
+}
+
+/// Проверяем размер, заполнение середины и скругления во всех четырёх углах по альфе.
+fn already_rounded_square(ic: &Icon) -> bool {
+    let Some((l, t, r, b)) = alpha_box(ic, 128) else { return false };
+    let (w, h) = ((r - l) as f32, (b - t) as f32);
+    let side = ic.w as f32;
+    if w.min(h) < side * 0.75 || (w - h).abs() > side * 0.08
+        || (l as f32 + w / 2.0 - side / 2.0).abs() > side * 0.08
+        || (t as f32 + h / 2.0 - side / 2.0).abs() > side * 0.08
+    {
+        return false;
+    }
+    let solid = |x: f32, y: f32| {
+        let x = l + ((0.5 + 0.5 * x) * w) as u32;
+        let y = t + ((0.5 + 0.5 * y) * h) as u32;
+        ic.pixels[((y * ic.w + x) * 4 + 3) as usize] > 128
+    };
+    let filled = [-0.66, -0.33, 0.0, 0.33, 0.66].into_iter()
+        .flat_map(|x| [-0.66, -0.33, 0.0, 0.33, 0.66].into_iter().map(move |y| (x, y)))
+        .filter(|&(x, y)| solid(x, y))
+        .count();
+    filled >= 24 && [-1.0, 1.0].into_iter().all(|x| {
+        [-1.0, 1.0].into_iter().all(|y| {
+            solid(0.76 * x, 0.76 * y) && solid(0.94 * x, 0.50 * y)
+                && solid(0.50 * x, 0.94 * y) && !solid(0.97 * x, 0.97 * y)
+        })
+    })
+}
+
+/// Значок уже подогнан к размеру кэша дока. Накладываем исходные premultiplied BGRA
+/// на непрозрачную подложку, сохраняя сглаженную альфу только у её кромки.
+fn dock_shape(ic: Icon) -> Icon {
+    let side = ic.w;
+    if side != ic.h || side < 16 || already_rounded_square(&ic) {
+        return ic;
+    }
+    let Some((l, t, r, b)) = content_box(&ic) else { return ic };
+    let mut crop = Vec::with_capacity(((r - l) * (b - t) * 4) as usize);
+    for y in t..b {
+        let start = ((y * side + l) * 4) as usize;
+        crop.extend_from_slice(&ic.pixels[start..start + ((r - l) * 4) as usize]);
+    }
+    let mut color = [0u64; 3];
+    let mut alpha = 0u64;
+    for p in crop.chunks_exact(4) {
+        alpha += u64::from(p[3]);
+        for c in 0..3 {
+            color[c] += u64::from(p[c]);
+        }
+    }
+    let color = color.map(|c| c as f32 / alpha as f32);
+    let luma = color[0] * 0.0722 + color[1] * 0.7152 + color[2] * 0.2126;
+    let base = if luma < 0.30 { [0.92, 0.93, 0.94] } else { color.map(|c| 0.08 + 0.46 * c) };
+    let half = side as f32 * 0.45;
+    let inner = (2.0 * half * 0.80).round() as u32;
+    let Some(art) = fit(Icon { w: r - l, h: b - t, pixels: crop }, inner) else { return ic };
+    let offset = (side - inner) / 2;
+    let mut pixels = vec![0; ic.pixels.len()];
+    for y in 0..side {
+        let py = (y as f32 + 0.5 - side as f32 / 2.0) / half;
+        for x in 0..side {
+            let px = (x as f32 + 0.5 - side as f32 / 2.0) / half;
+            let (ax, ay) = (px.abs(), py.abs());
+            let (x4, y4) = (ax * ax * ax * ax, ay * ay * ay * ay);
+            let slope = 5.0 * x4.hypot(y4);
+            let distance = (1.0 - (ax * x4 + ay * y4)) * half / slope.max(0.001);
+            let coverage = (0.5 + distance).clamp(0.0, 1.0);
+            if coverage <= 0.0 {
+                continue;
+            }
+            let top = (0.5 - 0.5 * py).clamp(0.0, 1.0);
+            let rim = (1.0 - (distance - 0.75).abs()).max(0.0) * (0.03 + 0.12 * top);
+            let mut bg = base.map(|c| {
+                let c = (c + 0.075 * top * top - 0.035 * (1.0 - top)).clamp(0.0, 1.0);
+                c + (1.0 - c) * rim
+            });
+            if (offset..offset + inner).contains(&x) && (offset..offset + inner).contains(&y) {
+                let i = (((y - offset) * inner + x - offset) * 4) as usize;
+                let a = art.pixels[i + 3] as f32 / 255.0;
+                for c in 0..3 {
+                    bg[c] = art.pixels[i + c] as f32 / 255.0 + bg[c] * (1.0 - a);
+                }
+            }
+            let i = ((y * side + x) * 4) as usize;
+            for c in 0..3 {
+                pixels[i + c] = (bg[c] * coverage * 255.0).round() as u8;
+            }
+            pixels[i + 3] = (coverage * 255.0).round() as u8;
+        }
+    }
+    Icon { w: side, h: side, pixels }
 }
 
 /// Значок занимает малую часть картинки (оболочка кладёт 32/48 px в прозрачный квадрат 256):
@@ -1146,8 +1265,8 @@ pub fn from_spec(spec: &str, size: u32) -> Option<Icon> {
     match parse_spec(spec)? {
         IconSpec::Res(f, i) => from_resource(&f, i, size),
         IconSpec::File(f) if is_res_file(&f) => from_resource(&f, 0, size),
-        IconSpec::File(f) => from_file(&f, size),
-    }
+        IconSpec::File(f) => from_file_original(&f, size),
+    }.map(dock_shape)
 }
 
 /// Сколько иконок в ресурсах файла (ExtractIconExW с номером -1).

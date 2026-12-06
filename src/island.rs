@@ -206,7 +206,7 @@ fn target_geo(c: GeoIn) -> Geo {
     let mut g = if c.open && c.view != View::Volume {
         let (w, h) = match c.view {
             View::Music => (330.0, if c.progress { 120.0 } else { 98.0 }),
-            View::Call => (320.0, 118.0),
+            View::Call => (360.0, 118.0),
             _ => (240.0, 74.0),
         };
         if pill {
@@ -1557,8 +1557,7 @@ impl Notch {
         self.text(&c.duration_text(), &self.fonts.sub, rect(r - 80.0 * s, 0.0, r - 10.0 * s, h), color(GREEN.0, GREEN.1, GREEN.2, Self::stagger(a, 1)), DWRITE_TEXT_ALIGNMENT_TRAILING);
     }
 
-    /// Раскрытый звонок: значок и имя программы, длительность, ряд круглых кнопок с подписями:
-    /// «Микрофон», «Звук», «Открыть», «Покинуть» (только если задано сочетание).
+    /// Раскрытый звонок: имя программы, длительность и действия звонка.
     fn draw_call_open(&mut self, cx: f32, w: f32, h: f32, a: f32) {
         let Some(c) = self.call.clone() else { return };
         let s = self.s;
@@ -1578,7 +1577,10 @@ impl Notch {
         self.text("\u{E717}", &self.fonts.icon_mid, rect(l + pad, top, l + pad + av, top + av), color(1.0, 1.0, 1.0, a0), DWRITE_TEXT_ALIGNMENT_CENTER);
         let tx = l + pad + av + 11.0 * s;
         self.text(&c.app, &self.fonts.title, rect(tx, top + 1.0 * s, r - pad - 60.0 * s, top + 20.0 * s), color(1.0, 1.0, 1.0, Self::stagger(a, 1)), DWRITE_TEXT_ALIGNMENT_LEADING);
-        let sub = if c.is_discord() && self.cfg.mic.is_none() {
+        let out_tip = if c.out_muted { "Включить звук звонка" } else { "Выключить звук звонка" };
+        let sub = if c.has_out && self.btn_hot[1].target > 0.5 && self.btn_hot[1].value > 0.8 {
+            out_tip
+        } else if c.is_discord() && self.cfg.mic.is_none() {
             "Задайте сочетание микрофона"
         } else if c.mic_muted {
             "Микрофон выключен"
@@ -1588,17 +1590,24 @@ impl Notch {
         self.text(sub, &self.fonts.sub, rect(tx, top + 20.0 * s, r - pad, top + 38.0 * s), color(1.0, 1.0, 1.0, 0.6 * Self::stagger(a, 2)), DWRITE_TEXT_ALIGNMENT_LEADING);
         self.text(&c.duration_text(), &self.fonts.title, rect(r - pad - 70.0 * s, top, r - pad, top + av), color(GREEN.0, GREEN.1, GREEN.2, Self::stagger(a, 1)), DWRITE_TEXT_ALIGNMENT_TRAILING);
         // кнопки: (команда, значок, подпись, включено (белая заливка), красная)
-        let mut items: Vec<(u8, &str, &str, bool, bool)> = vec![(B_MIC, "\u{E720}", "Микрофон", c.mic_muted, false)];
+        let mic_label = if c.is_discord() && self.cfg.mic.is_none() {
+            "Микрофон"
+        } else if c.mic_muted {
+            "Вкл. микрофон"
+        } else {
+            "Выкл. микрофон"
+        };
+        let mut items: Vec<(u8, &str, &str, bool, bool)> = vec![(B_MIC, "", mic_label, c.mic_muted, false)];
         if c.has_out {
-            items.push((B_OUT, if c.out_muted { "\u{E74F}" } else { "\u{E767}" }, "Звук", c.out_muted, false));
+            items.push((B_OUT, "\u{E7F6}", if c.out_muted { "Слышать" } else { "Не слышать" }, c.out_muted, false));
         }
-        items.push((B_OPEN, "\u{E8A7}", "Открыть", false, false));
+        items.push((B_OPEN, "\u{E8A7}", "Окно звонка", false, false));
         if c.is_discord() && self.cfg.leave.is_some() {
-            items.push((B_LEAVE, "\u{E778}", "Покинуть", false, true));
+            items.push((B_LEAVE, "\u{E778}", "Выйти из звонка", false, true));
         }
         let ba = Self::stagger(a, 3);
         let d = 34.0 * s;
-        let step = 66.0 * s;
+        let step = 86.0 * s;
         let by = top + av + 10.0 * s + d / 2.0;
         let x0 = cx - step * (items.len() as f32 - 1.0) / 2.0;
         for (i, (cmd, glyph, label, on, red)) in items.iter().enumerate() {
@@ -1737,7 +1746,9 @@ impl Notch {
         let Some(call) = &self.call else { return false };
         if call.is_discord() {
             let Some(hotkey) = self.cfg.mic else { return true };
-            hotkey.send();
+            if hotkey.send() {
+                calls::command(calls::Cmd::DiscordMicSent(call.since));
+            }
         } else {
             calls::command(calls::Cmd::ToggleMic);
         }
@@ -1979,8 +1990,8 @@ impl Notch {
             items.push(sep());
         }
         if let Some(c) = &self.call {
-            let mic_label = if c.is_discord() {
-                if self.cfg.mic.is_some() { "Переключить микрофон" } else { "Задать сочетание микрофона…" }
+            let mic_label = if c.is_discord() && self.cfg.mic.is_none() {
+                "Задать сочетание микрофона…"
             } else if c.mic_muted {
                 "Включить микрофон"
             } else {
@@ -1988,7 +1999,7 @@ impl Notch {
             };
             items.push(item(MI_MIC, mic_label, '\u{E720}'));
             if c.has_out {
-                items.push(if c.out_muted { item(MI_OUT, "Включить звук звонка", '\u{E767}') } else { item(MI_OUT, "Выключить звук звонка", '\u{E74F}') });
+                items.push(item(MI_OUT, if c.out_muted { "Включить звук звонка" } else { "Выключить звук звонка" }, '\u{E7F6}'));
             }
             items.push(item(MI_OPEN_CALL, &format!("Открыть {}", c.app), '\u{E8A7}'));
             items.push(sep());

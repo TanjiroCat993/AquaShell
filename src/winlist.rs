@@ -1,19 +1,20 @@
 //! Окна приложений для дока: список как в Alt+Tab, на каком мониторе окно, активация из фона,
 //! слежение за окнами через SetWinEventHook (склеенное уведомление окну дока).
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::time::{Duration, Instant};
 
 use windows::core::{w, BOOL, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWM_CLOAKED_SHELL};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWM_CLOAKED_SHELL};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
-use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_MENU};
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::{IVirtualDesktopManager, ShellExecuteW, VirtualDesktopManager};
@@ -39,6 +40,8 @@ pub struct AppWindow {
 static NOTIFY: AtomicIsize = AtomicIsize::new(0);
 
 thread_local! {
+    static RESTORING: Cell<Option<(isize, u32, Instant)>> = const { Cell::new(None) };
+    static RAISED: Cell<Option<(isize, u32)>> = const { Cell::new(None) };
     // Док, строка меню и чёлка используют один экземпляр в основном STA.
     static DESKTOP_MANAGER: OnceCell<Option<IVirtualDesktopManager>> = const { OnceCell::new() };
     /// кэш между вызовами list(): путь exe по PID и AUMID по окну (не меняются за жизнь окна)
@@ -289,57 +292,197 @@ pub fn foreground() -> isize {
     }
 }
 
-/// Вывести окно на передний план из фонового процесса (развернуть, если свёрнуто).
-/// Обычно хватает SetForegroundWindow: пользователь только что кликнул по доку, это наш последний ввод.
-/// Если Windows не дала, временно присоединяемся к вводу текущего активного окна.
+/// Развернуть окно, затем вывести его на передний план.
 pub fn activate(hwnd: isize) {
+    RESTORING.with(|p| p.set(None));
     let h = HWND(hwnd as *mut c_void);
     unsafe {
-        if IsHungAppWindow(h).as_bool() {
-            crate::log("winlist: окно не отвечает, активацию пропускаю");
+        if !IsWindow(Some(h)).as_bool() {
+            crate::log("winlist: окно для активации уже закрыто");
             return;
         }
-        if IsIconic(h).as_bool() {
-            let _ = ShowWindowAsync(h, SW_RESTORE);
-        }
-        if SetForegroundWindow(h).as_bool() && GetForegroundWindow() == h {
-            return;
-        }
-        let fg = GetForegroundWindow();
-        let fg_thread = GetWindowThreadProcessId(fg, None);
-        let me = GetCurrentThreadId();
-        if fg_thread != 0 && fg_thread != me {
-            let attached = AttachThreadInput(me, fg_thread, true).as_bool();
-            // асинхронно: BringWindowToTop ждал бы чужой поток
-            let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS);
-            let _ = SetForegroundWindow(h);
-            if attached {
-                let _ = AttachThreadInput(me, fg_thread, false);
+        if IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() {
+            if !IsHungAppWindow(h).as_bool() {
+                let _ = ShowWindow(h, SW_RESTORE);
+            }
+            if IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() {
+                RESTORING.with(|p| p.set(Some((hwnd, pid_of(h), Instant::now()))));
+                if ShowWindowAsync(h, SW_RESTORE).as_bool() {
+                    crate::log("winlist: жду разворачивания окна");
+                } else {
+                    RESTORING.with(|p| p.set(None));
+                    crate::log("winlist: Windows отклонила разворачивание окна");
+                }
+                return;
             }
         }
-        if GetForegroundWindow() != h {
-            // последний шанс: поднять поверх без фокуса
-            let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS);
-            crate::log("winlist: окно не дало себя активировать");
+        focus(h);
+    }
+}
+
+unsafe fn focus(h: HWND) {
+    if IsHungAppWindow(h).as_bool() {
+        crate::log("winlist: окно не отвечает, активацию пропускаю");
+        return;
+    }
+    let is_foreground = || {
+        let fg = GetForegroundWindow();
+        fg == h || GetAncestor(fg, GA_ROOTOWNER) == h
+    };
+    if !is_foreground() {
+        // Пустая пара Alt снимает ограничение Windows на SetForegroundWindow.
+        let input = |up| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT { wVk: VK_MENU, dwFlags: up, ..Default::default() },
+            },
+        };
+        let input_size = std::mem::size_of::<INPUT>() as i32;
+        if SendInput(&[input(Default::default()), input(KEYEVENTF_KEYUP)], input_size) == 1 {
+            let _ = SendInput(&[input(KEYEVENTF_KEYUP)], input_size);
+        }
+        let set_foreground = || {
+            if SetForegroundWindow(h).as_bool() && !is_foreground() {
+                // Чужой поток может обработать запрос после возврата SetForegroundWindow.
+                let _ = SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, None);
+            }
+        };
+        set_foreground();
+        if !is_foreground() {
+            let fg = GetForegroundWindow();
+            let fg_thread = GetWindowThreadProcessId(fg, None);
+            let me = GetCurrentThreadId();
+            let attached = fg_thread != 0 && fg_thread != me && !IsHungAppWindow(fg).as_bool()
+                && AttachThreadInput(me, fg_thread, true).as_bool();
+            if attached {
+                let _ = SetForegroundWindow(h);
+                let _ = AttachThreadInput(me, fg_thread, false);
+            }
+            if !is_foreground() {
+                set_foreground();
+            }
         }
     }
+    if !is_foreground() {
+        let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        crate::log("winlist: окно не дало себя активировать");
+    }
+    raise_past_fullscreen(h);
+}
+
+fn finish_restore(h: HWND) {
+    let Some((hwnd, pid, start)) = RESTORING.with(|p| p.get()) else { return };
+    if hwnd != h.0 as isize {
+        return;
+    }
+    unsafe {
+        if start.elapsed() >= Duration::from_secs(2) || pid_of(h) != pid {
+            RESTORING.with(|p| p.set(None));
+        } else if !IsIconic(h).as_bool() && IsWindowVisible(h).as_bool() {
+            RESTORING.with(|p| p.set(None));
+            focus(h);
+        }
+    }
+}
+
+struct Obstruction {
+    target: HWND,
+    target_pid: u32,
+    work_area: RECT,
+    pid: u32,
+}
+
+unsafe extern "system" fn find_obstruction(h: HWND, arg: LPARAM) -> BOOL {
+    let o = &mut *(arg.0 as *mut Obstruction);
+    if h == o.target {
+        return BOOL(0);
+    }
+    if GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0
+        || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool()
+    {
+        return BOOL(1);
+    }
+    let pid = pid_of(h);
+    if pid == o.target_pid || pid == GetCurrentProcessId() || cloak_flags(h) != 0 {
+        return BOOL(1);
+    }
+    let mut r = RECT::default();
+    if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut r as *mut RECT).cast(), std::mem::size_of::<RECT>() as u32).is_err()
+        && GetWindowRect(h, &mut r).is_err()
+    {
+        return BOOL(1);
+    }
+    let m = o.work_area;
+    if r.left <= m.left + 2 && r.top <= m.top + 2 && r.right >= m.right - 2 && r.bottom >= m.bottom - 2 {
+        o.pid = pid;
+        return BOOL(0);
+    }
+    BOOL(1)
+}
+
+unsafe fn raise_past_fullscreen(h: HWND) {
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+        return;
+    }
+    let mut obstruction = Obstruction { target: h, target_pid: pid_of(h), work_area: mi.rcWork, pid: 0 };
+    let _ = EnumWindows(Some(find_obstruction), LPARAM((&mut obstruction as *mut Obstruction) as isize));
+    if obstruction.pid == 0 {
+        return;
+    }
+    let exe = exe_path(obstruction.pid);
+    let process = exe.rsplit('\\').next().filter(|s| !s.is_empty()).map(str::to_owned)
+        .unwrap_or_else(|| format!("процесс {}", obstruction.pid));
+    crate::log(&format!("winlist: окно перекрывает {process}, поднимаю выбранное окно"));
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, flags);
+    // HWND_TOP остаётся в обычной группе Z-порядка. Временно поднимаем только выбранное окно.
+    obstruction.pid = 0;
+    let _ = EnumWindows(Some(find_obstruction), LPARAM((&mut obstruction as *mut Obstruction) as isize));
+    if obstruction.pid != 0 && !IsHungAppWindow(h).as_bool() {
+        let was_topmost = GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+        if !was_topmost {
+            release_raised(None);
+        }
+        if SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, flags).is_ok() && !was_topmost {
+            RAISED.with(|r| r.set(Some((h.0 as isize, obstruction.target_pid))));
+        }
+    }
+}
+
+fn release_raised(keep: Option<isize>) {
+    RAISED.with(|r| {
+        if let Some((hwnd, pid)) = r.get().filter(|(hwnd, _)| Some(*hwnd) != keep) {
+            r.set(None);
+            let h = HWND(hwnd as *mut c_void);
+            unsafe {
+                if pid_of(h) == pid {
+                    let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                }
+            }
+        }
+    });
 }
 
 pub fn minimize(hwnd: isize) {
     if !crate::genie::request_minimize(hwnd) {
-        let _ = show_minimized(hwnd, SW_MINIMIZE);
+        if !minimize_now(hwnd) {
+            crate::log("winlist: Windows отклонила сворачивание окна");
+        }
     }
 }
 
 pub(crate) fn minimize_now(hwnd: isize) -> bool {
-    show_minimized(hwnd, SW_SHOWMINNOACTIVE)
-}
-
-fn show_minimized(hwnd: isize, mode: SHOW_WINDOW_CMD) -> bool {
-    let hwnd = HWND(hwnd as *mut c_void);
+    let h = HWND(hwnd as *mut c_void);
     unsafe {
-        IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() && IsWindowEnabled(hwnd).as_bool()
-            && (IsIconic(hwnd).as_bool() || ShowWindowAsync(hwnd, mode).as_bool())
+        if !IsWindow(Some(h)).as_bool() || !IsWindowVisible(h).as_bool() || !IsWindowEnabled(h).as_bool() {
+            return false;
+        }
+        if !IsIconic(h).as_bool() {
+            let mode = if IsHungAppWindow(h).as_bool() { SW_FORCEMINIMIZE } else { SW_MINIMIZE };
+            let _ = ShowWindow(h, mode);
+        }
+        IsIconic(h).as_bool()
     }
 }
 
@@ -461,6 +604,8 @@ unsafe extern "system" fn on_event(_hook: HWINEVENTHOOK, event: u32, h: HWND, id
         return;
     }
     if event == EVENT_SYSTEM_DESKTOPSWITCH {
+        RESTORING.with(|p| p.set(None));
+        release_raised(None);
         let _ = PostMessageW(Some(HWND(n as *mut c_void)), WM_APP_DESKTOP_SWITCH, WPARAM(0), LPARAM(0));
         return;
     }
@@ -468,6 +613,15 @@ unsafe extern "system" fn on_event(_hook: HWINEVENTHOOK, event: u32, h: HWND, id
         return;
     }
     if event != EVENT_OBJECT_DESTROY && GetAncestor(h, GA_ROOT) != h {
+        return;
+    }
+    if event == EVENT_SYSTEM_FOREGROUND || event == EVENT_SYSTEM_MINIMIZESTART {
+        release_raised(Some(foreground()).filter(|&fg| fg != 0 && !IsIconic(HWND(fg as *mut c_void)).as_bool()));
+    }
+    if matches!(event, EVENT_SYSTEM_MINIMIZEEND | EVENT_OBJECT_SHOW | EVENT_SYSTEM_FOREGROUND) {
+        finish_restore(h);
+    }
+    if event == EVENT_SYSTEM_FOREGROUND && pid_of(h) == GetCurrentProcessId() {
         return;
     }
     if !PENDING.swap(true, Ordering::AcqRel) {
@@ -494,7 +648,11 @@ impl Watcher {
         ];
         let mut hooks = Vec::new();
         for (a, b) in ranges {
-            let flags = if a == EVENT_SYSTEM_DESKTOPSWITCH { WINEVENT_OUTOFCONTEXT } else { WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS };
+            let flags = if matches!(a, EVENT_SYSTEM_DESKTOPSWITCH | EVENT_SYSTEM_FOREGROUND) {
+                WINEVENT_OUTOFCONTEXT
+            } else {
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+            };
             let h = unsafe { SetWinEventHook(a, b, None, Some(on_event), 0, 0, flags) };
             if h.0.is_null() {
                 crate::log(&format!("winlist: хук событий {a:#x} не поставился"));
@@ -513,6 +671,8 @@ impl Drop for Watcher {
                 let _ = UnhookWinEvent(h);
             }
         }
+        release_raised(None);
+        RESTORING.with(|p| p.set(None));
         NOTIFY.store(0, Ordering::Release);
         PENDING.store(false, Ordering::Release);
     }

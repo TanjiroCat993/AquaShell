@@ -41,6 +41,8 @@ use crate::anim::{lerp, Spring};
 use crate::dockglass::{Backdrop, DockGlass, DockParams, WM_APP_BACKDROP};
 use crate::gfx::{color, rect, Gfx};
 use crate::media::{Cmd, MediaState, WM_APP_MEDIA};
+use crate::menu::PopupOpacity;
+use crate::mixer::InlineMixer;
 
 /// Какую панель открыть.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -62,7 +64,7 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 /// запас окна вокруг панели (под пружину масштаба)
 pub(crate) const MARGIN: f32 = 6.0;
 pub(crate) const RADIUS: f32 = 14.0;
-pub(crate) const LIQUID: f32 = 0.30;
+pub(crate) const LIQUID: f32 = 0.72;
 /// кадров захвата фона в секунду, пока панель открыта
 pub(crate) const IDLE_FPS: u32 = 4;
 /// отступ панели от низа строки меню и от края монитора
@@ -71,6 +73,7 @@ const GAP: f32 = 6.0;
 pub(crate) const TOGGLE_GUARD: Duration = Duration::from_millis(350);
 pub(crate) const SOUND_SETTINGS_URI: &str = "ms-settings:sound";
 const T_DEACTIVATE: usize = 1;
+const T_MIXER_POLL: usize = 2;
 
 pub(crate) const BLUE: (f32, f32, f32) = (0.039, 0.518, 1.0);
 
@@ -85,6 +88,8 @@ const V_MUTE: (f32, f32) = (VW - 30.0, 52.0);
 const V_DEV_TOP: f32 = 102.0;
 const V_DEV_H: f32 = 34.0;
 const MAX_DEV: usize = 12;
+const MIX_ROW_H: f32 = 46.0;
+const MIX_ROWS: usize = 5;
 
 // Центр управления: раскладка зависит от того, есть ли Wi-Fi и Bluetooth и сколько дисплеев (см. ctrl_layout)
 const CW: f32 = 300.0;
@@ -130,7 +135,6 @@ const G_RIGHT: u16 = 0xE76C;
 pub(crate) const G_SETTINGS: u16 = 0xE713;
 /// эквалайзер: значок микшера
 pub(crate) const G_MIXER: u16 = 0xE9E9;
-pub(crate) const G_CHEVRON: u16 = 0xE76C;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Hit {
@@ -147,14 +151,15 @@ enum Hit {
     MonthPrev,
     MonthNext,
     Today,
-    /// строка «Громкость приложений»: открывает микшер
+    /// Строка «Громкость программ»: раскрывает микшер.
     Mixer,
+    AppVolume(usize),
     /// ползунок яркости дисплея i (по порядку в списке)
     Bright(usize),
     Device(usize),
 }
 
-const N_HIT: usize = 14 + MAX_DISP + MAX_DEV;
+const N_HIT: usize = 14 + MAX_DISP + MAX_DEV + MIX_ROWS;
 
 impl Hit {
     fn idx(self) -> usize {
@@ -175,11 +180,12 @@ impl Hit {
             Hit::Mixer => 13,
             Hit::Bright(i) => 14 + i.min(MAX_DISP - 1),
             Hit::Device(i) => 14 + MAX_DISP + i.min(MAX_DEV - 1),
+            Hit::AppVolume(i) => 14 + MAX_DISP + MAX_DEV + i,
         }
     }
 
     fn is_slider(self) -> bool {
-        matches!(self, Hit::VolSlider | Hit::Bright(_))
+        matches!(self, Hit::VolSlider | Hit::Bright(_) | Hit::AppVolume(_))
     }
 }
 
@@ -1411,6 +1417,18 @@ fn v_settings_rect(ndev: usize) -> D2D_RECT_F {
     rect(6.0, y, VW - 6.0, y + 32.0)
 }
 
+fn shift_y(rc: D2D_RECT_F, dy: f32) -> D2D_RECT_F {
+    rect(rc.left, rc.top + dy, rc.right, rc.bottom + dy)
+}
+
+fn mixer_capacity(kind: Kind, mon: RECT, s: f32, wy: i32, wh: i32) -> usize {
+    if kind == Kind::Calendar {
+        return 0;
+    }
+    let available = (mon.bottom - wy - wh) as f32 / s - GAP;
+    ((available / MIX_ROW_H) as usize).clamp(1, MIX_ROWS)
+}
+
 pub(crate) fn circle_rect(c: (f32, f32), r: f32) -> D2D_RECT_F {
     rect(c.0 - r, c.1 - r, c.0 + r, c.1 + r)
 }
@@ -1522,7 +1540,7 @@ pub(crate) struct Res {
     pub(crate) backdrop: Option<Backdrop>,
     pub(crate) brush: ID2D1SolidColorBrush,
     pub(crate) rim: ID2D1LinearGradientBrush,
-    pub(crate) panel: ID2D1PathGeometry1,
+    fade: Option<PopupOpacity>,
     pub(crate) f: Fonts,
     /// обложка трека: (поколение, кисть с картинкой 112x112)
     pub(crate) cover: Option<(u64, ID2D1BitmapBrush1, u32)>,
@@ -1560,34 +1578,6 @@ pub(crate) fn text_format(dw: &IDWriteFactory, family: PCWSTR, weight: DWRITE_FO
     }
 }
 
-/// Контур панели как в шейдере: суперэллипс степени 4.
-pub(crate) fn squircle(factory: &ID2D1Factory1, rc: D2D_RECT_F, r: f32) -> Result<ID2D1PathGeometry1> {
-    unsafe {
-        let geo = factory.CreatePathGeometry()?;
-        let sink = geo.Open()?;
-        let corners = [
-            (rc.right - r, rc.top + r, -std::f32::consts::FRAC_PI_2),
-            (rc.right - r, rc.bottom - r, 0.0),
-            (rc.left + r, rc.bottom - r, std::f32::consts::FRAC_PI_2),
-            (rc.left + r, rc.top + r, std::f32::consts::PI),
-        ];
-        let n = 12;
-        let mut pts = Vec::with_capacity(4 * (n + 1));
-        for (cx, cy, a0) in corners {
-            for i in 0..=n {
-                let a = a0 + std::f32::consts::FRAC_PI_2 * i as f32 / n as f32;
-                let (sn, cs) = a.sin_cos();
-                pts.push(Vector2 { x: cx + r * cs.signum() * cs.abs().sqrt(), y: cy + r * sn.signum() * sn.abs().sqrt() });
-            }
-        }
-        sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
-        sink.AddLines(&pts[1..]);
-        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-        sink.Close()?;
-        Ok(geo)
-    }
-}
-
 pub(crate) fn window_rect(hwnd: HWND) -> RECT {
     let mut wr = RECT::default();
     unsafe {
@@ -1598,8 +1588,9 @@ pub(crate) fn window_rect(hwnd: HWND) -> RECT {
 
 impl Res {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(hwnd: HWND, w: i32, h: i32, pw: f32, ph: f32, hmon: HMONITOR, mon: RECT, bg: Bg) -> Result<Res> {
+    pub(crate) fn new(hwnd: HWND, w: i32, h: i32, hmon: HMONITOR, mon: RECT, bg: Bg) -> Result<Res> {
         let g = Gfx::new(hwnd, w as u32, h as u32)?;
+        let fade = PopupOpacity::new(&g);
         let glass = match DockGlass::new(&g) {
             Ok(gl) => Some(gl),
             Err(e) => {
@@ -1643,7 +1634,6 @@ impl Res {
             let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { x: 0.0, y: 0.0 }, endPoint: Vector2 { x: 0.0, y: 1.0 } };
             d.CreateLinearGradientBrush(&props, None, &coll)?
         };
-        let panel = squircle(&g.d2d_factory, rect(0.0, 0.0, pw, ph), RADIUS)?;
         let dw = &g.dwrite;
         let text = w!("Segoe UI Variable Text");
         let disp = w!("Segoe UI Variable Display");
@@ -1665,7 +1655,7 @@ impl Res {
             icon_l: text_format(dw, icons, DWRITE_FONT_WEIGHT_NORMAL, 16.0, center)?,
             icon_s: text_format(dw, icons, DWRITE_FONT_WEIGHT_NORMAL, 12.0, center)?,
         };
-        Ok(Res { g, glass, backdrop, brush, rim, panel, f, cover: None })
+        Ok(Res { g, glass, backdrop, brush, rim, fade, f, cover: None })
     }
 
     pub(crate) fn color(&self, c: D2D1_COLOR_F) -> &ID2D1SolidColorBrush {
@@ -1812,7 +1802,9 @@ impl PanelView {
 pub(crate) fn render_panel(res: &Res, v: &PanelView, present: bool, body: impl FnOnce(&Res, f32)) -> bool {
     let s = v.s;
     let k = v.k;
-    let op = v.op.clamp(0.0, 1.0);
+    let opacity = v.op.clamp(0.0, 1.0);
+    let fade = res.fade.as_ref().filter(|_| present);
+    let op = if fade.is_some() { 1.0 } else { opacity };
     let sk = s * k;
     let (ax, ay) = v.anchor;
     let ox = ax * (1.0 - k) + sk * MARGIN;
@@ -1832,7 +1824,7 @@ pub(crate) fn render_panel(res: &Res, v: &PanelView, present: bool, body: impl F
             opacity: op,
             ..Default::default()
         };
-        gl.draw(&res.g, &p);
+        gl.draw_panel(&res.g, &p);
     }
     let d = &res.g.d2d;
     let r = unsafe {
@@ -1854,13 +1846,11 @@ pub(crate) fn render_panel(res: &Res, v: &PanelView, present: bool, body: impl F
                 d.PushLayer(&lp, None);
             }
             let lw = 1.0 / sk.max(0.1);
-            if res.glass.is_some() {
-                // тёмная тонировка: белый текст читается и на светлом фоне
-                d.FillGeometry(&res.panel, res.color(color(0.0, 0.0, 0.0, 0.26)), None);
-            } else {
-                d.FillGeometry(&res.panel, res.color(color(0.08, 0.08, 0.10, 0.95)), None);
+            if res.glass.is_none() {
+                let panel = rect(0.0, 0.0, v.pw, v.ph);
+                res.fill_rr(panel, RADIUS, color(0.08, 0.08, 0.10, 0.95));
+                res.rim_rr(panel, RADIUS, 0.44, lw);
             }
-            d.DrawGeometry(&res.panel, res.color(white(0.12)), lw, None);
             body(res, lw);
             if layered {
                 d.PopLayer();
@@ -1873,7 +1863,13 @@ pub(crate) fn render_panel(res: &Res, v: &PanelView, present: bool, body: impl F
         return false;
     }
     if present {
-        res.g.present();
+        if let Some(fade) = fade {
+            if let Err(e) = fade.update(&res.g, opacity) {
+                crate::log(&format!("ccenter: прозрачность окна: {e}"));
+                return false;
+            }
+        }
+        return unsafe { res.g.swap.Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0)).is_ok() };
     }
     true
 }
@@ -1898,11 +1894,9 @@ pub(crate) fn draw_slider_raw(res: &Res, x0: f32, x1: f32, cy: f32, t: f32, hv: 
     let r = kh / 2.0;
     res.fill_rr(rect(knob.left - 0.5, knob.top + 0.4, knob.right + 0.5, knob.bottom + 1.6), r + 0.5, color(0.0, 0.0, 0.0, 0.20 * am));
     let pa = p.min(1.0);
-    res.fill_rr(knob, r, white(lerp(1.0, 0.30, pa) * lerp(0.55, 1.0, am)));
-    if pa > 0.01 {
-        res.sheen_rr(knob, r, 0.9 * pa);
-        res.rim_rr(knob, r, pa, lw * 1.5);
-    }
+    res.fill_rr(knob, r, white(lerp(0.81, 0.30, pa) * lerp(0.55, 1.0, am)));
+    res.sheen_rr(knob, r, (0.26 + 0.60 * pa) * am);
+    res.rim_rr(knob, r, (0.48 + 0.52 * pa) * am, lw);
 }
 
 /// Круглая стеклянная кнопка со значком: синяя, если включено.
@@ -1942,8 +1936,7 @@ struct Post {
     uri: Option<&'static str>,
     restore_fg: Option<HWND>,
     set_default: Option<String>,
-    /// открыть микшер на месте панели: (правый край, низ строки меню, окно до панели)
-    mixer: Option<(i32, i32, HWND)>,
+    resize_height: Option<i32>,
 }
 
 struct St {
@@ -1999,8 +1992,14 @@ struct St {
     cal: (i32, i32),
     /// раскладка центра управления (для других видов не используется)
     lay: CtrlLayout,
-    /// где открыли: (правый край, низ строки меню), туда же откроется микшер
+    /// Где открыли: правый край и низ строки меню.
     open_at: (i32, i32),
+    mix: InlineMixer,
+    mix_open: bool,
+    mix_height: Spring,
+    mix_capacity: usize,
+    mix_scroll: usize,
+    mix_wheel: WheelAcc,
     /// колесо над яркостью и календарём (общая громкость копит своё)
     wheel: WheelAcc,
 }
@@ -2011,7 +2010,10 @@ impl St {
         let br = bright();
         let lay = ctrl_layout_for(radios(), br.1.len());
         let (pw, ph) = panel_size(kind, devices.len(), &lay);
-        let res = Res::new(hwnd, win.0, win.1, pw, ph, hmon, mon, bg)?;
+        let mix_capacity = mixer_capacity(kind, mon, s, window_rect(hwnd).top, win.1);
+        // Размер буфера постоянный. В анимации меняются только высота окна и видимая область списка.
+        let reserve = (mix_capacity as f32 * MIX_ROW_H * s).ceil() as i32;
+        let res = Res::new(hwnd, win.0, win.1 + reserve, hmon, mon, bg)?;
         let vol = local_volume();
         let night = if kind == Kind::Control { night_state() } else { None };
         let focus = FOCUS.load(Ordering::Acquire);
@@ -2035,8 +2037,8 @@ impl St {
             res: Some(res),
             visible_mode: visible,
             want_live: bg == Bg::Screen,
-            op: Spring::unit(0.0, 0.30, 0.86),
-            sc: Spring::unit(0.96, 0.32, 0.80),
+            op: Spring::unit(0.0, 0.25, 1.0),
+            sc: Spring::unit(0.96, 0.28, 1.0),
             hov: [Spring::unit(0.0, 0.18, 1.0); N_HIT],
             press: [Spring::unit(0.0, 0.14, 0.72); N_HIT],
             vol_t: Spring::unit(vol.0, 0.16, 0.95),
@@ -2067,6 +2069,12 @@ impl St {
             cal: (y, m),
             lay,
             open_at: (0, 0),
+            mix: InlineMixer::default(),
+            mix_open: false,
+            mix_height: Spring::apple(0.0, 0.25, 1.0),
+            mix_capacity,
+            mix_scroll: 0,
+            mix_wheel: WheelAcc::new(),
             wheel: WheelAcc::new(),
         };
         st.op.set(1.0);
@@ -2080,6 +2088,57 @@ impl St {
 
     fn ndev(&self) -> usize {
         self.devices.len()
+    }
+
+    fn mix_extra(&self) -> f32 {
+        self.mix_height.value.clamp(0.0, self.mix_capacity as f32 * MIX_ROW_H)
+    }
+
+    fn mix_rows(&self) -> usize {
+        self.mix.len().min(self.mix_capacity)
+    }
+
+    fn mix_header(&self) -> D2D_RECT_F {
+        match self.kind {
+            Kind::Volume => v_mixer_rect(self.ndev()),
+            Kind::Control => self.lay.mixer,
+            Kind::Calendar => D2D_RECT_F::default(),
+        }
+    }
+
+    fn mix_clip(&self) -> D2D_RECT_F {
+        let header = self.mix_header();
+        rect(header.left, header.bottom, header.right, header.bottom + self.mix_extra())
+    }
+
+    fn mix_row(&self, i: usize) -> D2D_RECT_F {
+        let header = self.mix_header();
+        let y = header.bottom + i as f32 * MIX_ROW_H;
+        rect(header.left, y, header.right, y + MIX_ROW_H)
+    }
+
+    fn mix_track(&self, i: usize) -> (f32, f32, f32) {
+        let row = self.mix_row(i);
+        (row.left + 50.0, row.right - 18.0, row.top + 31.0)
+    }
+
+    fn update_mix_height(&mut self) {
+        let rows = self.mix_rows().max(1).min(self.mix_capacity);
+        self.mix_scroll = self.mix_scroll.min(self.mix.len().saturating_sub(rows));
+        self.mix_height.set(if self.mix_open { rows as f32 * MIX_ROW_H } else { 0.0 });
+    }
+
+    fn poll_mix(&mut self) {
+        if !self.mix_open || self.closing || matches!(self.drag, Some(Hit::AppVolume(_))) {
+            return;
+        }
+        let en = with_audio(|ctl| ctl.en.clone());
+        self.mix.poll(en.as_ref(), self.res.as_ref());
+        self.update_mix_height();
+        if self.drag.is_none() {
+            self.set_hover(self.mouse.and_then(|(x, y)| self.hit(x, y)));
+        }
+        self.need_frame = true;
     }
 
     fn sync_cover(&mut self) {
@@ -2103,6 +2162,7 @@ impl St {
             return;
         }
         self.closing = true;
+        self.last_frame = Instant::now();
         self.op = retune(&self.op, 0.18, 1.0, 0.0);
         self.sc = retune(&self.sc, 0.18, 1.0, 0.97);
         self.drag = None;
@@ -2114,14 +2174,15 @@ impl St {
     fn reopen(&mut self) {
         if self.closing {
             self.closing = false;
-            self.op = retune(&self.op, 0.30, 0.86, 1.0);
-            self.sc = retune(&self.sc, 0.32, 0.80, 1.0);
+            self.last_frame = Instant::now();
+            self.op = retune(&self.op, 0.25, 1.0, 1.0);
+            self.sc = retune(&self.sc, 0.28, 1.0, 1.0);
             self.need_frame = true;
         }
     }
 
     fn springs(&self) -> impl Iterator<Item = &Spring> {
-        [&self.op, &self.sc, &self.vol_t, &self.mute_k, &self.month_dx, &self.month_a, &self.focus_k, &self.night_k]
+        [&self.op, &self.sc, &self.vol_t, &self.mute_k, &self.month_dx, &self.month_a, &self.focus_k, &self.night_k, &self.mix_height]
             .into_iter()
             .chain(self.bright_t.iter())
             .chain(self.hov.iter())
@@ -2129,7 +2190,7 @@ impl St {
     }
 
     fn springs_mut(&mut self) -> impl Iterator<Item = &mut Spring> {
-        [&mut self.op, &mut self.sc, &mut self.vol_t, &mut self.mute_k, &mut self.month_dx, &mut self.month_a, &mut self.focus_k, &mut self.night_k]
+        [&mut self.op, &mut self.sc, &mut self.vol_t, &mut self.mute_k, &mut self.month_dx, &mut self.month_a, &mut self.focus_k, &mut self.night_k, &mut self.mix_height]
             .into_iter()
             .chain(self.bright_t.iter_mut())
             .chain(self.hov.iter_mut())
@@ -2137,7 +2198,8 @@ impl St {
     }
 
     fn wants_frames(&self) -> bool {
-        self.need_frame || self.backdrop_fresh || self.closing || (self.want_live && self.op.settled()) || self.springs().any(|s| !s.settled())
+        self.need_frame || self.backdrop_fresh || self.closing || (self.want_live && self.op.settled())
+            || self.springs().any(|s| !s.settled()) || (self.mix_open && self.mix.wants_frames())
     }
 
     /// Логические координаты панели из клиентских (физических) пикселей окна.
@@ -2146,10 +2208,22 @@ impl St {
     }
 
     fn inside_panel(&self, x: f32, y: f32) -> bool {
-        x >= 0.0 && y >= 0.0 && x < self.pw && y < self.ph
+        x >= 0.0 && y >= 0.0 && x < self.pw && y < self.ph + self.mix_extra()
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        let list = self.mix_clip();
+        if inside(list, x, y) {
+            return if self.mix_open {
+                (0..self.mix_rows()).find_map(|i| {
+                    let (x0, x1, cy) = self.mix_track(i);
+                    inside(slider_zone(x0, x1, cy), x, y).then_some(Hit::AppVolume(i))
+                })
+            } else {
+                None
+            };
+        }
+        let y = if y >= list.bottom { y - self.mix_extra() } else { y };
         let h = hit_test(self.kind, self.ndev(), &self.lay, x, y)?;
         // без устройства вывода и без поддержки яркости ползунки неактивны
         match h {
@@ -2171,7 +2245,10 @@ impl St {
     }
 
     fn drag_to(&mut self, h: Hit, x: f32) {
-        let (x0, x1, _) = slider_track(self.kind, &self.lay, h);
+        let (x0, x1, _) = match h {
+            Hit::AppVolume(i) => self.mix_track(i),
+            _ => slider_track(self.kind, &self.lay, h),
+        };
         let t = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
         match h {
             Hit::VolSlider => {
@@ -2191,6 +2268,7 @@ impl St {
                     self.bright_t[i.min(MAX_DISP - 1)].set(t);
                 }
             }
+            Hit::AppVolume(i) => self.mix.set_volume(self.mix_scroll + i, t),
             _ => {}
         }
         self.need_frame = true;
@@ -2215,9 +2293,24 @@ impl St {
                 crate::mixer::post_audio();
             }
             Hit::Mixer => {
-                // панель уходит сразу (её не должно быть в снимке фона микшера), микшер встаёт на её место
-                post.mixer = Some((self.open_at.0, self.open_at.1, self.prev_fg));
-                post.destroy = true;
+                self.mix_open = !self.mix_open;
+                self.last_frame = Instant::now();
+                unsafe {
+                    if self.mix_open {
+                        SetTimer(Some(self.hwnd), T_MIXER_POLL, 1000, None);
+                    } else {
+                        let _ = KillTimer(Some(self.hwnd), T_MIXER_POLL);
+                    }
+                }
+                if self.mix_open {
+                    self.poll_mix();
+                } else {
+                    if matches!(self.drag, Some(Hit::AppVolume(_))) {
+                        self.end_drag();
+                        post.capture = Some(false);
+                    }
+                    self.mix_height.set(0.0);
+                }
             }
             Hit::Device(i) => {
                 if let Some(d) = self.devices.get(i) {
@@ -2276,7 +2369,7 @@ impl St {
                     self.cal = (y, m);
                 }
             }
-            Hit::VolSlider | Hit::Bright(_) => {}
+            Hit::VolSlider | Hit::Bright(_) | Hit::AppVolume(_) => {}
         }
         self.need_frame = true;
     }
@@ -2366,6 +2459,15 @@ impl St {
         for sp in self.springs_mut() {
             sp.step(dt);
         }
+        self.mix.step(dt);
+        let height = ((self.ph + self.mix_extra()) * self.s).round() as i32 + 2 * (MARGIN * self.s).round() as i32;
+        if self.win_h != height {
+            self.win_h = height;
+            post.resize_height = Some(height);
+            if self.drag.is_none() && !self.closing {
+                self.set_hover(self.mouse.and_then(|(x, y)| self.hit(x, y)));
+            }
+        }
         if self.closing && (self.op.value <= 0.01 || self.op.settled()) {
             post.destroy = true;
             return;
@@ -2413,7 +2515,7 @@ impl St {
     }
 
     fn view(&self) -> PanelView {
-        PanelView { s: self.s, k: self.sc.value, op: self.op.value, anchor: self.anchor, pw: self.pw, ph: self.ph, mouse: self.mouse }
+        PanelView { s: self.s, k: self.sc.value, op: self.op.value, anchor: self.anchor, pw: self.pw, ph: self.ph + self.mix_extra(), mouse: self.mouse }
     }
 
     fn hv(&self, h: Hit) -> f32 {
@@ -2496,8 +2598,41 @@ impl St {
         }
         let y2 = v_sep2(self.ndev());
         self.separator(res, y2, lw);
-        self.link_row(res, v_mixer_rect(self.ndev()), Hit::Mixer, "Громкость приложений", G_MIXER, lw);
-        self.link_row(res, v_settings_rect(self.ndev()), Hit::SoundSettings, "Настройки звука", G_SETTINGS, lw);
+        let arrow = if self.mix_open { 0xE70E } else { 0xE70D };
+        self.link_row(res, self.mix_header(), Hit::Mixer, "Громкость программ", arrow, lw);
+        self.draw_mix_rows(res, lw);
+        self.link_row(res, shift_y(v_settings_rect(self.ndev()), self.mix_extra()), Hit::SoundSettings, "Настройки звука", G_SETTINGS, lw);
+    }
+
+    fn draw_mix_rows(&self, res: &Res, lw: f32) {
+        let clip = self.mix_clip();
+        if clip.bottom <= clip.top + 0.1 {
+            return;
+        }
+        unsafe {
+            res.g.d2d.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        if self.mix.len() == 0 {
+            let row = self.mix_row(0);
+            res.text("Нет активных программ", &res.f.text, inflate(row, -10.0, 0.0), white(0.55));
+        }
+        for i in 0..self.mix_rows() {
+            let row = self.mix_row(i);
+            let app = self.mix_scroll + i;
+            self.mix.draw_icon_and_name(res, app, row);
+            let (x0, x1, cy) = self.mix_track(i);
+            self.draw_slider(res, x0, x1, cy, self.mix.level(app), Hit::AppVolume(i), true, lw);
+        }
+        let rows = self.mix_rows();
+        if self.mix.len() > rows && rows > 0 {
+            let track_h = rows as f32 * MIX_ROW_H - 6.0;
+            let unit = track_h / self.mix.len() as f32;
+            let y = clip.top + 3.0 + self.mix_scroll as f32 * unit;
+            res.fill_rr(rect(clip.right - 3.0, y, clip.right - 1.0, y + unit * rows as f32), 1.0, white(0.38));
+        }
+        unsafe {
+            res.g.d2d.PopAxisAlignedClip();
+        }
     }
 
     /// Плитка-переключатель (фокусирование, ночной свет): круглая кнопка синеет, когда включено.
@@ -2583,12 +2718,15 @@ impl St {
         let mx = self.tile(res, lay.mixer, Some(Hit::Mixer), lw);
         let hv = self.hv(Hit::Mixer);
         res.glyph(G_MIXER, &f.icon_s, rect(mx.left + 8.0, mx.top, mx.left + 34.0, mx.bottom), white(0.85));
-        res.text("Громкость приложений", &f.text, rect(mx.left + 38.0, mx.top, mx.right - 34.0, mx.bottom), white(0.9));
-        res.glyph(G_CHEVRON, &f.icon_s, rect(mx.right - 30.0, mx.top, mx.right - 8.0, mx.bottom), white(0.5 + 0.4 * hv));
+        res.text("Громкость программ", &f.text, rect(mx.left + 38.0, mx.top, mx.right - 34.0, mx.bottom), white(0.9));
+        let arrow = if self.mix_open { 0xE70E } else { 0xE70D };
+        res.glyph(arrow, &f.icon_s, rect(mx.right - 30.0, mx.top, mx.right - 8.0, mx.bottom), white(0.5 + 0.4 * hv));
+        self.draw_mix_rows(res, lw);
         // мини-плеер
-        self.tile(res, lay.media, None, lw);
+        let dy = self.mix_extra();
+        self.tile(res, shift_y(lay.media, dy), None, lw);
         let m = self.media.as_ref().filter(|m| m.has_session && !(m.title.is_empty() && m.artist.is_empty()));
-        let cv = lay.cover;
+        let cv = shift_y(lay.cover, dy);
         match (&res.cover, m) {
             (Some((_, brush, side)), Some(_)) => unsafe {
                 let k = (cv.right - cv.left) / *side as f32;
@@ -2604,7 +2742,7 @@ impl St {
         }
         let tl = cv.right + 10.0;
         let tr = C_BTN_X[0] - 18.0;
-        let by = lay.btn_y;
+        let by = lay.btn_y + dy;
         match m {
             Some(m) => {
                 let title = if m.title.is_empty() { "Без названия" } else { m.title.as_str() };
@@ -2792,6 +2930,15 @@ impl St {
                 }
                 let (lx, ly) = self.to_logical(pt.x, pt.y);
                 let now = Instant::now();
+                if inside(self.mix_clip(), lx, ly) {
+                    if self.mix_open && self.drag.is_none() && self.mix.len() > self.mix_rows() {
+                        let steps = self.mix_wheel.feed(delta, 1, now);
+                        self.mix_scroll = self.mix_scroll.saturating_add_signed(-steps as isize).min(self.mix.len() - self.mix_rows());
+                        self.set_hover(self.hit(lx, ly));
+                        self.need_frame = true;
+                    }
+                    return Some(LRESULT(0));
+                }
                 match self.kind {
                     Kind::Calendar => {
                         let steps = self.wheel.feed(delta, 1, now);
@@ -2870,6 +3017,10 @@ impl St {
                         self.close_quiet(post);
                     }
                 }
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wp.0 == T_MIXER_POLL => {
+                self.poll_mix();
                 Some(LRESULT(0))
             }
             WM_CANCELMODE => {
@@ -3115,6 +3266,11 @@ fn open_inner(kind: Kind, anchor_right_x: i32, top_y: i32) -> Result<()> {
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(hwnd));
         crate::island::raise_over_popup();
+        STATE.with(|c| {
+            if let Some(st) = c.borrow_mut().as_mut() {
+                st.last_frame = Instant::now();
+            }
+        });
     }
     Ok(())
 }
@@ -3271,13 +3427,18 @@ fn rebuild(hwnd: HWND) {
     let wr = window_rect(hwnd);
     let m = (MARGIN * s).round() as i32;
     let ww = (pw * s).round() as i32 + 2 * m;
-    let wh = (ph * s).round() as i32 + 2 * m;
+    let base_h = (ph * s).round() as i32 + 2 * m;
+    st.mix_capacity = mixer_capacity(st.kind, st.mon, s, wr.top, base_h);
+    st.update_mix_height();
+    st.mix.reset_bitmaps();
+    let wh = ((ph + st.mix_extra()) * s).round() as i32 + 2 * m;
+    let backing_h = base_h + (st.mix_capacity as f32 * MIX_ROW_H * s).ceil() as i32;
     unsafe {
         // правый верхний угол остаётся на месте
         let _ = SetWindowPos(hwnd, None, wr.right - ww, wr.top, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
     }
     let bg = if st.visible_mode { Bg::Wallpaper } else { Bg::Live };
-    match Res::new(hwnd, ww, wh, pw, ph, st.hmon, st.mon, bg) {
+    match Res::new(hwnd, ww, backing_h, st.hmon, st.mon, bg) {
         Ok(res) => {
             st.res = Some(res);
             st.anchor.0 += (ww - st.win_w) as f32;
@@ -3289,6 +3450,8 @@ fn rebuild(hwnd: HWND) {
             st.backdrop_fresh = true;
             st.need_frame = true;
             st.sync_cover();
+            st.mix.sync_icons(st.res.as_ref());
+            let _ = st.render(true);
             STATE.with(|c| {
                 if let Ok(mut g) = c.try_borrow_mut() {
                     *g = Some(st);
@@ -3335,6 +3498,9 @@ fn apply(hwnd: HWND, post: Post) {
         }
         if post.rebuild && !post.destroy {
             rebuild(hwnd);
+        } else if let Some(height) = post.resize_height.filter(|_| !post.destroy) {
+            let wr = window_rect(hwnd);
+            let _ = SetWindowPos(hwnd, None, 0, 0, wr.right - wr.left, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
         if post.destroy {
             let st = STATE.with(|c| c.try_borrow_mut().ok().and_then(|mut g| if g.as_ref().map(|s| s.hwnd == hwnd).unwrap_or(false) { g.take() } else { None }));
@@ -3346,10 +3512,6 @@ fn apply(hwnd: HWND, post: Post) {
             }
             let _ = DestroyWindow(hwnd);
             drop(st);
-        }
-        if let Some((x, y, prev)) = post.mixer {
-            let _ = DwmFlush();
-            crate::mixer::open_from(x, y, prev);
         }
     }
 }

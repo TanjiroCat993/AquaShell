@@ -73,18 +73,15 @@ float ShapeSDF(float2 p)
 {
     float2 h = max(ShapeHalf, float2(1.0, 1.0));
     float r = clamp(Radius, 0.0, min(h.x, h.y));
-    [branch]
-    if (Tint.x > 0.5)
-        return CapsuleSDF(p, h, r);
     float sd = RoundedRectSDF(p, h, r);
     float s = Shoulder;
     [branch]
-    if (s > 0.5)
+    if (Tint.x <= 0.5 && s > 0.5)
     {
         sd = min(sd, ShoulderSDF(p, h, s, -1.0));
         sd = min(sd, ShoulderSDF(p, h, s, 1.0));
     }
-    return sd;
+    return Tint.x > 0.5 ? CapsuleSDF(p, h, r) : sd;
 }
 
 float4 PSMain(VSOutput input) : SV_Target0
