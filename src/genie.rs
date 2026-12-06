@@ -5,8 +5,8 @@
 //! текстуру D3D (genie_capture.rs: миниатюра на своём невидимом окне, его захват Windows.Graphics.Capture,
 //! кадр через 45..65 мс) и рисуем окно на мелкой сетке по кривой джинна. Системное сворачивание
 //! видно по WinEvent, и на месте окна до первого готового кадра держится миниатюра.
-//! Для команд AquaShell снимаем видимое окно в физических пикселях, скрываем его через DWM после
-//! показа первого кадра и сворачиваем, когда анимация закончилась.
+//! Для команд AquaShell сначала показываем кадр поверх видимого окна, затем сворачиваем окно
+//! средствами Windows и запускаем движение. DWMWA_CLOAK недоступен для окон других процессов.
 //! Если захват не удался, запасной путь: тонкие полосы-миниатюры DWM (3 px, до 256 штук).
 //! Окно-приёмник одно, заранее создано во весь виртуальный экран (без своей поверхности оно ничего не
 //! весит): прозрачное, поверх всех, без активации и прозрачное для мыши; показываем его только на время
@@ -285,6 +285,7 @@ enum Src {
 
 struct Anim {
     hwnd: isize,
+    pid: u32,
     mode: Mode,
     /// видимая часть окна на экране и она же в координатах кадра DWM
     win: Rf,
@@ -309,15 +310,15 @@ struct Anim {
     source: Src,
     /// Первый кадр сетки уже отправлен в композитор.
     mesh_presented: bool,
-    live: Option<LiveMinimize>,
+    /// Геометрия видимого окна до передачи кадра. Пока она есть, движение ещё не началось.
+    live: Option<Seen>,
 }
 
 impl Anim {
     fn live_frame(&mut self, shot: &Shot) -> bool {
-        let Some(live) = &self.live else { return true };
+        let Some(seen) = self.live else { return true };
         let matches = |r: RECT| (r.right - r.left).abs_diff(shot.w as i32) <= 2 && (r.bottom - r.top).abs_diff(shot.h as i32) <= 2;
         let sz = SIZE { cx: shot.w as i32, cy: shot.h as i32 };
-        let seen = live.seen;
         self.src = if matches(seen.frame) {
             RECT { left: 0, top: 0, right: sz.cx, bottom: sz.cy }
         } else if matches(seen.full) {
@@ -331,8 +332,8 @@ impl Anim {
 
     fn progress(&self, now: Instant) -> (f32, bool) {
         if matches!(self.source, Src::Wait(_))
-            || self.live.as_ref().is_some_and(|live| live.cloak.is_none())
-            || (matches!(self.source, Src::Tex(_)) && !self.thumbs.is_empty() && !self.mesh_presented)
+            || self.live.is_some()
+            || (matches!(self.source, Src::Tex(_)) && !self.mesh_presented)
         {
             return (self.from, false);
         }
@@ -354,42 +355,6 @@ impl Anim {
     }
 }
 
-struct LiveMinimize {
-    seen: Seen,
-    pid: u32,
-    cloak: Option<Cloak>,
-}
-
-struct Cloak {
-    hwnd: isize,
-    pid: u32,
-}
-
-impl Cloak {
-    fn set(hwnd: isize, pid: u32) -> windows::core::Result<Self> {
-        if is_cloaked(hwnd_of(hwnd)) {
-            return Err(windows::core::Error::from(E_FAIL));
-        }
-        set_cloak(hwnd, true)?;
-        Ok(Self { hwnd, pid })
-    }
-}
-
-impl Drop for Cloak {
-    fn drop(&mut self) {
-        if pid_of(self.hwnd) == self.pid {
-            if let Err(e) = set_cloak(self.hwnd, false) {
-                crate::log(&format!("джинн: не удалось снять скрытие окна: {e}"));
-            }
-        }
-    }
-}
-
-fn set_cloak(hwnd: isize, hide: bool) -> windows::core::Result<()> {
-    let hide = BOOL::from(hide);
-    unsafe { DwmSetWindowAttribute(hwnd_of(hwnd), DWMWA_CLOAK, &hide as *const BOOL as *const c_void, std::mem::size_of::<BOOL>() as u32) }
-}
-
 fn is_cloaked(hwnd: HWND) -> bool {
     let mut flags = 0u32;
     unsafe {
@@ -398,7 +363,6 @@ fn is_cloaked(hwnd: HWND) -> bool {
     flags != 0
 }
 
-/// Drop освобождает миниатюры и возвращает видимость окна при выходе и при ошибках.
 impl Drop for Anim {
     fn drop(&mut self) {
         self.release();
@@ -543,6 +507,11 @@ fn hwnd_of(h: isize) -> HWND {
     HWND(h as *mut c_void)
 }
 
+fn needs_restore(h: isize) -> bool {
+    let h = hwnd_of(h);
+    unsafe { IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() }
+}
+
 fn read_mode() -> Mode {
     mode_from(crate::setting("dock_min_anim").as_deref())
 }
@@ -668,7 +637,11 @@ fn remember(h: isize) {
 fn enqueue_minimize(h: isize, reason: Minimize) {
     PENDING.with(|p| {
         let mut p = p.borrow_mut();
-        if !p.iter().any(|&(hwnd, _)| hwnd == h) {
+        if let Some(entry) = p.iter_mut().find(|(hwnd, _)| *hwnd == h) {
+            if reason == Minimize::Request {
+                entry.1 = reason;
+            }
+        } else {
             p.push((h, reason));
         }
     });
@@ -1065,6 +1038,7 @@ impl St {
         let source = Src::Wait(crate::gfx::shared_device().and_then(|(d, _)| Grab::start_visible(h, &d)).ok()?);
         Some(Anim {
             hwnd: h,
+            pid: pid_of(h),
             mode: self.mode,
             win,
             src: RECT::default(),
@@ -1082,7 +1056,7 @@ impl St {
             radius: window_radius(h, 1.0),
             source,
             mesh_presented: false,
-            live: Some(LiveMinimize { seen, pid: pid_of(h), cloak: None }),
+            live: Some(seen),
         })
     }
 
@@ -1149,6 +1123,7 @@ impl St {
             let (from, to) = if restore { (1.0, 0.0) } else { (0.0, 1.0) };
             Some(Anim {
                 hwnd: h,
+                pid: pid_of(h),
                 mode: self.mode,
                 win,
                 src,
@@ -1239,7 +1214,7 @@ impl St {
         let mut bounds: Option<Rf> = None;
         let multi = self.anims.len() >= 3;
         for a in self.anims.iter() {
-            if matches!(a.phase, Phase::Minimizing(_) | Phase::Done) {
+            if matches!(a.phase, Phase::Done) {
                 continue;
             }
             let (p, _) = a.progress(now);
@@ -1364,7 +1339,7 @@ enum Deferred {
     Show((i32, i32, i32, i32)),
     Hide,
     Activate(isize),
-    Minimize(isize),
+    Minimize { hwnd: isize, capture_after: bool },
 }
 
 fn apply(overlay: HWND, acts: Vec<Deferred>) {
@@ -1372,16 +1347,17 @@ fn apply(overlay: HWND, acts: Vec<Deferred>) {
         unsafe {
             match a {
                 Deferred::Show((x, y, w, h)) => {
-                    let _ = SetWindowPos(overlay, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    if let Err(e) = SetWindowPos(overlay, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW) {
+                        crate::log(&format!("джинн: приёмник кадра не показан: {e}"));
+                    }
                 }
                 Deferred::Hide => {
-                    let _ = SetWindowPos(overlay, None, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+                    let _ = ShowWindow(overlay, SW_HIDE);
                 }
                 Deferred::Activate(h) => {
-                    // ShowWindowAsync(SW_RESTORE) и SetForegroundWindow (с запасным путём через AttachThreadInput)
                     crate::winlist::activate(h);
                 }
-                Deferred::Minimize(h) => {
+                Deferred::Minimize { hwnd: h, capture_after } => {
                     OWN_MINIMIZE.with(|m| {
                         let mut m = m.borrow_mut();
                         m.retain(|_, t| t.elapsed() < MINIMIZE_WAIT);
@@ -1390,6 +1366,8 @@ fn apply(overlay: HWND, acts: Vec<Deferred>) {
                     if !crate::winlist::minimize_now(h) {
                         OWN_MINIMIZE.with(|m| m.borrow_mut().remove(&h));
                         crate::log(&format!("джинн: сворачивание окна {h:#x} отклонено"));
+                    } else if capture_after {
+                        enqueue_minimize(h, Minimize::WinEvent(Instant::now()));
                     }
                 }
             }
@@ -1437,12 +1415,19 @@ pub fn wants_frames() -> bool {
         || PRE_EXPIRE.with(|c| c.get())
         || PREFETCH.with(|p| p.try_borrow().map(|p| p.iter().any(|e| matches!(e.1, Pre::Grab(_)))).unwrap_or(false))
         || PENDING.with(|p| p.try_borrow().map(|p| !p.is_empty()).unwrap_or(false))
-        || STATE.with(|s| s.try_borrow().map(|g| g.as_ref().map(|st| !st.anims.is_empty()).unwrap_or(false)).unwrap_or(false))
+        || STATE.with(|s| s.try_borrow().map(|g| g.as_ref().map(|st| st.shown || !st.anims.is_empty()).unwrap_or(false)).unwrap_or(false))
 }
 
 /// Кадр: новые сворачивания, шаг анимаций, миниатюры, показ и прятание окна-приёмника.
 /// Паника внутри не роняет оболочку: анимации сбрасываются (миниатюры отпускает Drop), окно прячется.
 pub fn frame() {
+    let restores = STATE.with(|s| {
+        let Ok(state) = s.try_borrow() else { return Vec::new() };
+        state.as_ref().into_iter().flat_map(|st| &st.anims)
+            .filter(|a| a.restoring())
+            .map(|a| (a.hwnd, a.pid))
+            .collect::<Vec<_>>()
+    });
     if std::panic::catch_unwind(frame_inner).is_err() {
         crate::log("джинн: паника в кадре, анимации сброшены");
         PENDING.with(|p| {
@@ -1455,6 +1440,7 @@ pub fn frame() {
             if let Ok(mut g) = s.try_borrow_mut() {
                 if let Some(st) = g.as_mut() {
                     st.anims.clear();
+                    st.draw.idle();
                     st.shown = false;
                     overlay = Some(st.overlay);
                 }
@@ -1462,6 +1448,11 @@ pub fn frame() {
         });
         if let Some(o) = overlay {
             apply(o, vec![Deferred::Hide]);
+        }
+        for (h, pid) in restores {
+            if pid_of(h) == pid && needs_restore(h) {
+                crate::winlist::activate(h);
+            }
         }
     }
 }
@@ -1492,8 +1483,11 @@ fn frame_inner() {
         let Some(st) = g.as_mut() else { return };
         overlay = st.overlay;
         for (h, reason, icon) in icons {
-            if st.anims.iter().any(|a| a.hwnd == h) {
-                continue;
+            if let Some(i) = st.anims.iter().position(|a| a.hwnd == h) {
+                if reason != Minimize::Request || st.anims[i].phase == Phase::Running {
+                    continue;
+                }
+                st.anims.remove(i);
             }
             let hw = hwnd_of(h);
             if !unsafe { IsWindow(Some(hw)).as_bool() } {
@@ -1509,13 +1503,18 @@ fn frame_inner() {
                     if let Some(anim) = (st.mode != Mode::System).then(|| st.make_live_anim(h, icon)).flatten() {
                         st.anims.push(anim);
                     } else {
-                        acts.push(Deferred::Minimize(h));
+                        if st.mode != Mode::System {
+                            crate::log(&format!("джинн: нет кадра для сворачивания {h:#x}"));
+                        }
+                        acts.push(Deferred::Minimize { hwnd: h, capture_after: st.mode != Mode::System });
                     }
                 }
                 Minimize::WinEvent(t) if st.mode != Mode::System => {
                     if unsafe { IsIconic(hw).as_bool() } {
                         if let Some(anim) = st.make_anim(h, icon, false, None) {
                             st.anims.push(anim);
+                        } else {
+                            crate::log(&format!("джинн: нет миниатюры свёрнутого окна {h:#x}"));
                         }
                     } else if t.elapsed() < Duration::from_millis(120) {
                         PENDING.with(|p| p.borrow_mut().push((h, reason)));
@@ -1544,55 +1543,82 @@ fn frame_inner() {
         let now = Instant::now();
         let mut anims = std::mem::take(&mut st.anims);
         let mut strips_used = anims_strips(&anims);
-        for a in anims.iter_mut() {
+        for a in &mut anims {
             let hw = hwnd_of(a.hwnd);
-            let alive = unsafe { IsWindow(Some(hw)).as_bool() };
-            let iconic = alive && unsafe { IsIconic(hw).as_bool() };
-            if !alive || a.live.as_ref().is_some_and(|live| pid_of(a.hwnd) != live.pid) {
+            if a.pid == 0 || pid_of(a.hwnd) != a.pid {
                 a.phase = Phase::Done;
                 continue;
             }
-            if let Phase::Minimizing(since) = a.phase {
-                if iconic || since.elapsed() >= MINIMIZE_WAIT {
-                    if !iconic {
-                        crate::log(&format!("джинн: окно {:#x} не свернулось вовремя", a.hwnd));
+            let iconic = unsafe { IsIconic(hw).as_bool() };
+            let visible = unsafe { IsWindowVisible(hw).as_bool() };
+            match a.phase {
+                Phase::Minimizing(since) => {
+                    if iconic {
+                        a.live = None;
+                        a.phase = Phase::Running;
+                        a.t0 = now;
+                    } else if now.duration_since(since) >= MINIMIZE_WAIT {
+                        crate::log(&format!("джинн: окно {:#x} не свернулось, снимаю кадр", a.hwnd));
+                        a.phase = Phase::Done;
+                    }
+                    continue;
+                }
+                Phase::Activated(since, n) => {
+                    let n = if !iconic && visible { n + 1 } else { 0 };
+                    if n >= 2 || now.duration_since(since) >= MINIMIZE_WAIT {
+                        if iconic || !visible {
+                            crate::log(&format!("джинн: жду Windows после разворачивания {:#x}, снимаю кадр", a.hwnd));
+                        }
+                        a.phase = Phase::Done;
+                    } else {
+                        a.phase = Phase::Activated(since, n);
+                    }
+                    continue;
+                }
+                Phase::Running if a.live.is_none() && !iconic => {
+                    // Alt+Tab и превью могут развернуть настоящее окно до конца анимации.
+                    if a.restoring() && !visible {
+                        acts.push(Deferred::Activate(a.hwnd));
                     }
                     a.phase = Phase::Done;
+                    continue;
                 }
-                continue;
+                Phase::Running => {}
+                Phase::Done => continue,
             }
             if a.live.is_some() && iconic {
+                // Пользователь свернул окно другим способом, пока снимался первый кадр.
                 a.phase = Phase::Done;
+                enqueue_minimize(a.hwnd, Minimize::WinEvent(now));
                 continue;
             }
-            // кадр окна: пришёл (часы анимации с этого кадра) или ждать хватит (запасной путь)
+
             if let Src::Wait(g) = &mut a.source {
                 let waited = g.t0.elapsed().as_secs_f32();
                 let shot = crate::gfx::shared_device().ok().and_then(|(d, c)| g.poll(&d, &c));
                 if let Some(shot) = shot {
-                    let ms = g.t0.elapsed().as_millis();
-                    if ms > 80 {
-                        crate::log(&format!("джинн: кадр окна через {ms} мс"));
-                    }
                     if !a.live_frame(&shot) {
+                        crate::log(&format!("джинн: размер кадра {:#x} изменился", a.hwnd));
                         a.phase = Phase::Done;
-                        acts.push(Deferred::Minimize(a.hwnd));
+                        acts.push(Deferred::Minimize { hwnd: a.hwnd, capture_after: true });
                         continue;
                     }
                     a.source = Src::Tex(shot);
                     a.t0 = now;
                 } else if waited > WAIT_MAX || g.failed() {
-                    if let Some(live) = &a.live {
-                        if g.is_direct() && visible_geometry(a.hwnd) == Some(live.seen) {
+                    if let Some(seen) = a.live {
+                        if g.is_direct() && visible_geometry(a.hwnd) == Some(seen) {
                             if let Ok(grab) = crate::gfx::shared_device().and_then(|(d, _)| {
-                                Grab::start_at_size(a.hwnd, &d, |raw| physical_thumbnail_size(a.hwnd, live.seen, raw))
+                                Grab::start_at_size(a.hwnd, &d, |raw| physical_thumbnail_size(a.hwnd, seen, raw))
                             }) {
                                 a.source = Src::Wait(grab);
                                 continue;
                             }
                         }
+                        crate::log(&format!("джинн: нет готового кадра {:#x}, сворачиваю окно", a.hwnd));
+                        // После сворачивания DWM может отдать последний кадр даже у окна без WGC.
                         a.phase = Phase::Done;
-                        acts.push(Deferred::Minimize(a.hwnd));
+                        acts.push(Deferred::Minimize { hwnd: a.hwnd, capture_after: true });
                         continue;
                     }
                     crate::log(&format!("джинн: кадр окна {:#x} не пришёл, полосы DWM", a.hwnd));
@@ -1607,58 +1633,51 @@ fn frame_inner() {
                     }
                 }
             }
-            if let Some(live) = a.live.as_mut().filter(|live| live.cloak.is_none()) {
+
+            if let Some(seen) = a.live {
                 if a.mesh_presented {
-                    if visible_geometry(a.hwnd) == Some(live.seen) && unsafe { IsWindowEnabled(hw).as_bool() } {
-                        match Cloak::set(a.hwnd, live.pid) {
-                            Ok(cloak) => {
-                                live.cloak = Some(cloak);
-                                a.t0 = now;
-                            }
-                            Err(e) => crate::log(&format!("джинн: DWM не скрыл окно: {e}")),
-                        }
-                    }
-                    if live.cloak.is_none() {
+                    if visible_geometry(a.hwnd) == Some(seen) {
+                        // Первый кадр уже на экране. Исходное окно исчезнет под ним при сворачивании.
+                        a.phase = Phase::Minimizing(now);
+                    } else {
+                        crate::log(&format!("джинн: окно {:#x} сдвинулось до сворачивания", a.hwnd));
                         a.phase = Phase::Done;
-                        acts.push(Deferred::Minimize(a.hwnd));
-                        continue;
                     }
+                    acts.push(Deferred::Minimize { hwnd: a.hwnd, capture_after: a.phase == Phase::Done });
                 } else if matches!(a.source, Src::Tex(_)) && now.duration_since(a.t0).as_secs_f32() > WAIT_MAX {
+                    crate::log(&format!("джинн: первый кадр {:#x} не показан, сворачиваю окно", a.hwnd));
                     a.phase = Phase::Done;
-                    acts.push(Deferred::Minimize(a.hwnd));
-                    continue;
+                    acts.push(Deferred::Minimize { hwnd: a.hwnd, capture_after: true });
                 }
+                continue;
             }
-            if a.mesh_presented && matches!(a.source, Src::Tex(_)) && !a.thumbs.is_empty() {
-                a.release();
-                a.t0 = now;
+
+            if a.phase == Phase::Running && matches!(a.source, Src::Tex(_)) && !a.mesh_presented
+                && now.duration_since(a.t0).as_secs_f32() > WAIT_MAX
+            {
+                crate::log(&format!("джинн: кадр {:#x} не показан, завершаю анимацию", a.hwnd));
+                a.phase = Phase::Done;
             }
-            let (p, finished) = a.progress(now);
-            match a.phase {
-                Phase::Running => {
-                    // окно развернули другим способом посреди сворачивания: сразу убираем
-                    let restored_elsewhere = a.live.is_none() && !a.restoring() && !iconic;
-                    let thumbs_ok = matches!(a.source, Src::Tex(_)) || st.place_thumbs(a, p);
-                    if restored_elsewhere || !thumbs_ok {
+            if a.phase == Phase::Running {
+                if a.mesh_presented && matches!(a.source, Src::Tex(_)) && !a.thumbs.is_empty() {
+                    a.release();
+                    a.t0 = now;
+                }
+                let (p, finished) = a.progress(now);
+                if !matches!(a.source, Src::Tex(_)) && !st.place_thumbs(a, p) {
+                    crate::log(&format!("джинн: потеряна миниатюра окна {:#x}", a.hwnd));
+                    a.phase = Phase::Done;
+                } else if finished {
+                    if a.restoring() {
+                        a.phase = Phase::Activated(now, 0);
+                        acts.push(Deferred::Activate(a.hwnd));
+                    } else {
                         a.phase = Phase::Done;
-                    } else if finished {
-                        if a.restoring() {
-                            a.phase = Phase::Activated(now, 0);
-                            acts.push(Deferred::Activate(a.hwnd));
-                        } else if a.live.is_some() {
-                            a.phase = Phase::Minimizing(now);
-                            acts.push(Deferred::Minimize(a.hwnd));
-                        } else {
-                            a.phase = Phase::Done;
-                        }
                     }
                 }
-                Phase::Activated(t, n) => {
-                    // последний кадр совпадает с окном: держим его, пока окно не покажется (пара кадров)
-                    let n = if iconic { 0 } else { n + 1 };
-                    a.phase = if n >= 3 || now.duration_since(t).as_secs_f32() > 0.4 { Phase::Done } else { Phase::Activated(t, n) };
-                }
-                Phase::Minimizing(_) | Phase::Done => {}
+            }
+            if a.phase == Phase::Done && a.restoring() {
+                acts.push(Deferred::Activate(a.hwnd));
             }
         }
         // Drop отпускает миниатюры
@@ -1766,54 +1785,77 @@ fn take_prefetch(hwnd: isize) -> Option<Src> {
     })
 }
 
-/// Развернуть свёрнутое окно обратным джинном из значка icon (экранные координаты). В конце
-/// ShowWindow(SW_RESTORE) и SetForegroundWindow. false: анимации не будет, разворачивайте как обычно.
+/// Отменить сворачивание, если настоящее окно всё ещё на экране.
+pub fn cancel_minimize(hwnd: isize) -> bool {
+    if unsafe { IsIconic(hwnd_of(hwnd)).as_bool() } {
+        return false;
+    }
+    let queued = PENDING.with(|p| {
+        let mut p = p.borrow_mut();
+        let n = p.len();
+        p.retain(|&(h, reason)| h != hwnd || reason != Minimize::Request);
+        p.len() != n
+    });
+    let stopped = STATE.with(|s| {
+        let Ok(mut state) = s.try_borrow_mut() else { return false };
+        let Some(st) = state.as_mut() else { return false };
+        if let Some(i) = st.anims.iter().position(|a| a.hwnd == hwnd && a.live.is_some()) {
+            st.anims.remove(i);
+            wake();
+            true
+        } else {
+            false
+        }
+    });
+    queued || stopped
+}
+
+/// Развернуть свёрнутое окно обратным джинном. false означает обычное разворачивание через winlist.
 pub fn restore(hwnd: isize, icon: RECT) -> bool {
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut pre = take_prefetch(hwnd);
         STATE.with(|s| {
-            let Ok(mut g) = s.try_borrow_mut() else { return false };
-            let Some(st) = g.as_mut() else { return false };
+            let Ok(mut state) = s.try_borrow_mut() else { return false };
+            let Some(st) = state.as_mut() else { return false };
             if st.mode == Mode::System || !unsafe { IsIconic(hwnd_of(hwnd)).as_bool() } {
                 return false;
             }
             let now = Instant::now();
-            if let Some(i) = st.anims.iter().position(|a| a.hwnd == hwnd && !a.restoring()) {
-                if st.anims[i].live.is_some() {
-                    // Окно уже свёрнуто, можно снять скрытие и запустить обычное разворачивание.
-                    st.anims.remove(i);
-                } else if matches!(st.anims[i].source, Src::Wait(_)) {
+            if let Some(i) = st.anims.iter().position(|a| a.hwnd == hwnd) {
+                let a = &mut st.anims[i];
+                if a.pid != pid_of(hwnd) {
                     st.anims.remove(i);
                     return false;
                 }
-            }
-            // окно ещё сворачивается: разворачиваем с того же места
-            if let Some(a) = st.anims.iter_mut().find(|a| a.hwnd == hwnd) {
-                if a.restoring() || a.phase != Phase::Running {
+                if a.restoring() {
                     return true;
                 }
+                if a.live.is_some() || matches!(a.source, Src::Wait(_)) {
+                    st.anims.remove(i);
+                    return false;
+                }
                 let (p, _) = a.progress(now);
-                a.from = p;
+                a.from = p.max(0.001);
                 a.to = 0.0;
                 a.dur = st.dur * p.max(0.05);
                 a.t0 = now;
+                a.phase = Phase::Running;
                 return true;
             }
-            match st.make_anim(hwnd, Some(Rf::from_rect(icon)), true, pre.take()) {
-                Some(a) => {
-                    // одна строка на разворачивание: откуда и куда летит (проверка значка на втором экране)
-                    crate::log(&format!(
-                        "джинн: разворачиваю {hwnd:#x} из значка ({}, {}, {}, {}) в окно ({:.0}, {:.0}, {:.0}, {:.0})",
-                        icon.left, icon.top, icon.right, icon.bottom, a.win.l, a.win.t, a.win.r, a.win.b
-                    ));
-                    st.anims.push(a);
-                    true
-                }
-                None => false,
+            let pre = take_prefetch(hwnd);
+            if let Some(a) = st.make_anim(hwnd, Some(Rf::from_rect(icon)), true, pre) {
+                crate::log(&format!("джинн: разворачиваю окно {hwnd:#x} из дока"));
+                st.anims.push(a);
+                true
+            } else {
+                crate::log(&format!("джинн: нет анимации для {hwnd:#x}, разворачиваю окно"));
+                false
             }
         })
     }));
-    r.unwrap_or(false)
+    r.unwrap_or_else(|_| {
+        crate::log("джинн: сбой подготовки, разворачиваю окно");
+        false
+    })
 }
 
 /// Убрать всё: вернуть системную анимацию, развернуть окна посреди разворачивания, снять хуки.
@@ -1825,7 +1867,7 @@ pub fn shutdown() {
             if let Some(mut st) = g.take() {
                 remove_hooks(&mut st.hooks);
                 for a in st.anims.drain(..) {
-                    if a.restoring() && a.phase == Phase::Running {
+                    if a.restoring() && pid_of(a.hwnd) == a.pid && needs_restore(a.hwnd) {
                         activate.push(a.hwnd);
                     }
                 }
@@ -2340,6 +2382,7 @@ mod tests {
                 solid(&mut verts, &mut cmds, *i, [0.95, 0.55, 0.2]);
                 let a = Anim {
                     hwnd: 0,
+                    pid: 0,
                     mode: *mode,
                     win: *w,
                     src: RECT { left: 0, top: 0, right: tw as i32, bottom: th as i32 },
@@ -2510,7 +2553,7 @@ mod tests {
             let q = q.unwrap();
             let w = Rf::new(20.0, 10.0, 1380.0, 714.0);
             let i = Rf::new(700.0, 736.0, 756.0, 792.0);
-            let a = Anim { hwnd: 0, mode: Mode::Genie, win: w, src: RECT { left: 0, top: 0, right: tw as i32, bottom: th as i32 }, sz: SIZE { cx: tw as i32, cy: th as i32 }, icon: i, from: 0.0, to: 1.0, t0: Instant::now(), dur: 0.5, thumbs: Vec::new(), splits: Vec::new(), last: Vec::new(), phase: Phase::Running, dark: true, radius: 8.0, source: Src::Strips, mesh_presented: false, live: None };
+            let a = Anim { hwnd: 0, pid: 0, mode: Mode::Genie, win: w, src: RECT { left: 0, top: 0, right: tw as i32, bottom: th as i32 }, sz: SIZE { cx: tw as i32, cy: th as i32 }, icon: i, from: 0.0, to: 1.0, t0: Instant::now(), dur: 0.5, thumbs: Vec::new(), splits: Vec::new(), last: Vec::new(), phase: Phase::Running, dark: true, radius: 8.0, source: Src::Strips, mesh_presented: false, live: None };
             let (mut cpu, mut total) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
             let n = 60;
             for f in 0..n {

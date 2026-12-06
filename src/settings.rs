@@ -309,7 +309,7 @@ fn spec(id: Id) -> Spec {
         DockMag => sl("dock_mag", crate::dock::MIN_ICON_SIZE, 128.0, 2.0, 74.0, Unit::Px),
         DockMode => Spec { restart: true, ..ch("dock_mode", &DOCK_MODES, 0) },
         DockSpacing => sl("dock_spacing", 0.0, 24.0, 1.0, 6.0, Unit::Px),
-        DockMargin => sl("dock_margin", 0.0, 40.0, 1.0, 6.0, Unit::Px),
+        DockMargin => sl("dock_margin", 0.0, crate::dock::MAX_MARGIN, 1.0, crate::dock::DEFAULT_MARGIN, Unit::Px),
         DockHideMode => ch("dock_hide_mode", &HIDE_MODES, 0),
         DockHideAnim => ch("dock_hide_anim", &HIDE_ANIMS, 0),
         DockHideDelay => sl("dock_hide_delay_ms", 0.0, 1000.0, 50.0, 200.0, Unit::Ms),
@@ -324,7 +324,7 @@ fn spec(id: Id) -> Spec {
         DockPreviewSize => sl("dock_preview_size", 120.0, 360.0, 10.0, 220.0, Unit::Px),
         DockPreviewDelay => sl("dock_preview_delay_ms", 0.0, 1000.0, 50.0, 350.0, Unit::Ms),
         DockReserve => tg("dock_reserve", true),
-        // высота места под доком; 58 = до верха значков при размере 42 и отступе 6 (dock.rs: reserve_logical)
+        // Резерв рабочей области. По умолчанию 58 px для размера значков 42 px.
         DockReservePx => sl("dock_reserve_px", 30.0, crate::dock::MAX_RESERVE, 1.0, 58.0, Unit::Px),
         DockHideTaskbar => tg("dock_hide_taskbar", true),
         DockVisible => tg("dock_visible", false),
@@ -860,7 +860,7 @@ fn layout(section: usize) -> Lay {
             b.card(Some("Расположение"));
             b.row("На каких экранах", None, Ctl::Drop(DockMode));
             b.row("Расстояние между значками", None, Ctl::Slider(DockSpacing));
-            b.row("Отступ от края экрана", None, Ctl::Slider(DockMargin));
+            b.row("Отступ дока от края экрана", None, Ctl::Slider(DockMargin));
             b.end();
             b.note("Авто: не ставить на экран, где работает док MyDockFinder");
             b.card(Some("Скрытие"));
@@ -886,7 +886,7 @@ fn layout(section: usize) -> Lay {
             b.end();
             b.card(Some("Окна и система"));
             b.row("Окна не заходят под док", Some("Как с панелью задач"), Ctl::Toggle(DockReserve));
-            b.row("Место под док", Some("Сколько пикселей снизу не занимают окна"), Ctl::Slider(DockReservePx));
+            b.row("Место под док для окон", Some("Сколько пикселей снизу не занимают окна"), Ctl::Slider(DockReservePx));
             b.row("Прятать панель задач Windows", None, Ctl::Toggle(DockHideTaskbar));
             b.row("Видно на скриншотах", Some("Стекло берёт обои, зато док виден на снимках экрана"), Ctl::Toggle(DockVisible));
             b.row("Жидкое стекло при наведении", None, Ctl::Toggle(DockLiquid));
@@ -3471,7 +3471,8 @@ mod tests {
         assert_eq!(v.get(DockMinAnimMs), 500.0);
         assert!(v.enabled(DockMinAnimMs));
         assert_eq!(v.get(DockSpacing), 6.0);
-        assert_eq!(v.get(DockMargin), 6.0);
+        assert_eq!(v.get(DockMargin), 4.0);
+        assert_eq!(v.range(DockMargin), (0.0, 24.0, 1.0));
         assert!(v.on(DockLabels) && v.on(DockBounce) && v.on(DockDots) && v.on(DockRunning));
         assert!(v.on(DockReserve), "окна не заходят под док: теперь по умолчанию вкл");
         assert!(v.on(DockHideTaskbar) && !v.on(DockVisible) && v.on(DockLiquid) && v.on(DockPreview));

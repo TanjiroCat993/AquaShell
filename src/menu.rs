@@ -10,6 +10,7 @@ use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectComposition::IDCompositionEffectGroup;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::DXGI_PRESENT;
 use windows::Win32::Graphics::Gdi::*;
@@ -57,6 +58,36 @@ pub struct Opts {
 
 /// Внутреннее: немедленно закрыть (после паники или ошибки отрисовки). Шлётся только своему окну.
 const WM_MENU_KILL: u32 = 0x8000 + 0x3F1;
+
+/// Прозрачность всего окна: фон и текст затухают одним слоем в композиторе.
+pub(crate) struct PopupOpacity {
+    effect: IDCompositionEffectGroup,
+    value: Cell<f32>,
+}
+
+impl PopupOpacity {
+    pub(crate) fn new(g: &Gfx) -> Option<Self> {
+        unsafe {
+            let effect = g.dcomp.CreateEffectGroup().ok()?;
+            effect.SetOpacity2(0.0).ok()?;
+            g.visual.SetEffect(&effect).ok()?;
+            g.dcomp.Commit().ok()?;
+            let _ = g.dcomp.WaitForCommitCompletion();
+            Some(Self { effect, value: Cell::new(0.0) })
+        }
+    }
+
+    pub(crate) fn update(&self, g: &Gfx, value: f32) -> Result<()> {
+        if value != self.value.get() {
+            unsafe {
+                self.effect.SetOpacity2(value)?;
+                g.dcomp.Commit()?;
+            }
+            self.value.set(value);
+        }
+        Ok(())
+    }
+}
 const T_ANIM: usize = 1;
 const CLASS: PCWSTR = w!("AquaShellMenu");
 
@@ -114,6 +145,7 @@ struct Menu {
     /// точка, от которой растёт меню при появлении
     anchor: (f32, f32),
     g: Gfx,
+    fade: Option<PopupOpacity>,
     brush: ID2D1SolidColorBrush,
     text_fmt: IDWriteTextFormat,
     icon_fmt: IDWriteTextFormat,
@@ -389,6 +421,7 @@ fn show_inner(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32) -> 
 
         let built = (|| -> Result<Menu> {
             let g = Gfx::new(hwnd, ww as u32, wh as u32)?;
+            let fade = PopupOpacity::new(&g);
             // окно ещё не показано: снимок экрана под ним и есть фон стекла
             let glass = crate::dockglass::DockGlass::new(&g).ok().filter(|gl| gl.backdrop_from_screen(&g, pl - m, pt - m));
             let brush = g.d2d.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 1.0), None)?;
@@ -418,9 +451,9 @@ fn show_inner(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32) -> 
                 })
                 .collect();
             let any_glyph = items.iter().any(|it| it.glyph.is_some() && !it.separator);
-            let mut opacity = Spring::unit(0.0, 0.30, 0.85);
+            let mut opacity = Spring::unit(0.0, 0.25, 1.0);
             opacity.set(1.0);
-            let mut scale_sp = Spring::unit(0.92, 0.30, 0.85);
+            let mut scale_sp = Spring::unit(0.96, 0.28, 1.0);
             scale_sp.set(1.0);
             let n = items.len();
             let now = Instant::now();
@@ -443,6 +476,7 @@ fn show_inner(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32) -> 
                 // появление растёт от края, ближнего к точке вызова
                 anchor: (ax, if above { mf + ph as f32 } else { mf }),
                 g,
+                fade,
                 brush,
                 text_fmt,
                 icon_fmt,
@@ -474,7 +508,6 @@ fn show_inner(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32) -> 
             drop(menu);
             return Ok(());
         }
-        menu.ensure_timer();
         MENU.with(|mm| {
             if let Ok(mut g) = mm.try_borrow_mut() {
                 *g = Some(menu);
@@ -489,6 +522,12 @@ fn show_inner(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32) -> 
         let _ = SetFocus(Some(hwnd));
         SetCapture(hwnd);
         crate::island::raise_over_popup();
+        MENU.with(|mm| {
+            if let Some(menu) = mm.borrow_mut().as_mut() {
+                menu.t_open = Instant::now();
+                menu.ensure_timer();
+            }
+        });
         if GetForegroundWindow() != hwnd {
             crate::log("меню: не удалось стать активным окном");
         }
@@ -606,6 +645,7 @@ impl Menu {
         OPEN.with(|o| o.set(false));
         self.opacity = retune(&self.opacity, 0.20, 1.0, 0.0);
         self.scale = retune(&self.scale, 0.20, 1.0, 0.96);
+        self.last_tick = Instant::now();
         post.release_capture = true;
         if restore && !self.prev_fg.0.is_null() && self.prev_fg != self.hwnd {
             post.restore_fg = Some(self.prev_fg);
@@ -678,9 +718,10 @@ impl Menu {
     fn render(&mut self) -> bool {
         let s = self.s;
         let d = self.g.d2d.clone();
+        let opacity = self.opacity.value.clamp(0.0, 1.0);
+        let op = if self.fade.is_some() { 1.0 } else { opacity };
         self.g.clear();
         if let Some(gl) = &self.glass {
-            let op = self.opacity.value.clamp(0.0, 1.0);
             if op > 0.003 {
                 // та же пружина масштаба, что у D2D-содержимого
                 let k = self.scale.value;
@@ -692,19 +733,18 @@ impl Menu {
                     panel_center: [ax + (cx - ax) * k, ay + (cy - ay) * k],
                     panel_half: [(p.right - p.left) / 2.0 * k, (p.bottom - p.top) / 2.0 * k],
                     radius: RADIUS * s * k,
-                    liquid: 0.35,
+                    liquid: 0.72,
                     dpi: s,
                     mouse: [-1.0, -1.0],
                     opacity: op,
                     ..Default::default()
                 };
-                gl.draw(&self.g, &params);
+                gl.draw_panel(&self.g, &params);
             }
         }
         let res = unsafe {
             d.BeginDraw();
             d.SetTransform(&Matrix3x2::identity());
-            let op = self.opacity.value.clamp(0.0, 1.0);
             if op > 0.003 {
                 let k = self.scale.value;
                 let (ax, ay) = self.anchor;
@@ -733,11 +773,13 @@ impl Menu {
             crate::log(&format!("меню: EndDraw: {e}"));
             return false;
         }
-        unsafe {
-            // без ожидания vsync: темп задаёт таймер, а UI-поток не блокируется (остров тоже рисует)
-            let _ = self.g.swap.Present(0, DXGI_PRESENT(0));
+        if let Some(fade) = &self.fade {
+            if let Err(e) = fade.update(&self.g, opacity) {
+                crate::log(&format!("меню: прозрачность окна: {e}"));
+                return false;
+            }
         }
-        true
+        unsafe { self.g.swap.Present(0, DXGI_PRESENT(0)).is_ok() }
     }
 
     fn draw_body(&self, s: f32) {
@@ -751,9 +793,6 @@ impl Menu {
                 self.fill_rr(rect(p.left - e, p.top - e + dy, p.right + e, p.bottom + e + dy), r + e, color(0.0, 0.0, 0.0, 0.035));
             }
             self.fill_shape(p, r, color(0.0, 0.0, 0.0, 1.0));
-        } else {
-            // затемнение поверх стекла: над белым окном белый текст иначе почти не читается
-            self.fill_shape(p, r, color(0.03, 0.04, 0.07, 0.60));
         }
 
         // скользящая подсветка
@@ -822,13 +861,15 @@ impl Menu {
         }
 
         // тонкий внутренний ободок
-        unsafe {
-            self.brush.SetColor(&color(1.0, 1.0, 1.0, 0.10));
-            match &self.rim_shape {
-                Some(geo) => self.g.d2d.DrawGeometry(geo, &self.brush, 1.0, None),
-                None => {
-                    let rr = D2D1_ROUNDED_RECT { rect: rect(p.left + 0.5, p.top + 0.5, p.right - 0.5, p.bottom - 0.5), radiusX: r - 0.5, radiusY: r - 0.5 };
-                    self.g.d2d.DrawRoundedRectangle(&rr, &self.brush, 1.0, None);
+        if self.glass.is_none() {
+            unsafe {
+                self.brush.SetColor(&color(1.0, 1.0, 1.0, 0.10));
+                match &self.rim_shape {
+                    Some(geo) => self.g.d2d.DrawGeometry(geo, &self.brush, 1.0, None),
+                    None => {
+                        let rr = D2D1_ROUNDED_RECT { rect: rect(p.left + 0.5, p.top + 0.5, p.right - 0.5, p.bottom - 0.5), radiusX: r - 0.5, radiusY: r - 0.5 };
+                        self.g.d2d.DrawRoundedRectangle(&rr, &self.brush, 1.0, None);
+                    }
                 }
             }
         }
@@ -1155,6 +1196,7 @@ pub(crate) mod jumplist_preview {
                 rim_shape: squircle(&g.d2d_factory, rect(mf + 0.5, mf + 0.5, mf + pw as f32 - 0.5, mf + ph as f32 - 0.5), RADIUS * s - 0.5),
                 anchor: (mf + pw as f32 / 2.0, mf + ph as f32),
                 g,
+                fade: None,
                 brush,
                 text_fmt,
                 icon_fmt,
@@ -1187,13 +1229,13 @@ pub(crate) mod jumplist_preview {
                     panel_center: [(p.left + p.right) / 2.0, (p.top + p.bottom) / 2.0],
                     panel_half: [(p.right - p.left) / 2.0, (p.bottom - p.top) / 2.0],
                     radius: RADIUS * s,
-                    liquid: 0.35,
+                    liquid: 0.72,
                     dpi: s,
                     mouse: [-1.0, -1.0],
                     opacity: 1.0,
                     ..Default::default()
                 };
-                gl.draw(&menu.g, &params);
+                gl.draw_panel(&menu.g, &params);
             }
             let d = menu.g.d2d.clone();
             d.BeginDraw();

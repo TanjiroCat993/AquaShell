@@ -293,7 +293,7 @@ fn request_meta(groups: &[Group]) {
         }
         for (key, path) in need {
             let name = crate::icons::display_name(&path);
-            let icon = crate::icons::for_path(&path, ICON_PX);
+            let icon = crate::icons::for_path_original(&path, ICON_PX);
             if let Ok(mut g) = META.lock() {
                 g.get_or_insert_with(HashMap::new).insert(key, Meta { name, icon });
             }
@@ -328,6 +328,19 @@ impl Row {
     fn held(&self) -> bool {
         self.hold.map(|t| t.elapsed() < HOLD).unwrap_or(false)
     }
+
+    fn set_volume(&mut self, v: f32) {
+        let v = v.clamp(0.0, 1.0);
+        set_group_volume(&self.g, v);
+        if self.g.mute && v > self.g.vol && v > 0.0 {
+            set_group_mute(&self.g, false);
+            self.g.mute = false;
+            self.mk.set(0.0);
+        }
+        self.g.vol = v;
+        self.t.set(v);
+        self.hold = Some(Instant::now());
+    }
 }
 
 fn display_name(g: &Group) -> String {
@@ -351,6 +364,132 @@ fn display_name(g: &Group) -> String {
 /// Порядок строк: по имени, системные звуки в конце (строки не прыгают при каждом опросе).
 fn sort_rows(rows: &mut [Row]) {
     rows.sort_by(|a, b| a.g.system.cmp(&b.g.system).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then_with(|| a.g.key.cmp(&b.g.key)));
+}
+
+fn refresh_rows(rows: &mut Vec<Row>, groups: Vec<Group>) -> bool {
+    request_meta(&groups);
+    let mut changed = groups.len() != rows.len();
+    let mut next = Vec::with_capacity(groups.len());
+    for g in groups {
+        let Some(i) = rows.iter().position(|r| r.g.key == g.key) else {
+            changed = true;
+            next.push(Row::new(g));
+            continue;
+        };
+        let mut r = rows.swap_remove(i);
+        if r.held() {
+            r.g = Group { vol: r.g.vol, mute: r.g.mute, ..g };
+        } else {
+            changed |= (r.g.vol - g.vol).abs() > 0.004 || r.g.mute != g.mute;
+            r.t.set(g.vol);
+            r.mk.set(if g.mute { 1.0 } else { 0.0 });
+            r.g = g;
+        }
+        next.push(r);
+    }
+    sort_rows(&mut next);
+    *rows = next;
+    changed
+}
+
+fn sync_row_bitmaps(
+    rows: &mut [Row],
+    bitmaps: &mut HashMap<String, ID2D1Bitmap1>,
+    res: Option<&Res>,
+) -> bool {
+    let mut changed = false;
+    for row in rows.iter_mut() {
+        let name = display_name(&row.g);
+        if name != row.name {
+            row.name = name;
+            changed = true;
+        }
+    }
+    if changed {
+        sort_rows(rows);
+    }
+    let Some(res) = res else { return changed };
+    let Ok(cache) = META.lock() else { return changed };
+    let Some(meta) = cache.as_ref() else { return changed };
+    for row in rows {
+        if !bitmaps.contains_key(&row.g.key) {
+            if let Some(bitmap) = meta.get(&row.g.key).and_then(|m| m.icon.as_ref()).and_then(|ic| make_bitmap(res, ic)) {
+                bitmaps.insert(row.g.key.clone(), bitmap);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Сессии и значки встроенного микшера используют тот же кэш, что отдельное окно.
+#[derive(Default)]
+pub(crate) struct InlineMixer {
+    rows: Vec<Row>,
+    bitmaps: HashMap<String, ID2D1Bitmap1>,
+}
+
+impl InlineMixer {
+    pub(crate) fn poll(&mut self, en: Option<&IMMDeviceEnumerator>, res: Option<&Res>) {
+        let groups = en.and_then(|en| read_groups(en).ok()).unwrap_or_default();
+        refresh_rows(&mut self.rows, groups);
+        self.bitmaps.retain(|k, _| self.rows.iter().any(|r| &r.g.key == k));
+        self.sync_icons(res);
+    }
+
+    pub(crate) fn sync_icons(&mut self, res: Option<&Res>) -> bool {
+        sync_row_bitmaps(&mut self.rows, &mut self.bitmaps, res)
+    }
+
+    pub(crate) fn reset_bitmaps(&mut self) {
+        self.bitmaps.clear();
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(crate) fn wants_frames(&self) -> bool {
+        self.rows.iter().any(|r| !r.t.settled() || !r.mk.settled())
+    }
+
+    pub(crate) fn step(&mut self, dt: f32) {
+        for r in &mut self.rows {
+            r.t.step(dt);
+            r.mk.step(dt);
+        }
+    }
+
+    pub(crate) fn set_volume(&mut self, i: usize, value: f32) {
+        if let Some(r) = self.rows.get_mut(i) {
+            r.set_volume(value);
+        }
+    }
+
+    pub(crate) fn draw_icon_and_name(&self, res: &Res, i: usize, rc: D2D_RECT_F) {
+        let row = &self.rows[i];
+        let ir = rect(rc.left + 10.0, rc.top + 8.0, rc.left + 38.0, rc.top + 36.0);
+        if let Some(bmp) = self.bitmaps.get(&row.g.key) {
+            unsafe {
+                res.g.d2d.DrawBitmap(bmp, Some(&ir), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+            }
+        } else {
+            res.fill_rr(ir, 8.0, white(0.10));
+            res.glyph(G_SPEAKER, &res.f.icon_s, ir, white(0.82));
+        }
+        let note = if row.g.mute { "Без звука".to_string() } else { pct(row.t.value) };
+        let name_rect = rect(rc.left + 48.0, rc.top, rc.right - 96.0, rc.top + 21.0);
+        let name: Vec<u16> = row.name.encode_utf16().collect();
+        unsafe {
+            res.g.d2d.DrawText(&name, &res.f.text, &name_rect, res.color(white(0.93)), D2D1_DRAW_TEXT_OPTIONS_CLIP, windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL);
+        }
+        res.text(&note, &res.f.small_r, rect(rc.right - 96.0, rc.top, rc.right - 14.0, rc.top + 21.0), white(0.55));
+    }
+
+    pub(crate) fn level(&self, i: usize) -> f32 {
+        let row = &self.rows[i];
+        row.t.value * (1.0 - row.mk.value.clamp(0.0, 1.0))
+    }
 }
 
 #[derive(Default)]
@@ -442,7 +581,7 @@ impl St {
     #[allow(clippy::too_many_arguments)]
     fn new(hwnd: HWND, s: f32, hmon: HMONITOR, mon: RECT, win: (i32, i32), anchor_x: f32, visible: bool, bg: Bg, rows: Vec<Row>) -> Result<St> {
         let (pw, ph) = panel_size(rows.len());
-        let res = Res::new(hwnd, win.0, win.1, pw, ph, hmon, mon, bg)?;
+        let res = Res::new(hwnd, win.0, win.1, hmon, mon, bg)?;
         let master = cc::local_volume();
         let mut st = St {
             hwnd,
@@ -513,34 +652,7 @@ impl St {
 
     /// Имена и значки из кэша: подписи строк и картинки для текущих ресурсов.
     fn sync_bitmaps(&mut self) {
-        let mut changed = false;
-        for r in self.rows.iter_mut() {
-            let n = display_name(&r.g);
-            if n != r.name {
-                r.name = n;
-                changed = true;
-            }
-        }
-        if changed {
-            sort_rows(&mut self.rows);
-        }
-        let Some(res) = self.res.as_ref() else { return };
-        let Ok(g) = META.lock() else { return };
-        let Some(meta) = g.as_ref() else { return };
-        for r in &self.rows {
-            if self.bitmaps.contains_key(&r.g.key) {
-                continue;
-            }
-            if let Some(ic) = meta.get(&r.g.key).and_then(|m| m.icon.as_ref()) {
-                if let Some(b) = make_bitmap(res, ic) {
-                    self.bitmaps.insert(r.g.key.clone(), b);
-                    changed = true;
-                }
-            }
-        }
-        if changed {
-            self.need_frame = true;
-        }
+        self.need_frame |= sync_row_bitmaps(&mut self.rows, &mut self.bitmaps, self.res.as_ref());
     }
 
     /// Перечитать сессии. true: число строк поменялось, окно надо пересобрать.
@@ -565,36 +677,8 @@ impl St {
                 Vec::new()
             }
         };
-        request_meta(&groups);
         let old_n = rows_shown(self.rows.len());
-        let mut changed = groups.len() != self.rows.len();
-        let mut next: Vec<Row> = Vec::with_capacity(groups.len());
-        for g in groups {
-            match self.rows.iter().position(|r| r.g.key == g.key) {
-                Some(i) => {
-                    let mut r = self.rows.swap_remove(i);
-                    if !r.held() {
-                        if (r.g.vol - g.vol).abs() > 0.004 || r.g.mute != g.mute {
-                            changed = true;
-                        }
-                        r.t.set(g.vol);
-                        r.mk.set(if g.mute { 1.0 } else { 0.0 });
-                        r.g = g;
-                    } else {
-                        // во время взаимодействия держим своё значение, сессии обновляем (их могло стать больше)
-                        let (v, m) = (r.g.vol, r.g.mute);
-                        r.g = Group { vol: v, mute: m, ..g };
-                    }
-                    next.push(r);
-                }
-                None => {
-                    changed = true;
-                    next.push(Row::new(g));
-                }
-            }
-        }
-        self.rows = next;
-        sort_rows(&mut self.rows);
+        let mut changed = refresh_rows(&mut self.rows, groups);
         self.bitmaps.retain(|k, _| self.rows.iter().any(|r| &r.g.key == k));
         let m = cc::local_volume();
         if self.drag != Some(Hit::MasterSlider) && m != self.master {
@@ -694,16 +778,7 @@ impl St {
     /// Громкость приложения i (с наших слов, сразу на ползунке), громче: снимает mute.
     fn set_row(&mut self, i: usize, v: f32) {
         let Some(r) = self.rows.get_mut(i) else { return };
-        let v = v.clamp(0.0, 1.0);
-        set_group_volume(&r.g, v);
-        if r.g.mute && v > r.g.vol && v > 0.0 {
-            set_group_mute(&r.g, false);
-            r.g.mute = false;
-            r.mk.set(0.0);
-        }
-        r.g.vol = v;
-        r.t.set(v);
-        r.hold = Some(Instant::now());
+        r.set_volume(v);
         self.need_frame = true;
     }
 
@@ -1345,7 +1420,7 @@ fn rebuild(hwnd: HWND) {
         let _ = SetWindowPos(hwnd, None, wr.right - ww, wr.top, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
     }
     let bg = if st.visible_mode { Bg::Wallpaper } else { Bg::Live };
-    match Res::new(hwnd, ww, wh, pw, ph, st.hmon, st.mon, bg) {
+    match Res::new(hwnd, ww, wh, st.hmon, st.mon, bg) {
         Ok(res) => {
             st.res = Some(res);
             st.anchor.0 += (ww - st.win_w) as f32;

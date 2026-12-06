@@ -52,7 +52,7 @@ pub struct CallInfo {
     pub since: Instant,
     pub mic_muted: bool,
     pub out_muted: bool,
-    /// у процесса есть сессии вывода (есть что выключать кнопкой «Звук»)
+    /// У процесса есть сессии вывода, которые можно заглушить из чёлки.
     pub has_out: bool,
 }
 
@@ -79,6 +79,7 @@ pub fn fmt_duration(secs: u64) -> String {
 pub enum Cmd {
     Rescan,
     ToggleMic,
+    DiscordMicSent(Instant),
     ToggleOut,
     Enable(bool),
     Quit,
@@ -128,6 +129,7 @@ pub fn start(notify: HWND, enabled: bool) {
             match rx.recv_timeout(wait) {
                 Ok(Cmd::Rescan) | Err(RecvTimeoutError::Timeout) => {}
                 Ok(Cmd::ToggleMic) => w.toggle(true),
+                Ok(Cmd::DiscordMicSent(since)) => w.discord_mic_sent(since),
                 Ok(Cmd::ToggleOut) => w.toggle(false),
                 Ok(Cmd::Enable(on)) => {
                     w.enabled = on;
@@ -319,7 +321,10 @@ impl Watch {
                 out_muted: all_muted(&outs),
                 has_out: !outs.is_empty(),
             };
-            if !call.is_discord() {
+            if call.is_discord() {
+                // Core Audio не видит внутреннее состояние микрофона Discord.
+                call.mic_muted = self.cur.as_ref().is_some_and(|c| c.exe == call.exe && c.since == call.since && c.mic_muted);
+            } else {
                 call.mic_muted = all_muted(&caps);
             }
             best = Some(call);
@@ -389,6 +394,15 @@ impl Watch {
             }
             notify();
         }
+    }
+
+    fn discord_mic_sent(&mut self, since: Instant) {
+        let Some(call) = self.cur.as_mut().filter(|c| c.is_discord() && c.since == since) else { return };
+        call.mic_muted = !call.mic_muted;
+        if let Ok(mut state) = STATE.lock() {
+            *state = Some(call.clone());
+        }
+        notify();
     }
 
     /// Переключить микрофон (mic=true) или звук программы звонка.
@@ -567,12 +581,12 @@ impl Hotkey {
     }
 
     /// Нажать сочетание (SendInput). Глобальные сочетания Discord срабатывают и без фокуса.
-    pub fn send(&self) {
+    pub fn send(&self) -> bool {
         // Клик обычно приходит без удерживаемых клавиш. Не меняем состояние физически нажатых.
         let pressed = |vk: VIRTUAL_KEY| unsafe { GetAsyncKeyState(vk.0 as i32) } < 0;
         if MODIFIERS.iter().any(|&(_, _, vk)| pressed(vk)) || pressed(VK_RWIN) || pressed(VIRTUAL_KEY(self.vk)) {
             crate::log("Discord: сочетание пропущено, клавиши уже нажаты");
-            return;
+            return false;
         }
         let mut keys = Vec::with_capacity(5);
         for (bit, _, vk) in MODIFIERS {
@@ -604,6 +618,7 @@ impl Hotkey {
             }
             crate::log(&format!("Discord: SendInput принял {sent} из {} событий", seq.len()));
         }
+        sent == seq.len()
     }
 }
 

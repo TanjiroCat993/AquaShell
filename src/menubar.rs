@@ -2095,6 +2095,7 @@ impl Bars {
                 Cmd::Topmost => {
                     if let Some(h) = app {
                         let top = GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+                        crate::log(&format!("строка меню: «Поверх всех окон» {} для окна {:#x}", if top { "выключено" } else { "включено" }, h.0 as isize));
                         let _ = SetWindowPos(h, Some(if top { HWND_NOTOPMOST } else { HWND_TOPMOST }), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
                     }
                 }

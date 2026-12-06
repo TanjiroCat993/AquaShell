@@ -68,6 +68,8 @@ const MK_LBUTTON_: usize = 0x0001;
 const WIN_MAG_MAX: f32 = 128.0;
 pub(crate) const MIN_ICON_SIZE: f32 = 20.0;
 pub(crate) const MAX_RESERVE: f32 = 160.0;
+pub(crate) const DEFAULT_MARGIN: f32 = 4.0;
+pub(crate) const MAX_MARGIN: f32 = 24.0;
 // Радиус размытия тени в dock.hlsl.
 const SHADOW_BLUR: f32 = 18.0;
 /// закреплённый разделитель в dock.txt
@@ -89,6 +91,8 @@ enum HideMode {
 enum Deferred {
     Capture(isize),
     Release(isize),
+    Activate(isize),
+    Minimize(isize),
 }
 
 thread_local! {
@@ -123,6 +127,8 @@ fn run_deferred() {
                         let _ = ReleaseCapture();
                     }
                 }
+                Deferred::Activate(h) => winlist::activate(h),
+                Deferred::Minimize(h) => winlist::minimize(h),
             }
         }
     }
@@ -433,7 +439,7 @@ fn load_cfg(sh: &mut Shared) {
     sh.hide_fade = crate::setting("dock_hide_anim").as_deref() == Some("fade");
     sh.hide_delay = num("dock_hide_delay_ms", 200.0).clamp(0.0, 1000.0) as u32;
     sh.spacing = num("dock_spacing", 6.0).clamp(0.0, 24.0);
-    sh.margin = num("dock_margin", 6.0).clamp(0.0, 40.0);
+    sh.margin = num("dock_margin", DEFAULT_MARGIN).clamp(0.0, MAX_MARGIN);
     sh.labels = flag("dock_labels", true);
     sh.bounce = flag("dock_bounce", true);
     sh.dots = flag("dock_dots", true);
@@ -490,6 +496,8 @@ struct Dock {
     appbar: bool,
     menu_key: Option<String>,
     desktop_activation: Option<DesktopActivation>,
+    /// При повторном открытии выбрать окно, которое свернули из этого дока.
+    last_minimized: Option<(isize, Instant)>,
     /// окна из открытого меню (в порядке пунктов)
     menu_wins: Vec<isize>,
     /// последний выставленный прямоугольник AppBar (не дёргать систему зря)
@@ -501,6 +509,7 @@ struct Dock {
     last_frame: Instant,
     t0: Instant,
     backdrop_fresh: bool,
+    backdrop_timer: bool,
     /// когда последний раз забирали фон (ограничитель: свой Present тоже рождает кадр захвата)
     last_pull: Instant,
     last_move: Instant,
@@ -1128,11 +1137,9 @@ impl Shared {
     }
 }
 
-/// Резерв внизу экрана в логических px. По умолчанию до верха значков в покое (отступ, 10 px под значком,
-/// значок): стеклянный край над значками окна не отнимает. Раньше резерв шёл до верха панели (на 6 px больше).
-/// Явное значение задаёт отступ от края экрана.
-fn reserve_logical(size: f32, margin: f32, custom: Option<f32>) -> f32 {
-    custom.unwrap_or(size + 10.0 + margin).clamp(0.0, MAX_RESERVE)
+/// Резерв для окон в логических px. Автоматическая высота зависит от размера значков.
+fn reserve_logical(size: f32, custom: Option<f32>) -> f32 {
+    custom.unwrap_or(size + 16.0).clamp(0.0, MAX_RESERVE)
 }
 
 fn screen_of(monitors: &[isize], hmon: isize) -> usize {
@@ -1221,7 +1228,7 @@ pub fn start(hinst: HINSTANCE) {
         hide_fade: false,
         hide_delay: 200,
         spacing: 6.0,
-        margin: 6.0,
+        margin: DEFAULT_MARGIN,
         labels: true,
         bounce: true,
         dots: true,
@@ -1403,7 +1410,7 @@ pub fn reload_settings() {
         let old_visible = d.sh.visible_mode;
         let old_taskbar = d.sh.hide_taskbar;
         let old_mode = d.sh.hide_mode;
-        let old_size = (d.sh.size, d.sh.margin, d.sh.reserve_px);
+        let old_size = (d.sh.size, d.sh.reserve_px);
         load_cfg(&mut d.sh);
         if d.sh.visible_mode != old_visible {
             // другой источник фона стекла: проще перезапуститься
@@ -1422,7 +1429,7 @@ pub fn reload_settings() {
                 k.remove_appbar();
                 k.appbar = false;
                 k.last_appbar = None;
-            } else if (sh.size, sh.margin, sh.reserve_px) != old_size {
+            } else if (sh.size, sh.reserve_px) != old_size {
                 k.last_appbar = None;
                 k.set_appbar_pos(sh);
             }
@@ -2281,7 +2288,9 @@ impl Docks {
             }
         }
         d.mouse = Some((x, y));
-        d.last_mx = x;
+        if d.mag.value <= d.mag.eps {
+            d.last_mx = x;
+        }
         d.last_move = Instant::now();
         let target = d.ext_target(sh, x, y);
         d.apply_ext_target(&target);
@@ -2375,7 +2384,7 @@ impl Docks {
                 let wins = std::mem::take(&mut self.docks[i].menu_wins);
                 if let Some(h) = wins.get((id - MI_WIN) as usize) {
                     if unsafe { IsWindow(Some(HWND(*h as *mut _))).as_bool() } {
-                        winlist::activate(*h);
+                        defer(Deferred::Activate(*h));
                     }
                 }
             }
@@ -2532,7 +2541,7 @@ impl Dock {
         let mw = (mon.right - mon.left) as u32;
         // высота окна: увеличенные значки, подсказка над ними, запас на подпрыгивание
         // по максимуму: размер, увеличение и отступ меняются на лету (лишнее срезает регион окна)
-        let h = ((WIN_MAG_MAX + 16.0 + 40.0 + 48.0 + 26.0) * s).ceil() as u32;
+        let h = ((WIN_MAG_MAX + 16.0 + MAX_MARGIN + 48.0 + 26.0) * s).ceil() as u32;
         let x = mon.left;
         let y = mon.bottom - h as i32;
         let hwnd = unsafe {
@@ -2617,6 +2626,7 @@ impl Dock {
             appbar: false,
             menu_key: None,
             desktop_activation: None,
+            last_minimized: None,
             menu_wins: Vec::new(),
             last_appbar: None,
             tip_key: None,
@@ -2625,6 +2635,7 @@ impl Dock {
             last_frame: Instant::now(),
             t0: Instant::now(),
             backdrop_fresh: false,
+            backdrop_timer: false,
             last_pull: Instant::now(),
             last_move: Instant::now(),
             shown: Spring::unit(1.0, 0.34, 0.88),
@@ -2674,7 +2685,7 @@ impl Dock {
 
     /// Резерв внизу экрана (AppBar), физические px.
     fn reserve_height(&self, sh: &Shared) -> i32 {
-        (reserve_logical(sh.size, sh.margin, sh.reserve_px) * self.s).round() as i32
+        (reserve_logical(sh.size, sh.reserve_px) * self.s).round() as i32
     }
 
     /// Видимая высота дока от нижнего края экрана (верх стеклянной панели), физические px.
@@ -2900,6 +2911,7 @@ impl Dock {
         self.need_frame
             || self.backdrop_fresh
             || !self.mag.settled()
+            || self.mag_cursor().is_some_and(|x| (x - self.last_mx).abs() > 0.1)
             || !self.liquid.settled()
             || !self.tip.settled()
             || self.bouncing()
@@ -2909,6 +2921,14 @@ impl Dock {
             || !self.flift.settled()
             || !self.frm.settled()
             || self.items.iter().any(|t| !t.appear.settled() || !t.hole.settled() || !t.pre.settled() || !t.hl.settled() || !t.badge_pop.settled() || !t.run_dot.settled())
+    }
+
+    fn mag_cursor(&self) -> Option<f32> {
+        if self.mag.target > 0.5 && self.drag.is_none() && self.land.is_none() {
+            self.mouse.map(|(x, _)| x)
+        } else {
+            None
+        }
     }
 
     /// Раскладка: (индекс, левый край, правый край, размер значка). Увеличение «рыбий глаз» под курсором,
@@ -3031,6 +3051,15 @@ impl Dock {
         let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.0, 0.05);
         self.last_frame = now;
         self.need_frame = false;
+        if let Some(x) = self.mag_cursor() {
+            let delta = x - self.last_mx;
+            self.last_mx = if delta.abs() <= 0.1 || self.mag.value <= self.mag.eps || !sh.mag_on || sh.mag <= sh.size {
+                x
+            } else {
+                // Одна цель на кадр. Короткое затухание убирает скачок между отсчётами мыши.
+                self.last_mx + delta * (1.0 - (-dt / 0.012).exp())
+            };
+        }
         if !sh.mag_on || sh.mag <= sh.size {
             self.mag.snap(self.mag.target);
         }
@@ -3075,12 +3104,18 @@ impl Dock {
                 unsafe {
                     let _ = GetWindowRect(self.hwnd, &mut wr);
                 }
-                b.pull(&self.g, gl, wr.left, wr.top);
-                self.last_pull = Instant::now();
+                if b.pull(&self.g, gl, wr.left, wr.top) {
+                    self.last_pull = Instant::now();
+                }
             }
         }
         self.backdrop_fresh = false;
         self.render(sh);
+        if self.shown.target > 0.5 && self.drag.is_none() && self.land.is_none() && self.ext.is_none() {
+            if let Some((x, y)) = self.mouse {
+                self.update_hover_hit(sh, x, y);
+            }
+        }
     }
 
     fn render(&mut self, sh: &Shared) {
@@ -3363,6 +3398,20 @@ impl Dock {
         let tip_room = if tip_visible { 46.0 * s } else { SHADOW_BLUR * s };
         let side = if tip_visible { 140.0 * s } else { SHADOW_BLUR * s };
         let mut rg = ((pl - side).floor().max(0.0) as i32, (min_top - tip_room).floor().max(0.0) as i32, (pr + side).ceil() as i32, self.g.h as i32);
+        let c = self.region;
+        // Регион вмещает весь кадр, сжимается реже его границ и не пересекает курсор при мелких сдвигах.
+        let extra = (8.0 * s).ceil() as i32;
+        let start = |next: i32, old: i32| {
+            if next < old || next > old + 2 * extra { (next - extra).max(0) } else { old }
+        };
+        let end = |next: i32, old: i32| {
+            if next > old || next < old - 2 * extra { (next + extra).min(self.g.w as i32) } else { old }
+        };
+        if c.3 != 0 && self.shown.target > 0.5 {
+            rg.0 = start(rg.0, c.0);
+            rg.1 = start(rg.1, c.1);
+            rg.2 = end(rg.2, c.2);
+        }
         if self.shown.target < 0.5 && hv < 0.02 {
             // спрятан: остаётся полоска 2 px у края экрана, подвод курсора к ней показывает док
             rg = (pl.floor().max(0.0) as i32, self.g.h as i32 - 2, pr.ceil() as i32, self.g.h as i32);
@@ -3371,8 +3420,7 @@ impl Dock {
             // значок летает по всему окну дока: регион не должен его резать (мышь и так захвачена)
             rg = (0, 0, self.g.w as i32, self.g.h as i32);
         }
-        let c = self.region;
-        if (rg.0 - c.0).abs() > 1 || (rg.1 - c.1).abs() > 1 || (rg.2 - c.2).abs() > 1 || rg.3 != c.3 {
+        if rg != c {
             unsafe {
                 let rgn = CreateRectRgn(rg.0, rg.1, rg.2, rg.3);
                 if !rgn.is_invalid() {
@@ -3636,12 +3684,20 @@ impl Dock {
         let interval = if live { 33 } else { 500 };
         let el = self.last_pull.elapsed().as_millis() as u64;
         if el >= interval {
-            self.backdrop_fresh = true;
-        } else {
-            unsafe {
-                SetTimer(Some(self.hwnd), T_BACKDROP, (interval - el).max(1) as u32, None);
+            if self.backdrop_timer {
+                unsafe { let _ = KillTimer(Some(self.hwnd), T_BACKDROP); }
+                self.backdrop_timer = false;
             }
+            self.backdrop_fresh = true;
+        } else if !self.backdrop_timer {
+            self.backdrop_timer = unsafe { SetTimer(Some(self.hwnd), T_BACKDROP, (interval - el) as u32, None) != 0 };
         }
+    }
+
+    fn reschedule_backdrop(&mut self) {
+        unsafe { let _ = KillTimer(Some(self.hwnd), T_BACKDROP); }
+        self.backdrop_timer = false;
+        self.backdrop_arrived();
     }
 
     /// Ключ программы под точкой (по ключу, а не индексу: список мог обновиться после кадра).
@@ -3696,7 +3752,10 @@ impl Dock {
             self.liquid.set(1.0);
         }
         if let Some(b) = &self.backdrop {
-            b.set_fps(30);
+            b.set_fps(if sh.liquid_on { 30 } else { 2 });
+        }
+        if self.backdrop_timer {
+            self.reschedule_backdrop();
         }
     }
 
@@ -4021,6 +4080,52 @@ impl Dock {
         }
     }
 
+    /// Подсказка и превью используют границы последнего показанного кадра.
+    fn update_hover_hit(&mut self, sh: &Shared, x: f32, y: f32) {
+        let hit = self.hit_key(x, y);
+        if let Some(k) = hit.as_ref().filter(|k| self.tip_key.as_ref() != Some(*k)) {
+            self.tip_key = Some(k.clone());
+            // К правому клику список переходов уже будет в кэше.
+            if let Some(t) = self.items.iter().find(|t| &t.key == k && t.kind == Kind::App) {
+                let aumid = sh.wins.iter()
+                    .filter(|w| t.here.contains(&w.hwnd) || t.other.iter().any(|o| o.0 == w.hwnd))
+                    .find_map(|w| w.aumid.clone());
+                crate::jumplist::prefetch(&t.path, aumid.as_deref());
+            }
+        }
+        let tip = if hit.is_some() && !crate::preview::is_visible() { 1.0 } else { 0.0 };
+        if self.tip.target != tip {
+            self.tip.set(tip);
+            self.need_frame = true;
+        }
+        if hit.is_none() && self.tip.settled() {
+            self.tip_key = None;
+        }
+        if !sh.preview_on || hit == self.preview_key {
+            return;
+        }
+        self.preview_key = hit.clone();
+        unsafe { let _ = KillTimer(Some(self.hwnd), T_PREVIEW); }
+        // При уже открытом превью соседний значок переключает его сразу.
+        let window_key = hit.as_ref().filter(|k| self.items.iter().any(|t| {
+            &t.key == *k && t.kind == Kind::App && (!t.here.is_empty() || !t.other.is_empty())
+        }));
+        if let Some(k) = window_key {
+            if crate::preview::is_visible() {
+                self.show_preview(sh, k);
+            } else {
+                unsafe { let _ = SetTimer(Some(self.hwnd), T_PREVIEW, sh.preview_delay.max(1), None); }
+            }
+        } else if crate::preview::is_visible() && !crate::preview::contains_cursor() {
+            crate::preview::hide();
+        }
+    }
+
+    fn track_mouse_leave(&self) {
+        let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
+        unsafe { let _ = TrackMouseEvent(&mut tme); }
+    }
+
     // ---------------- ввод ----------------
 
     fn on_message(&mut self, sh: &mut Shared, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
@@ -4056,12 +4161,13 @@ impl Dock {
                 if self.mouse == Some((x, y)) {
                     return Some(LRESULT(0));
                 }
+                let was_idle = self.last_move.elapsed() >= Duration::from_millis(1500);
                 self.last_move = Instant::now();
+                if was_idle && self.backdrop_timer {
+                    self.reschedule_backdrop();
+                }
                 if self.mouse.is_none() {
-                    let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
-                    unsafe {
-                        let _ = TrackMouseEvent(&mut tme);
-                    }
+                    self.track_mouse_leave();
                     unsafe {
                         let _ = KillTimer(Some(self.hwnd), T_PVHIDE);
                     }
@@ -4080,48 +4186,12 @@ impl Dock {
                     return Some(LRESULT(0));
                 }
                 if self.land.is_none() && self.mag.target < 0.5 {
+                    if self.mag.value <= self.mag.eps {
+                        self.last_mx = x;
+                    }
                     self.begin_hover(sh);
                 }
                 self.mouse = Some((x, y));
-                if self.land.is_none() {
-                    self.last_mx = x;
-                }
-                let hit = self.hit_key(x, y);
-                if hit != self.tip_key {
-                    // между соседними значками подсказка не гаснет, а переезжает
-                    if self.tip_key.is_none() || hit.is_none() {
-                        self.tip.snap(0.0);
-                    }
-                    if hit.is_some() {
-                        self.tip_key = hit.clone();
-                    }
-                    // список переходов грузится в фоне заранее: к правому клику он уже в кэше
-                    if let Some(t) = hit.as_ref().and_then(|k| self.items.iter().find(|t| &t.key == k && t.kind == Kind::App)) {
-                        let aumid = sh.wins.iter().filter(|w| t.here.contains(&w.hwnd) || t.other.iter().any(|o| o.0 == w.hwnd)).find_map(|w| w.aumid.clone());
-                        crate::jumplist::prefetch(&t.path, aumid.as_deref());
-                    }
-                }
-                self.tip.set(if hit.is_some() && !crate::preview::is_visible() { 1.0 } else { 0.0 });
-                // превью окон: подождать на значке; если превью уже открыто, переключаться сразу
-                if sh.preview_on && hit != self.preview_key {
-                    self.preview_key = hit.clone();
-                    let has_wins = hit.as_ref().and_then(|k| self.items.iter().find(|t| &t.key == k)).map(|t| t.kind == Kind::App && (!t.here.is_empty() || !t.other.is_empty())).unwrap_or(false);
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd), T_PREVIEW);
-                    }
-                    if has_wins {
-                        if crate::preview::is_visible() {
-                            let k = hit.clone().unwrap_or_default();
-                            self.show_preview(sh, &k);
-                        } else {
-                            unsafe {
-                                SetTimer(Some(self.hwnd), T_PREVIEW, sh.preview_delay.max(1), None);
-                            }
-                        }
-                    } else if crate::preview::is_visible() && !crate::preview::contains_cursor() {
-                        crate::preview::hide();
-                    }
-                }
                 self.need_frame = true;
                 Some(LRESULT(0))
             }
@@ -4137,6 +4207,11 @@ impl Dock {
                 Some(LRESULT(0))
             }
             WM_MOUSELEAVE_ => {
+                let mut pt = POINT::default();
+                if unsafe { GetCursorPos(&mut pt).is_ok() && WindowFromPoint(pt) == self.hwnd } {
+                    self.track_mouse_leave();
+                    return Some(LRESULT(0));
+                }
                 if menu::is_open() {
                     // меню дока открыто: увеличение держим
                     self.mouse = None;
@@ -4180,10 +4255,11 @@ impl Dock {
             WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MBUTTONDBLCLK => {
                 let (x, y) = px();
                 crate::preview::hide();
-                // значок ещё летит на место после прошлого броска: сажаем сразу
-                self.finish_land();
-                // раскладка могла не успеть перерисоваться после быстрого движения: пересчитать сейчас
-                self.render(sh);
+                // Нажимаем по видимому кадру. Исключение: досаживаем значок после перетаскивания.
+                if self.land.is_some() {
+                    self.finish_land();
+                    self.render(sh);
+                }
                 self.pressed_key = self.hit_key(x, y);
                 if msg == WM_LBUTTONDOWN {
                     // свёрнутые окна программы: картинку для джинна готовим уже на нажатии (genie.rs)
@@ -4237,9 +4313,10 @@ impl Dock {
             }
             WM_LBUTTONUP => {
                 let (x, y) = px();
-                self.press = None;
+                let press = self.press.take();
                 if let Some(k) = self.pressed_key.take() {
-                    if self.hit_key(x, y).as_deref() == Some(k.as_str()) {
+                    let stayed = press.is_some_and(|p| (x - p.x).hypot(y - p.y) <= DRAG_START_PX);
+                    if stayed || self.hit_key(x, y).as_deref() == Some(k.as_str()) {
                         if let Some(i) = self.index_of(&k) {
                             self.activate_item(sh, i);
                         }
@@ -4291,8 +4368,8 @@ impl Dock {
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), T_PREVIEW);
                 }
-                if let (Some(k), Some(_)) = (self.preview_key.clone(), self.mouse) {
-                    if self.tip_key.as_deref() == Some(k.as_str()) && !menu::is_open() {
+                if let (Some(k), Some((x, y))) = (self.preview_key.clone(), self.mouse) {
+                    if self.hit_key(x, y).as_deref() == Some(k.as_str()) && !menu::is_open() {
                         self.show_preview(sh, &k);
                     }
                 }
@@ -4322,7 +4399,8 @@ impl Dock {
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), T_BACKDROP);
                 }
-                self.backdrop_fresh = true;
+                self.backdrop_timer = false;
+                self.backdrop_arrived();
                 Some(LRESULT(0))
             }
             WM_APPBAR => {
@@ -4374,7 +4452,7 @@ impl Dock {
                 }
             }
         }
-        winlist::activate(h);
+        defer(Deferred::Activate(h));
     }
 
     fn activate_item(&mut self, sh: &mut Shared, i: usize) {
@@ -4387,24 +4465,26 @@ impl Dock {
             Kind::Trash => winlist::launch("shell:RecycleBinFolder", ""),
             Kind::Sep => {}
             Kind::App => {
-                let fg = winlist::foreground();
-                if !t.here.is_empty() {
-                    if t.here.contains(&fg) {
-                        if t.here.len() == 1 {
-                            winlist::minimize(fg);
-                        } else if let Some(last) = t.here.last() {
-                            // несколько окон: по кругу
-                            self.activate_win(sh, &t.key, *last);
-                        }
+                let windows = || t.here.iter().copied().chain(t.other.iter().map(|o| o.0));
+                let actual = unsafe { GetForegroundWindow().0 as isize };
+                let fg = if windows().any(|h| h == actual) { actual } else { winlist::foreground() };
+                let minimized = self.last_minimized.filter(|&(h, _)| {
+                    windows().any(|w| w == h) && unsafe { IsIconic(HWND(h as *mut _)).as_bool() }
+                });
+                // При двойном клике Windows уже могла передать фокус соседнему окну той же программы.
+                let repeat = minimized.filter(|&(_, t)| t.elapsed() <= Duration::from_millis(unsafe { GetDoubleClickTime() } as u64));
+                if let Some((h, _)) = repeat {
+                    self.last_minimized = None;
+                    self.activate_win(sh, &t.key, h);
+                } else if windows().any(|h| h == fg) && !unsafe { IsIconic(HWND(fg as *mut _)).as_bool() } {
+                    if crate::genie::cancel_minimize(fg) {
+                        self.last_minimized = None;
                     } else {
-                        self.activate_win(sh, &t.key, t.here[0]);
+                        self.last_minimized = Some((fg, Instant::now()));
+                        defer(Deferred::Minimize(fg));
                     }
-                } else if let Some((h, _)) = t.other.first() {
-                    if *h == fg {
-                        winlist::minimize(*h);
-                    } else {
-                        self.activate_win(sh, &t.key, *h);
-                    }
+                } else if let Some(h) = minimized.map(|(h, _)| h).or_else(|| windows().next()) {
+                    self.activate_win(sh, &t.key, h);
                 } else if let Some(w) = winlist::list_other_desktops().into_iter().find(|w| win_matches(&t.key, w)) {
                     self.activate_on_other_desktop(w.hwnd, t.path.clone(), w.exe);
                 } else {
@@ -4445,7 +4525,7 @@ impl Dock {
                 // Активация чужого окна асинхронна: проверяем, на каком столе оно оказалось.
                 if winlist::is_on_current_desktop(h) {
                     if winlist::foreground() != h.0 as isize {
-                        winlist::activate(h.0 as isize);
+                        defer(Deferred::Activate(h.0 as isize));
                     }
                     return;
                 }
@@ -4805,13 +4885,11 @@ mod tests {
 
     #[test]
     fn dock_reserve_height() {
-        // по умолчанию до верха значков: 42 + 10 + 6 = 58 (раньше 64, до верха панели)
-        assert_eq!(reserve_logical(42.0, 6.0, None), 58.0);
-        assert_eq!(reserve_logical(52.0, 6.0, None), 68.0);
-        // своё значение, но не выше видимой высоты дока
-        assert_eq!(reserve_logical(42.0, 6.0, Some(50.0)), 50.0);
-        assert_eq!(reserve_logical(42.0, 6.0, Some(120.0)), 120.0);
-        assert_eq!(reserve_logical(42.0, 6.0, Some(500.0)), 160.0);
+        assert_eq!(reserve_logical(42.0, None), 58.0);
+        assert_eq!(reserve_logical(52.0, None), 68.0);
+        assert_eq!(reserve_logical(42.0, Some(50.0)), 50.0);
+        assert_eq!(reserve_logical(42.0, Some(120.0)), 120.0);
+        assert_eq!(reserve_logical(42.0, Some(500.0)), 160.0);
     }
 
     #[test]
@@ -4902,7 +4980,7 @@ mod tests {
             hide_fade: false,
             hide_delay: 200,
             spacing: 6.0,
-            margin: 6.0,
+            margin: DEFAULT_MARGIN,
             labels: true,
             bounce: true,
             dots: true,

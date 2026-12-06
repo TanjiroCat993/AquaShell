@@ -58,7 +58,14 @@ pub struct DockParams {
 }
 
 // cbuffer должен быть кратен 16 байтам
-const _: () = assert!(std::mem::size_of::<DockParams>() % 16 == 0);
+#[repr(C)]
+struct ShaderParams {
+    dock: DockParams,
+    /// Границы актуального фона в пикселях текстуры (лево, верх, право, низ).
+    sample_bounds: [f32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<ShaderParams>() == 80);
 
 /// Уже загруженные обои, растянутые «Заполнением» на размер монитора (BGRA premultiplied).
 struct WallCache {
@@ -79,6 +86,7 @@ pub struct DockGlass {
     blend: ID3D11BlendState,
     backdrop: ID3D11Texture2D,
     backdrop_srv: ID3D11ShaderResourceView,
+    sample_bounds: Cell<[f32; 4]>,
     wall: RefCell<Option<WallCache>>,
 }
 
@@ -168,7 +176,7 @@ impl DockGlass {
             d3d.CreatePixelShader(psb, None, Some(&mut ps))?;
 
             let cbd = D3D11_BUFFER_DESC {
-                ByteWidth: std::mem::size_of::<DockParams>() as u32,
+                ByteWidth: std::mem::size_of::<ShaderParams>() as u32,
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
                 ..Default::default()
@@ -232,6 +240,7 @@ impl DockGlass {
                 blend: blend.ok_or_else(missing)?,
                 backdrop,
                 backdrop_srv: srv.ok_or_else(missing)?,
+                sample_bounds: Cell::new([0.0, 0.0, w as f32, h as f32]),
                 wall: RefCell::new(None),
             })
         }
@@ -242,9 +251,15 @@ impl DockGlass {
         self.draw_to(&g.ctx, &g.rtv, g.w, g.h, p);
     }
 
+    pub(crate) fn draw_panel(&self, g: &Gfx, p: &DockParams) {
+        let params = DockParams { _pad: 1.0, ..*p };
+        self.draw(g, &params);
+    }
+
     fn draw_to(&self, ctx: &ID3D11DeviceContext, rtv: &ID3D11RenderTargetView, w: u32, h: u32, p: &DockParams) {
+        let params = ShaderParams { dock: *p, sample_bounds: self.sample_bounds.get() };
         unsafe {
-            ctx.UpdateSubresource(&self.cb, 0, None, p as *const DockParams as *const _, 0, 0);
+            ctx.UpdateSubresource(&self.cb, 0, None, &params as *const ShaderParams as *const _, 0, 0);
             ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             ctx.OMSetBlendState(&self.blend, None, 0xffff_ffff);
             let vp = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 };
@@ -320,6 +335,7 @@ impl DockGlass {
             ctx.UpdateSubresource(&self.backdrop, 0, None, px.as_ptr() as *const _, self.w * 4, 0);
             ctx.GenerateMips(&self.backdrop_srv);
         }
+        self.sample_bounds.set([0.0, 0.0, self.w as f32, self.h as f32]);
     }
 
     /// Тёмный вертикальный градиент: фон, когда обоев нет.
@@ -487,9 +503,6 @@ pub struct Backdrop {
 impl Backdrop {
     pub fn start(g: &Gfx, hmon: HMONITOR, mon: RECT, hwnd: HWND) -> Result<Backdrop> {
         unsafe {
-            if let Err(e) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
-                crate::log(&format!("dock: исключить окно из захвата не вышло: {e}"));
-            }
             let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
             let item: GraphicsCaptureItem = interop.CreateForMonitor(hmon)?;
             let device: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&g.dxgi)?.cast()?;
@@ -529,7 +542,12 @@ impl Backdrop {
                 waking: Arc::new(AtomicBool::new(false)),
             };
             b.set_fps(15);
-            b.session.StartCapture()?;
+            // Без исключения окна в фон попадёт само стекло со значками.
+            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)?;
+            if let Err(e) = b.session.StartCapture() {
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+                return Err(e);
+            }
             Ok(b)
         }
     }
@@ -597,6 +615,7 @@ impl Backdrop {
             g.ctx.CopySubresourceRegion(&glass.backdrop, 0, dx, dy, 0, &tex, 0, Some(&b));
             g.ctx.GenerateMips(&glass.backdrop_srv);
         }
+        glass.sample_bounds.set([dx as f32, dy as f32, (dx + b.right - b.left) as f32, (dy + b.bottom - b.top) as f32]);
         Ok(true)
     }
 
