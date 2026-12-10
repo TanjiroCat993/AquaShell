@@ -77,6 +77,11 @@ fn pid_of(h: HWND) -> u32 {
     pid
 }
 
+/// Путь exe процесса (пусто, если не открыть).
+pub(crate) fn exe_of_pid(pid: u32) -> String {
+    exe_path(pid)
+}
+
 fn exe_path(pid: u32) -> String {
     unsafe {
         let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
@@ -245,7 +250,9 @@ unsafe extern "system" fn find_dock_window(h: HWND, arg: LPARAM) -> BOOL {
     let mon = search.screen;
     let style = GetWindowLongW(h, GWL_STYLE) as u32;
     let zoomed = IsZoomed(h).as_bool();
-    let fullscreen = !zoomed && style & WS_CAPTION.0 != WS_CAPTION.0
+    // Браузеры на Chromium в F11 и в полноэкранном видео оставляют флаг «развёрнуто» (WS_MAXIMIZE),
+    // поэтому развёрнутость не мешает: обычное развёрнутое окно не закрывает весь монитор (док и строка меню отнимают место).
+    let fullscreen = style & WS_CAPTION.0 != WS_CAPTION.0
         && bounds.left <= mon.left && bounds.top <= mon.top
         && bounds.right >= mon.right && bounds.bottom >= mon.bottom;
     let topmost = GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
@@ -544,14 +551,42 @@ pub(crate) fn minimize_now(hwnd: isize) -> bool {
     }
 }
 
-/// Вежливо закрыть (WM_CLOSE). Закреплённые окна (pins.rs) AquaShell не закрывает.
+fn close_target(hwnd: isize) -> Option<HWND> {
+    let h = HWND(hwnd as *mut c_void);
+    if !unsafe { IsWindow(Some(h)).as_bool() } {
+        return None;
+    }
+    if class_name(h) == "Windows.UI.Core.CoreWindow" {
+        let frame = unsafe { GetAncestor(h, GA_ROOT) };
+        return (class_name(frame) == "ApplicationFrameWindow").then_some(frame);
+    }
+    Some(h)
+}
+
+fn post_close(h: HWND) {
+    if let Err(err) = unsafe { PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)) } {
+        crate::log(&format!("winlist: не удалось отправить WM_CLOSE ({err})"));
+    }
+}
+
+/// Запросить закрытие окна. Превью проверяет булавку перед вызовом, светофоры работают как кнопки заголовка.
 pub fn close(hwnd: isize) {
+    if let Some(h) = close_target(hwnd) {
+        post_close(h);
+    }
+}
+
+/// Обычная команда дока пропускает окна с булавкой. Отдельная команда может снять булавку и закрыть окно.
+pub(crate) fn close_from_dock(hwnd: isize, unpin: bool) {
+    let Some(h) = close_target(hwnd) else { return };
+    let hwnd = h.0 as isize;
     if crate::pins::is_pinned(hwnd) {
-        return;
+        if !unpin {
+            return;
+        }
+        crate::pins::set_pinned(hwnd, false);
     }
-    unsafe {
-        let _ = PostMessageW(Some(HWND(hwnd as *mut c_void)), WM_CLOSE, WPARAM(0), LPARAM(0));
-    }
+    post_close(h);
 }
 
 fn wide(s: &str) -> Vec<u16> {

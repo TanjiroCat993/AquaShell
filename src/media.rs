@@ -360,6 +360,24 @@ fn sessions(mgr: &GlobalSystemMediaTransportControlsSessionManager) -> Vec<Sessi
     (0..list.Size().unwrap_or(0)).filter_map(|i| list.GetAt(i).ok()).collect()
 }
 
+/// Диагностика: в журнал попадает список медиасессий Windows (приложение, статус, отфильтрована ли), но только при изменении.
+fn log_sessions(list: &[Session]) {
+    static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    let mut parts = Vec::new();
+    for s in list {
+        let app = s.SourceAppUserModelId().map(|h| h.to_string_lossy()).unwrap_or_default();
+        let status = if session_playing(s) { "играет" } else { "пауза" };
+        let skipped = if app.trim().is_empty() || !is_music_app(&app) { ", отброшена фильтром" } else { "" };
+        parts.push(format!("{app} ({status}{skipped})"));
+    }
+    let line = if parts.is_empty() { "нет сессий".to_string() } else { parts.join("; ") };
+    let mut last = LAST.lock().unwrap();
+    if *last != line {
+        log(&format!("media: сессии SMTC: {line}"));
+        *last = line;
+    }
+}
+
 /// Сначала играющие сессии, при равенстве сохраняем показанную. Пустая карточка не перекрывает музыку.
 fn pick_session(mgr: &GlobalSystemMediaTransportControlsSessionManager, previous: Option<&Session>)
     -> Option<(Session, GlobalSystemMediaTransportControlsSessionMediaProperties, String, String, bool)>
@@ -369,6 +387,7 @@ fn pick_session(mgr: &GlobalSystemMediaTransportControlsSessionManager, previous
     if let Some(s) = current.as_ref().filter(|s| !available.contains(s)) {
         available.push(s.clone());
     }
+    log_sessions(&available);
     let mut candidates: Vec<_> = available.into_iter().filter_map(|s| {
         let app = s.SourceAppUserModelId().ok()?.to_string_lossy();
         if app.trim().is_empty() || !is_music_app(&app) {

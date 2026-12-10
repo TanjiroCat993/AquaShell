@@ -188,6 +188,10 @@ fn read_icon_file(path: &str, size: u32) -> Option<Icon> {
 /// Человеческое имя приложения: FileDescription из ресурсов версии exe, иначе имя ярлыка/файла без расширения.
 /// Для "shell:AppsFolder\\<aumid>" или AUMID: отображаемое имя пакета.
 pub fn display_name(path_or_aumid: &str) -> String {
+    // Окно Windhawk работает внутри встроенного VSCodium, и exe называет себя «VSCodium».
+    if path_or_aumid.to_lowercase().contains("\\windhawk\\") {
+        return "Windhawk".into();
+    }
     pretty_name(display_name_raw(path_or_aumid))
 }
 
@@ -390,7 +394,7 @@ fn normalize(px: &mut [u8]) {
 
 // ---------------------------------------------------------------- HICON
 
-fn hicon_to_icon(hicon: HICON) -> Option<Icon> {
+pub(crate) fn hicon_to_icon(hicon: HICON) -> Option<Icon> {
     // SAFETY: GDI; все созданные объекты освобождаются на каждом пути выхода
     unsafe {
         let mut ii = ICONINFO::default();

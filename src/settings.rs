@@ -1,4 +1,6 @@
-//! Окно настроек AquaShell: чёлка, док, строка меню, оформление, общее. Своё окно и своя отрисовка
+//! Окно настроек AquaShell в стиле «Параметров» Windows 11: слева поиск и разделы, справа карточки.
+//! Разделы: чёлка, док, строка меню, пункт управления, стекло, экран блокировки, обои, светофоры,
+//! обновления, об AquaShell. Своё окно и своя отрисовка
 //! (D3D11 + DirectComposition + D2D), фон из жидкого стекла (шейдер дока), свои контролы на пружинах.
 //! Состояние в thread_local, всё на UI-потоке. В покое кадров нет: рисуем, только пока идут пружины,
 //! приходит фон или двигается мышь.
@@ -44,33 +46,43 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const T_DRAG: usize = 1;
 /// таймер: спрятать полосу прокрутки после паузы (одноразовый)
 const T_SBAR: usize = 2;
+/// таймер: перерисовать статус обновлений, пока открыт раздел «Обновления»
+const T_UPD: usize = 3;
 /// частота захвата фона в покое и при перетаскивании
 const IDLE_FPS: u32 = 4;
 const DRAG_FPS: u32 = 60;
 
 // Раскладка в логических пикселях панели (умножаются на dpi).
-const PW: f32 = 720.0;
-const PH: f32 = 520.0;
+const PW: f32 = 980.0;
+const PH: f32 = 680.0;
 /// запас вокруг панели под тень шейдера
 const MARGIN: f32 = 26.0;
 const RADIUS: f32 = 22.0;
 /// зона перетаскивания сверху
 const HEADER: f32 = 48.0;
 /// правый край сайдбара
-const SIDE_R: f32 = 204.0;
-const SIDE_TOP: f32 = 64.0;
-const SIDE_STEP: f32 = 34.0;
-const SIDE_ITEM_H: f32 = 30.0;
+const SIDE_R: f32 = 280.0;
+/// строка поиска над списком разделов
+const SEARCH_TOP: f32 = 56.0;
+const SEARCH_H: f32 = 36.0;
+const SIDE_TOP: f32 = 104.0;
+const SIDE_STEP: f32 = 40.0;
+const SIDE_ITEM_H: f32 = 36.0;
 /// поле контента
-const CL: f32 = 224.0;
-const CR: f32 = PW - 22.0;
-const VIEW_TOP: f32 = 52.0;
-const ROW_H: f32 = 44.0;
-const ROW_CAP_H: f32 = 56.0;
-const ROW_CAPTURE_H: f32 = 80.0;
-const PADX: f32 = 14.0;
+const CL: f32 = SIDE_R + 24.0;
+const CR: f32 = PW - 32.0;
+const VIEW_TOP: f32 = 76.0;
+const ROW_H: f32 = 56.0;
+const ROW_CAP_H: f32 = 68.0;
+const ROW_CAPTURE_H: f32 = 96.0;
+const PADX: f32 = 16.0;
+/// значок слева в строке карточки: ширина места под него
+const ICON_W: f32 = 36.0;
+const CARD_R: f32 = 8.0;
 const GROUP_GAP: f32 = 20.0;
-const SL_W: f32 = 172.0;
+/// высота подзаголовка группы карточек
+const HEAD_H: f32 = 36.0;
+const SL_W: f32 = 220.0;
 const VAL_W: f32 = 60.0;
 /// светофор: кружки 12 px через 20 px, как в macOS
 const LIGHT_X0: f32 = 26.0;
@@ -79,7 +91,7 @@ const LIGHT_GAP: f32 = 20.0;
 const LIGHT_R: f32 = 6.0;
 const BANNER_H: f32 = 40.0;
 /// выпадающий список: высота капсулы
-const DROP_H: f32 = 24.0;
+const DROP_H: f32 = 28.0;
 /// кружки акцента: шаг и радиус
 const ACC_STEP: f32 = 24.0;
 const ACC_R: f32 = 8.0;
@@ -97,21 +109,27 @@ const BLUE: (f32, f32, f32) = (0.039, 0.518, 1.0);
 const RED: (f32, f32, f32) = (1.0, 0.271, 0.227);
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-// Разделы. Номера постоянные (их передают в open), порядок в сайдбаре свой.
+// Разделы. Номера постоянные (их передают в open): 0-2 как раньше, дальше по порядку в сайдбаре.
 pub const SECTION_NOTCH: usize = 0;
 pub const SECTION_DOCK: usize = 1;
 pub const SECTION_MENUBAR: usize = 2;
-pub const SECTION_APPEARANCE: usize = 3;
-pub const SECTION_GENERAL: usize = 4;
-const N_SEC: usize = 5;
-const SECTIONS: [&str; N_SEC] = ["Чёлка", "Док", "Строка меню", "Оформление", "Общее"];
-const SECTION_GLYPH: [u16; N_SEC] = [0xE7F4, 0xE8A9, 0xE700, 0xE790, 0xE713];
-/// цвет значков сайдбара (как цветные плашки в настройках macOS)
-const SECTION_TINT: [(f32, f32, f32); N_SEC] = [(0.369, 0.361, 0.902), BLUE, (0.18, 0.62, 0.86), (0.93, 0.36, 0.52), (0.50, 0.50, 0.54)];
+pub const SECTION_CCENTER: usize = 3;
+pub const SECTION_GLASS: usize = 4;
+pub const SECTION_LOCK: usize = 5;
+pub const SECTION_WALLPAPER: usize = 6;
+pub const SECTION_LIGHTS: usize = 7;
+pub const SECTION_UPDATES: usize = 8;
+pub const SECTION_ABOUT: usize = 9;
+const N_SEC: usize = 10;
+const SECTIONS: [&str; N_SEC] = ["Чёлка", "Док", "Строка меню", "Пункт управления", "Стекло", "Экран блокировки", "Обои", "Светофоры", "Обновления", "Об AquaShell"];
+/// значки Segoe Fluent Icons
+const SECTION_GLYPH: [u16; N_SEC] = [0xE7F4, 0xE8A9, 0xE700, 0xE9E9, 0xE790, 0xE72E, 0xE91B, 0xE8A7, 0xE895, 0xE946];
 /// порядок разделов в сайдбаре сверху вниз
-const SIDEBAR: [usize; N_SEC] = [SECTION_NOTCH, SECTION_MENUBAR, SECTION_DOCK, SECTION_APPEARANCE, SECTION_GENERAL];
+const SIDEBAR: [usize; N_SEC] = [
+    SECTION_NOTCH, SECTION_DOCK, SECTION_MENUBAR, SECTION_CCENTER, SECTION_GLASS, SECTION_LOCK, SECTION_WALLPAPER, SECTION_LIGHTS, SECTION_UPDATES, SECTION_ABOUT,
+];
 const BANNER_TEXT: &str = "Применится после перезапуска";
-const LOCKSCREEN_PREVIEW: &str = "Проверить экран блокировки";
+const LOCKSCREEN_PREVIEW: &str = "Показать";
 
 thread_local! {
     static STATE: RefCell<Option<St>> = const { RefCell::new(None) };
@@ -243,6 +261,11 @@ enum Id {
     GlassNotify,
     GlassDialog,
     TrafficLights,
+    TrafficLightsAll,
+    WallpaperGuard,
+    UpdateCheck,
+    UpdateCheckNow,
+    UpdateInstall,
     Lockscreen,
     LockSounds,
     StartupSound,
@@ -262,7 +285,7 @@ const ALL: [Id; N_ID] = {
         DockMode, DockSpacing, DockMargin, DockHideMode, DockHideAnim, DockHideDelay, DockMinAnim, DockMinAnimMs, DockLabels, DockBounce, DockDots, DockRunning, DockLock, DockPreview, DockPreviewSize, DockPreviewDelay,
         DockReserve, DockReservePx, DockHideTaskbar, DockVisible, DockLiquid, Accent, GlassMode, GlassWindowsVisible,
         GlassMenus, GlassPreview, GlassSettings, GlassAbout, GlassCalendar, GlassSound, GlassCcenter, GlassMixer, GlassNotify, GlassDialog,
-        TrafficLights, Lockscreen, LockSounds, StartupSound, VolumeTick, LockscreenPreview, OpenFolder, Restart, Exit, BannerRestart,
+        TrafficLights, TrafficLightsAll, WallpaperGuard, UpdateCheck, UpdateCheckNow, UpdateInstall, Lockscreen, LockSounds, StartupSound, VolumeTick, LockscreenPreview, OpenFolder, Restart, Exit, BannerRestart,
     ]
 };
 
@@ -431,12 +454,16 @@ fn spec(id: Id) -> Spec {
         GlassMixer => ch("glass_mixer", &GLASS_STYLES, 0),
         GlassNotify => ch("glass_notify", &GLASS_STYLES, 0),
         GlassDialog => ch("glass_dialog", &GLASS_STYLES, 0),
-        TrafficLights => tg("traffic_lights", false),
+        TrafficLights => tg("traffic_lights", true),
+        TrafficLightsAll => tg("traffic_lights_all", true),
+        // выкл только при "0": так читает wallguard.rs
+        WallpaperGuard => tg("wallpaper_guard", true),
+        UpdateCheck => tg("update_check", true),
         Lockscreen => tg(crate::lockscreen::ENABLED, true),
         LockSounds => tg(crate::lockscreen::LOCK_SOUNDS, true),
         StartupSound => tg(crate::lockscreen::STARTUP_SOUND, true),
         VolumeTick => tg(crate::sound::VOLUME_TICK, true),
-        LockscreenPreview | OpenFolder | Restart | Exit | BannerRestart => Spec { key: "", kind: Kind::Action, restart: false },
+        LockscreenPreview | UpdateCheckNow | UpdateInstall | OpenFolder | Restart | Exit | BannerRestart => Spec { key: "", kind: Kind::Action, restart: false },
     }
 }
 
@@ -551,6 +578,7 @@ impl Values {
         let dock_on = self.choice(DockMode) != DOCK_OFF;
         match id {
             NotchVolumeMs => self.on(NotchVolume),
+            TrafficLightsAll => self.on(TrafficLights),
             MenubarAppMenus | MenubarReserve => self.on(Menubar),
             DockMode => true,
             DockMag => dock_on && self.on(MagOn),
@@ -868,12 +896,41 @@ impl Ctl {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Row {
     y: f32,
     h: f32,
     label: &'static str,
     caption: Option<&'static str>,
     ctl: Ctl,
+    /// значок слева (Segoe Fluent Icons)
+    icon: u16,
+}
+
+/// Значок строки по контролу; None: берём значок раздела.
+fn row_glyph(ctl: Ctl) -> Option<u16> {
+    use Id::*;
+    let Some(id) = ctl.id() else { return Some(0xE946) };
+    Some(match id {
+        NotchStyle | NotchSize | NotchWidth | NotchAllScreens => 0xE7F4,
+        NotchHover => 0xE916,
+        NotchVolume | NotchVolumeMs | VolumeTick => 0xE767,
+        NotchWings | LockSounds | StartupSound => 0xE8D6,
+        NotchCalls => 0xE717,
+        NotchMic | NotchOut | NotchLeave => 0xE720,
+        Autostart | Exit => 0xE7E8,
+        DockMinAnim | DockMinAnimMs => 0xE921,
+        DockVisible | LockscreenPreview => 0xE7B3,
+        Accent => 0xE790,
+        GlassWindowsVisible => 0xE722,
+        Lockscreen => 0xE72E,
+        WallpaperGuard => 0xE91B,
+        UpdateCheck => 0xE895,
+        UpdateCheckNow | Restart => 0xE72C,
+        UpdateInstall => 0xE896,
+        OpenFolder => 0xE838,
+        _ => return None,
+    })
 }
 
 #[derive(Default)]
@@ -891,29 +948,41 @@ struct Lay {
 struct Builder {
     y: f32,
     start: f32,
+    /// значок раздела: для строк без своего значка
+    icon: u16,
     lay: Lay,
 }
 
+fn row_height(ctl: Ctl, caption: Option<&'static str>) -> f32 {
+    match ctl {
+        Ctl::Toggle(Id::GlassWindowsVisible) => ROW_CAPTURE_H,
+        _ if caption.is_some() => ROW_CAP_H,
+        _ => ROW_H,
+    }
+}
+
 impl Builder {
-    fn new() -> Self {
-        Builder { y: VIEW_TOP + 8.0, start: 0.0, lay: Lay::default() }
+    fn new(section: usize) -> Self {
+        Builder { y: VIEW_TOP + 8.0, start: 0.0, icon: SECTION_GLYPH[section.min(N_SEC - 1)], lay: Lay::default() }
     }
     /// карточка с подзаголовком
     fn card(&mut self, head: Option<&'static str>) {
         if let Some(t) = head {
             self.lay.heads.push((self.y, t));
-            self.y += 24.0;
+            self.y += HEAD_H;
         }
         self.start = self.y;
     }
     fn row(&mut self, label: &'static str, caption: Option<&'static str>, ctl: Ctl) {
-        let h = match ctl {
-            Ctl::Toggle(Id::GlassWindowsVisible) => ROW_CAPTURE_H,
-            _ if caption.is_some() => ROW_CAP_H,
-            _ => ROW_H,
-        };
-        self.lay.rows.push(Row { y: self.y, h, label, caption, ctl });
+        let h = row_height(ctl, caption);
+        let icon = row_glyph(ctl).unwrap_or(self.icon);
+        self.lay.rows.push(Row { y: self.y, h, label, caption, ctl, icon });
         self.y += h;
+    }
+    /// готовая строка из другого раздела (поиск): положение пересчитываем, значок оставляем
+    fn push(&mut self, r: &Row) {
+        self.lay.rows.push(Row { y: self.y, ..*r });
+        self.y += r.h;
     }
     fn end(&mut self) {
         self.lay.groups.push((self.start, self.y));
@@ -933,7 +1002,7 @@ impl Builder {
 
 fn layout(section: usize) -> Lay {
     use Id::*;
-    let mut b = Builder::new();
+    let mut b = Builder::new(section);
     match section {
         SECTION_NOTCH => {
             b.card(None);
@@ -1009,22 +1078,28 @@ fn layout(section: usize) -> Lay {
             b.row("Окна не заходят под строку", None, Ctl::Toggle(MenubarReserve));
             b.end();
         }
-        SECTION_APPEARANCE => {
+        SECTION_CCENTER => {
+            b.card(Some("Вид окон"));
+            b.row("Центр управления", Some("Стекло или обычный фон окна"), Ctl::Drop(GlassCcenter));
+            b.row("Микшер громкости", Some("Стекло или обычный фон окна"), Ctl::Drop(GlassMixer));
+            b.row("Панель звука", Some("Стекло или обычный фон окна"), Ctl::Drop(GlassSound));
+            b.row("Уведомления", Some("Стекло или обычный фон окна"), Ctl::Drop(GlassNotify));
+            b.end();
+            b.note("Как рисуется фон: «Как выбрано выше» берёт общий вид из раздела «Стекло»");
+        }
+        SECTION_GLASS => {
             b.card(None);
             // подпись под названием: имя выбранного цвета (рисуется на лету)
             b.row("Цвет акцента", Some(""), Ctl::Accent(Accent));
             b.end();
             b.note("Цвет переключателей, ползунков и выделения");
             b.card(None);
-            b.row("Стекло", None, Ctl::Drop(GlassMode));
+            b.row("Стекло", Some("Общий вид окон и панелей AquaShell"), Ctl::Drop(GlassMode));
             b.row(
                 "Разрешить снимки экрана окон AquaShell",
                 Some("Сейчас окна настроек скрыты от скриншотов и записи экрана, чтобы стекло преломляло живой фон. Включите, чтобы их можно было сфотографировать: стекло будет брать фон из обоев"),
                 Ctl::Toggle(GlassWindowsVisible),
             );
-            b.end();
-            b.card(Some("Окна"));
-            b.row("Светофоры (экспериментально)", None, Ctl::Toggle(TrafficLights));
             b.end();
             b.card(Some("Подробно"));
             b.row("Контекстные меню", None, Ctl::Drop(GlassMenus));
@@ -1032,23 +1107,43 @@ fn layout(section: usize) -> Lay {
             b.row("Окно настроек", None, Ctl::Drop(GlassSettings));
             b.row("Об этом ПК", None, Ctl::Drop(GlassAbout));
             b.row("Календарь", None, Ctl::Drop(GlassCalendar));
-            b.row("Панель звука", None, Ctl::Drop(GlassSound));
-            b.row("Центр управления", None, Ctl::Drop(GlassCcenter));
-            b.row("Микшер громкости", None, Ctl::Drop(GlassMixer));
-            b.row("Уведомления", None, Ctl::Drop(GlassNotify));
             b.row("Окна сообщений (обновления)", None, Ctl::Drop(GlassDialog));
+            b.end();
+        }
+        SECTION_LOCK => {
+            b.card(None);
+            b.row("Экран блокировки в стиле macOS", None, Ctl::Toggle(Lockscreen));
+            b.row("Звуки блокировки и входа", None, Ctl::Toggle(LockSounds));
+            b.row("Звук при входе в систему", None, Ctl::Toggle(StartupSound));
+            b.row("Проверить экран блокировки", Some("Посмотреть, как он выглядит"), Ctl::Button(LockscreenPreview, LOCKSCREEN_PREVIEW, Tone::Plain));
+            b.end();
+        }
+        SECTION_WALLPAPER => {
+            b.card(None);
+            b.row("Хранить мои обои", Some("Если Windows сама сменит обои на стандартные, AquaShell вернёт ваши"), Ctl::Toggle(WallpaperGuard));
+            b.end();
+        }
+        SECTION_LIGHTS => {
+            b.card(None);
+            b.row("Светофоры на окнах программ", Some("Кнопки закрыть, свернуть и развернуть, как в macOS"), Ctl::Toggle(TrafficLights));
+            b.row("На всех окнах, а не только на активном", Some("Если выключить, светофоры будут только у окна, с которым вы работаете"), Ctl::Toggle(TrafficLightsAll));
+            b.end();
+            b.note("Функция экспериментальная");
+        }
+        SECTION_UPDATES => {
+            b.card(None);
+            b.row("Проверять обновления автоматически", Some("В фоне, примерно раз в шесть часов"), Ctl::Toggle(UpdateCheck));
+            b.end();
+            b.card(Some("Состояние"));
+            // подпись первой строки: статус обновлений (рисуется на лету)
+            b.row("Проверить сейчас", Some(""), Ctl::Button(UpdateCheckNow, "Проверить", Tone::Plain));
+            b.row("Установить найденное обновление", Some("Доступно, когда проверка нашла новую версию"), Ctl::Button(UpdateInstall, "Установить", Tone::Plain));
             b.end();
         }
         _ => {
             b.card(None);
             b.row("Версия", None, Ctl::Value(VERSION));
             b.row("Файл настроек", Some("%LOCALAPPDATA%\\AquaShell"), Ctl::Link(OpenFolder, "Открыть папку"));
-            b.end();
-            b.card(Some("Блокировка и вход"));
-            b.row("Экран блокировки в стиле macOS", None, Ctl::Toggle(Lockscreen));
-            b.row("Звуки блокировки и входа", None, Ctl::Toggle(LockSounds));
-            b.row("Звук при входе в систему", None, Ctl::Toggle(StartupSound));
-            b.row("", None, Ctl::Button(LockscreenPreview, LOCKSCREEN_PREVIEW, Tone::Plain));
             b.end();
             b.card(Some("Управление"));
             b.row("Перезапустить AquaShell", Some("Применить все изменения"), Ctl::Button(Restart, "Перезапустить", Tone::Plain));
@@ -1059,13 +1154,42 @@ fn layout(section: usize) -> Lay {
     b.done()
 }
 
+/// Результаты поиска: строки всех разделов, у которых запрос есть в названии или пояснении.
+/// Группы идут по разделам, над каждой группой имя раздела.
+fn search(query: &str) -> Lay {
+    let q = query.trim().to_lowercase();
+    let mut b = Builder::new(SECTION_NOTCH);
+    if q.is_empty() {
+        return b.done();
+    }
+    for sec in 0..N_SEC {
+        let src = layout(sec);
+        let hits: Vec<&Row> = src
+            .rows
+            .iter()
+            .filter(|r| r.label.to_lowercase().contains(&q) || r.caption.is_some_and(|c| c.to_lowercase().contains(&q)))
+            .collect();
+        if hits.is_empty() {
+            continue;
+        }
+        b.card(Some(SECTIONS[sec]));
+        for r in hits {
+            b.push(r);
+        }
+        b.end();
+    }
+    b.done()
+}
+
 /// Ширины без измерения текста (тесты и запасной вариант).
 fn default_bw() -> [f32; N_ID] {
     let mut b = [110.0f32; N_ID];
     b[Id::DockHideAnim.idx()] = 190.0;
     b[Id::DockMode.idx()] = 150.0;
     b[Id::DockHideMode.idx()] = 190.0;
-    b[Id::LockscreenPreview.idx()] = 230.0;
+    b[Id::LockscreenPreview.idx()] = 110.0;
+    b[Id::UpdateCheckNow.idx()] = 120.0;
+    b[Id::UpdateInstall.idx()] = 120.0;
     b
 }
 
@@ -1105,6 +1229,9 @@ fn inflate(rc: D2D_RECT_F, dx: f32, dy: f32) -> D2D_RECT_F {
 enum Hit {
     Light(usize),
     Side(usize),
+    /// строка поиска и её кнопка «очистить»
+    Search,
+    SearchClear,
     Ctl(Id),
     HotkeyReset(Id),
     /// пункт открытого меню выпадающего списка (None: отступ меню)
@@ -1128,6 +1255,17 @@ fn side_item(pos: usize) -> D2D_RECT_F {
     rect(16.0, y, SIDE_R - 8.0, y + SIDE_ITEM_H)
 }
 
+/// Строка поиска над списком разделов.
+fn search_rect() -> D2D_RECT_F {
+    rect(16.0, SEARCH_TOP, SIDE_R - 8.0, SEARCH_TOP + SEARCH_H)
+}
+
+/// Кнопка «очистить» справа в строке поиска.
+fn search_clear_rect() -> D2D_RECT_F {
+    let r = search_rect();
+    rect(r.right - 32.0, r.top, r.right, r.bottom)
+}
+
 /// Место раздела в сайдбаре.
 fn side_pos(section: usize) -> usize {
     SIDEBAR.iter().position(|&s| s == section).unwrap_or(0)
@@ -1138,7 +1276,14 @@ fn is_caption(x: f32, y: f32) -> bool {
     x >= 0.0 && x < PW && y >= 0.0 && y < HEADER && !inside(lights_zone(), x, y)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn hit_test(lay: &Lay, x: f32, y: f32, scroll: f32, bw: &[f32; N_ID], banner: Option<D2D_RECT_F>, wheel: bool) -> Option<Hit> {
+    hit_test_q(lay, x, y, scroll, bw, banner, wheel, false)
+}
+
+/// has_query: в строке поиска есть текст (тогда у неё есть кнопка «очистить»).
+#[allow(clippy::too_many_arguments)]
+fn hit_test_q(lay: &Lay, x: f32, y: f32, scroll: f32, bw: &[f32; N_ID], banner: Option<D2D_RECT_F>, wheel: bool, has_query: bool) -> Option<Hit> {
     if let Some(b) = banner {
         if inside(b, x, y) {
             let br = banner_button(b, bw);
@@ -1150,6 +1295,12 @@ fn hit_test(lay: &Lay, x: f32, y: f32, scroll: f32, bw: &[f32; N_ID], banner: Op
         if (x - cx).powi(2) + (y - cy).powi(2) <= (LIGHT_R + 3.0).powi(2) {
             return Some(Hit::Light(i));
         }
+    }
+    if has_query && inside(search_clear_rect(), x, y) {
+        return Some(Hit::SearchClear);
+    }
+    if inside(search_rect(), x, y) {
+        return Some(Hit::Search);
     }
     for (pos, &sec) in SIDEBAR.iter().enumerate() {
         if inside(side_item(pos), x, y) {
@@ -1258,7 +1409,8 @@ struct Fonts {
     text_r: IDWriteTextFormat,
     small: IDWriteTextFormat,
     caption_wrap: IDWriteTextFormat,
-    small_b: IDWriteTextFormat,
+    /// подзаголовок группы карточек
+    head: IDWriteTextFormat,
     seg: IDWriteTextFormat,
     btn: IDWriteTextFormat,
     badge: IDWriteTextFormat,
@@ -1580,21 +1732,21 @@ impl Res {
         let icons = icon_family();
         let lead = DWRITE_TEXT_ALIGNMENT_LEADING;
         let center = DWRITE_TEXT_ALIGNMENT_CENTER;
-        let caption_wrap = text_format(dw, text, DWRITE_FONT_WEIGHT_NORMAL, 11.0, lead)?;
+        let caption_wrap = text_format(dw, text, DWRITE_FONT_WEIGHT_NORMAL, 12.0, lead)?;
         unsafe {
             caption_wrap.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
             caption_wrap.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
         }
         let f = Fonts {
-            title: text_format(dw, w!("Segoe UI Variable Display"), DWRITE_FONT_WEIGHT_SEMI_BOLD, 20.0, lead)?,
-            text: text_format(dw, text, DWRITE_FONT_WEIGHT_NORMAL, 13.0, lead)?,
-            text_r: text_format(dw, text, DWRITE_FONT_WEIGHT_NORMAL, 13.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
-            small: text_format(dw, text, DWRITE_FONT_WEIGHT_NORMAL, 11.0, lead)?,
+            title: text_format(dw, w!("Segoe UI Variable Display"), DWRITE_FONT_WEIGHT_SEMI_BOLD, 28.0, lead)?,
+            text: text_format(dw, text, DWRITE_FONT_WEIGHT_NORMAL, 14.0, lead)?,
+            text_r: text_format(dw, text, DWRITE_FONT_WEIGHT_NORMAL, 14.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
+            small: text_format(dw, text, DWRITE_FONT_WEIGHT_NORMAL, 12.0, lead)?,
             caption_wrap,
-            small_b: text_format(dw, text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.0, lead)?,
+            head: text_format(dw, text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.0, lead)?,
             seg: text_format(dw, text, DWRITE_FONT_WEIGHT_NORMAL, 12.0, center)?,
             btn: text_format(dw, text, DWRITE_FONT_WEIGHT_MEDIUM, 13.0, center)?,
-            badge: text_format(dw, icons, DWRITE_FONT_WEIGHT_NORMAL, 12.0, center)?,
+            badge: text_format(dw, icons, DWRITE_FONT_WEIGHT_NORMAL, 18.0, center)?,
             icon: text_format(dw, icons, DWRITE_FONT_WEIGHT_NORMAL, 14.0, center)?,
         };
         let mut bw = default_bw();
@@ -1603,6 +1755,8 @@ impl Res {
         bw[Id::BannerRestart.idx()] = measure(dw, &f.btn, "Перезапустить") + 26.0;
         bw[Id::OpenFolder.idx()] = measure(dw, &f.text, "Открыть папку") + 2.0;
         bw[Id::LockscreenPreview.idx()] = measure(dw, &f.btn, LOCKSCREEN_PREVIEW) + 30.0;
+        bw[Id::UpdateCheckNow.idx()] = measure(dw, &f.btn, "Проверить") + 30.0;
+        bw[Id::UpdateInstall.idx()] = measure(dw, &f.btn, "Установить") + 30.0;
         let mut pop_w = [200.0f32; N_ID];
         for id in ALL {
             if let Kind::Choice(opts, _) = spec(id).kind {
@@ -1808,6 +1962,8 @@ struct Post {
     center: bool,
     rebuild: bool,
     open_folder: bool,
+    check_updates: bool,
+    install_update: bool,
     preview_lockscreen: bool,
     start_backdrop: bool,
     stop_backdrop: bool,
@@ -1833,6 +1989,8 @@ struct St {
     sc: Spring,
     side_y: Spring,
     side_hover: [Spring; N_SEC],
+    /// рамка строки поиска: 1 = в фокусе
+    search_a: Spring,
     content_a: Spring,
     hov: [Spring; N_ID],
     press: [Spring; N_ID],
@@ -1857,6 +2015,12 @@ struct St {
     pressed: Option<Hit>,
     recording_hotkey: Option<Id>,
     recorded_vk: Option<u16>,
+    /// строка поиска: текст (UTF-16 из WM_CHAR, пары склеиваются), он же строкой, фокус
+    qbuf: Vec<u16>,
+    query: String,
+    search_focus: bool,
+    /// последний показанный статус обновлений (для перерисовки по таймеру)
+    upd_status: String,
     drag: Option<Id>,
     /// перетаскивание бегунка прокрутки: (y мыши в начале, прокрутка в начале)
     sb_drag: Option<(f32, f32)>,
@@ -1907,6 +2071,7 @@ impl St {
             sc: Spring::unit(0.975, 0.30, 0.86),
             side_y: Spring::apple(side_item(side_pos(section)).top, 0.34, 0.80),
             side_hover: [Spring::unit(0.0, 0.18, 1.0); N_SEC],
+            search_a: Spring::unit(0.0, 0.18, 1.0),
             content_a: Spring::unit(1.0, 0.24, 0.92),
             hov: [Spring::unit(0.0, 0.18, 1.0); N_ID],
             press: [Spring::unit(0.0, 0.14, 0.72); N_ID],
@@ -1927,6 +2092,10 @@ impl St {
             pressed: None,
             recording_hotkey: None,
             recorded_vk: None,
+            qbuf: Vec::new(),
+            query: String::new(),
+            search_focus: false,
+            upd_status: String::new(),
             drag: None,
             sb_drag: None,
             wheel: crate::ccenter::WheelAcc::new(),
@@ -1950,6 +2119,7 @@ impl St {
             }
         });
         st.sync(true);
+        st.sync_upd_timer();
         st.op.set(1.0);
         st.sc.set(1.0);
         if cached.is_none() {
@@ -2022,11 +2192,89 @@ impl St {
         }
     }
 
-    fn set_section(&mut self, i: usize) {
-        let i = i.min(N_SEC - 1);
-        if i == self.section {
+    /// В строке поиска есть текст: справа результаты вместо раздела.
+    fn searching(&self) -> bool {
+        !self.query.trim().is_empty()
+    }
+
+    /// Текст поиска изменился: пересобрать правую часть (раздел или результаты).
+    fn apply_query(&mut self) {
+        self.query = String::from_utf16_lossy(&self.qbuf);
+        self.popup = None;
+        self.pop.snap(0.0);
+        self.recording_hotkey = None;
+        self.lay = if self.searching() { search(&self.query) } else { layout(self.section) };
+        self.scroll.snap(0.0);
+        self.hover = None;
+        self.pressed = None;
+        self.drag = None;
+        self.sb_drag = None;
+        self.sbar.snap(0.0);
+        self.sync(true);
+        self.sync_upd_timer();
+        self.need_frame = true;
+    }
+
+    fn clear_query(&mut self) {
+        if !self.qbuf.is_empty() {
+            self.qbuf.clear();
+            self.apply_query();
+        }
+    }
+
+    /// Символ из WM_CHAR в строку поиска.
+    fn query_char(&mut self, c: u16) {
+        match c {
+            8 => {
+                // Backspace: убрать символ, пару UTF-16 целиком
+                if let Some(last) = self.qbuf.pop() {
+                    if (0xDC00..0xE000).contains(&last) {
+                        self.qbuf.pop();
+                    }
+                }
+            }
+            0..=31 | 127 => return,
+            // пробел в начале не нужен
+            32 if self.qbuf.is_empty() => return,
+            _ => {
+                if self.qbuf.len() >= 64 {
+                    return;
+                }
+                self.qbuf.push(c);
+            }
+        }
+        // половинку пары не показываем, ждём вторую
+        if self.qbuf.last().is_some_and(|l| (0xD800..0xDC00).contains(l)) {
             return;
         }
+        self.apply_query();
+    }
+
+    /// Таймер статуса обновлений: нужен, пока на экране раздел «Обновления» или результаты поиска.
+    fn sync_upd_timer(&self) {
+        unsafe {
+            if self.section == SECTION_UPDATES || self.searching() {
+                SetTimer(Some(self.hwnd), T_UPD, 700, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), T_UPD);
+            }
+        }
+    }
+
+    fn set_search_focus(&mut self, on: bool) {
+        self.search_focus = on;
+        self.search_a.set(if on { 1.0 } else { 0.0 });
+        self.need_frame = true;
+    }
+
+    fn set_section(&mut self, i: usize) {
+        let i = i.min(N_SEC - 1);
+        let was_searching = !self.qbuf.is_empty();
+        if i == self.section && !was_searching {
+            return;
+        }
+        self.qbuf.clear();
+        self.query.clear();
         self.popup = None;
         self.pop.snap(0.0);
         self.section = i;
@@ -2046,6 +2294,7 @@ impl St {
         } else {
             self.sbar.snap(0.0);
         }
+        self.sync_upd_timer();
         self.need_frame = true;
     }
 
@@ -2105,7 +2354,7 @@ impl St {
     }
 
     fn springs(&self) -> impl Iterator<Item = &Spring> {
-        [&self.op, &self.sc, &self.side_y, &self.content_a, &self.lights, &self.scroll, &self.banner, &self.sbar, &self.pop, &self.pop_hl_y, &self.pop_hl_a]
+        [&self.op, &self.sc, &self.side_y, &self.search_a, &self.content_a, &self.lights, &self.scroll, &self.banner, &self.sbar, &self.pop, &self.pop_hl_y, &self.pop_hl_a]
             .into_iter()
             .chain(self.side_hover.iter())
             .chain(self.hov.iter())
@@ -2121,6 +2370,7 @@ impl St {
             &mut self.op,
             &mut self.sc,
             &mut self.side_y,
+            &mut self.search_a,
             &mut self.content_a,
             &mut self.lights,
             &mut self.scroll,
@@ -2166,7 +2416,7 @@ impl St {
         if !on_banner && self.sb_geom().is_some() && (SB_X0 - 1.0..PW).contains(&x) && (VIEW_TOP..PH - 6.0).contains(&y) {
             return Some(Hit::Scrollbar);
         }
-        hit_test(&self.lay, x, y, self.scroll.value, &self.bw(), banner, wheel)
+        hit_test_q(&self.lay, x, y, self.scroll.value, &self.bw(), banner, wheel, !self.query.is_empty())
     }
 
     fn row_of(&self, id: Id) -> Option<&Row> {
@@ -2279,6 +2529,9 @@ impl St {
 
     fn activate(&mut self, h: Hit, x: f32, post: &mut Post) {
         let recording = self.recording_hotkey.take();
+        if !matches!(h, Hit::Search | Hit::SearchClear) && self.search_focus {
+            self.set_search_focus(false);
+        }
         match h {
             Hit::Light(0) => self.close(After::Nothing, post),
             Hit::Light(1) => post.minimize = true,
@@ -2290,6 +2543,11 @@ impl St {
                 }
             }
             Hit::Side(i) => self.set_section(i),
+            Hit::Search => self.set_search_focus(true),
+            Hit::SearchClear => {
+                self.clear_query();
+                self.set_search_focus(true);
+            }
             Hit::Pop(Some(i)) => self.choose(i),
             Hit::Pop(None) | Hit::PopOut | Hit::Scrollbar => {}
             Hit::HotkeyReset(id) => {
@@ -2300,6 +2558,8 @@ impl St {
                 Id::Restart | Id::BannerRestart => self.close(After::Restart, post),
                 Id::Exit => self.close(After::Quit, post),
                 Id::OpenFolder => post.open_folder = true,
+                Id::UpdateCheckNow => post.check_updates = true,
+                Id::UpdateInstall => post.install_update = true,
                 Id::LockscreenPreview => post.preview_lockscreen = true,
                 Id::NotchMic | Id::NotchOut | Id::NotchLeave => {
                     if recording != Some(id) {
@@ -2496,7 +2756,8 @@ impl St {
 
         // заголовок раздела
         let ca = self.content_a.value.clamp(0.0, 1.0);
-        res.text(SECTIONS[self.section], &res.f.title, rect(CL, 10.0, CR - 120.0, 42.0), white(0.95 * ca));
+        let title = if self.searching() { "Результаты поиска" } else { SECTIONS[self.section] };
+        res.text(title, &res.f.title, rect(CL, 20.0, CR - 20.0, 68.0), white(0.96 * ca));
 
         // контент с прокруткой: слой с маской, чтобы строки мягко уходили под шапку
         unsafe {
@@ -2527,31 +2788,67 @@ impl St {
         let fill = if liquid { color(0.08, 0.08, 0.10, 0.40) } else { white(0.045) };
         res.fill_rr(side, 16.0, fill);
         res.rim_rr(side, 16.0, 0.75, lw);
-
-        // выбранный пункт: пилюля цвета акцента переезжает пружиной (у неактивного окна серая)
-        let y = self.side_y.value;
-        let pill = rect(16.0, y, SIDE_R - 8.0, y + SIDE_ITEM_H);
         let acc = self.accent();
-        let fill = if self.active { rgb((acc.0 * 0.82, acc.1 * 0.82, acc.2 * 0.82), 0.92) } else { white(0.10) };
-        res.fill_rr(pill, 9.0, fill);
-        res.sheen_rr(pill, 9.0, 0.35);
-        res.rim_rr(pill, 9.0, 0.6, lw);
+        self.draw_search(res, lw);
+
+        // выбранный пункт, как в Параметрах Windows 11: светлая плашка и полоска цвета акцента слева.
+        // Плашка переезжает пружиной; пока идёт поиск, ни один раздел не выбран.
+        if !self.searching() {
+            let y = self.side_y.value;
+            let pill = rect(16.0, y, SIDE_R - 8.0, y + SIDE_ITEM_H);
+            res.fill_rr(pill, 8.0, white(if self.active { 0.10 } else { 0.06 }));
+            res.rim_rr(pill, 8.0, 0.35, lw);
+            let bar = rect(pill.left + 3.0, y + (SIDE_ITEM_H - 16.0) / 2.0, pill.left + 6.0, y + (SIDE_ITEM_H + 16.0) / 2.0);
+            res.fill_rr(bar, 1.5, if self.active { rgb(lighten(acc, 0.10), 1.0) } else { white(0.35) });
+        }
         for (pos, &sec) in SIDEBAR.iter().enumerate() {
             let rc = side_item(pos);
             let h = self.side_hover[sec].value;
-            if sec != self.section && h > 0.003 {
-                res.fill_rr(rc, 9.0, white(0.05 * h));
+            let selected = sec == self.section && !self.searching();
+            if !selected && h > 0.003 {
+                res.fill_rr(rc, 8.0, white(0.06 * h));
             }
-            // цветной значок как в настройках macOS
             let cy = (rc.top + rc.bottom) / 2.0;
-            let badge = rect(rc.left + 8.0, cy - 10.0, rc.left + 28.0, cy + 10.0);
-            res.fill_rr(badge, 6.0, rgb(SECTION_TINT[sec], 1.0));
-            res.sheen_rr(badge, 6.0, 0.9);
-            res.glyph(SECTION_GLYPH[sec], &res.f.badge, badge, white(0.97));
-            let ta = if sec == self.section { 0.98 } else { 0.86 };
-            res.text(SECTIONS[sec], &res.f.text, rect(rc.left + 38.0, rc.top, rc.right - 6.0, rc.bottom), white(ta));
+            let gl = rect(rc.left + 12.0, cy - 12.0, rc.left + 36.0, cy + 12.0);
+            let gc = if selected { rgb(lighten(acc, 0.12), 1.0) } else { white(0.78) };
+            res.glyph(SECTION_GLYPH[sec], &res.f.badge, gl, gc);
+            let ta = if selected { 0.98 } else { 0.86 };
+            res.text(SECTIONS[sec], &res.f.text, rect(rc.left + 48.0, rc.top, rc.right - 6.0, rc.bottom), white(ta));
         }
         res.text(&format!("AquaShell {VERSION}"), &res.f.small, rect(24.0, PH - 40.0, SIDE_R - 8.0, PH - 20.0), white(0.40));
+    }
+
+    /// Строка поиска: плашка со значком лупы, подсказка или текст с кареткой, «×» для очистки.
+    fn draw_search(&self, res: &Res, lw: f32) {
+        let rc = search_rect();
+        let focus = self.search_a.value.clamp(0.0, 1.0);
+        let hov = matches!(self.hover, Some(Hit::Search) | Some(Hit::SearchClear));
+        res.fill_rr(rc, 8.0, white(0.07 + 0.03 * focus + if hov { 0.03 } else { 0.0 }));
+        res.rim_rr(rc, 8.0, 0.55, lw);
+        if focus > 0.01 {
+            // нижняя полоска акцента, как у текстовых полей Windows 11
+            let acc = lighten(self.accent(), 0.10);
+            res.fill_rr(rect(rc.left + 6.0, rc.bottom - 2.0, rc.right - 6.0, rc.bottom), 1.0, rgb(acc, focus));
+        }
+        let cy = (rc.top + rc.bottom) / 2.0;
+        res.glyph(0xE721, &res.f.icon, rect(rc.left + 8.0, cy - 10.0, rc.left + 30.0, cy + 10.0), white(0.60));
+        let tx = rc.left + 36.0;
+        let right = rc.right - if self.query.is_empty() { 10.0 } else { 32.0 };
+        if self.query.is_empty() {
+            res.text("Найти настройку", &res.f.text, rect(tx, rc.top, right, rc.bottom), white(0.45));
+            if self.search_focus {
+                res.line(tx, cy - 8.0, tx, cy + 8.0, white(0.85 * focus), 1.0);
+            }
+        } else {
+            res.text(&self.query, &res.f.text, rect(tx, rc.top, right, rc.bottom), white(0.95));
+            if self.search_focus {
+                let w = measure(&res.g.dwrite, &res.f.text, &self.query).min(right - tx - 1.0);
+                res.line(tx + w + 1.0, cy - 8.0, tx + w + 1.0, cy + 8.0, white(0.85 * focus), 1.0);
+            }
+            let clear = search_clear_rect();
+            let hc = self.hover == Some(Hit::SearchClear);
+            res.glyph(0xE711, &res.f.icon, rect(clear.left + 6.0, cy - 10.0, clear.right - 6.0, cy + 10.0), white(if hc { 0.95 } else { 0.60 }));
+        }
     }
 
     /// Светофор как в macOS: кружки 12 px с лёгким градиентом и тонким ободком; при наведении на группу
@@ -2608,16 +2905,21 @@ impl St {
         let card = if liquid { color(0.08, 0.08, 0.10, 0.40) } else { white(0.055) };
         for &(y0, y1) in &lay.groups {
             let rc = rect(CL, y0, CR, y1);
-            res.fill_rr(rc, 12.0, card);
-            res.rim_rr(rc, 12.0, 0.55, lw);
+            res.fill_rr(rc, CARD_R, card);
+            res.rim_rr(rc, CARD_R, 0.55, lw);
         }
         for &(y, t) in &lay.heads {
-            res.text(t, &res.f.small_b, rect(CL + 4.0, y, CR, y + 22.0), white(0.55));
+            res.text(t, &res.f.head, rect(CL + 4.0, y + 4.0, CR, y + HEAD_H - 4.0), white(0.80));
         }
         for &(y, t) in &lay.notes {
             res.text(t, &res.f.small, rect(CL + 4.0, y, CR, y + 16.0), white(0.50));
         }
+        if lay.rows.is_empty() && self.searching() {
+            res.text("Ничего не найдено", &res.f.head, rect(CL + 4.0, VIEW_TOP + 8.0, CR, VIEW_TOP + 44.0), white(0.80));
+            res.text("Попробуйте другое слово: название параметра или часть пояснения", &res.f.small, rect(CL + 4.0, VIEW_TOP + 44.0, CR, VIEW_TOP + 68.0), white(0.50));
+        }
         let bw = res.bw;
+        let tx = CL + PADX + ICON_W;
         // строки за пределами видимой области не рисуем
         let (vis0, vis1) = (self.scroll.value - 20.0, self.scroll.value + PH + 20.0);
         for row in &lay.rows {
@@ -2628,7 +2930,7 @@ impl St {
             // разделитель, если строка не последняя в карточке
             if !lay.groups.iter().any(|&(_, y1)| (y1 - bottom).abs() < 0.5) {
                 let yy = bottom - lw / 2.0;
-                res.line(CL + PADX, yy, CR, yy, white(0.075), lw);
+                res.line(CL + PADX, yy, CR - PADX, yy, white(0.075), lw);
             }
             let am = row.ctl.id().map(|id| 0.35 + 0.65 * self.en[id.idx()].value.clamp(0.0, 1.0)).unwrap_or(1.0);
             let crc = ctl_rect(row, &bw);
@@ -2637,6 +2939,7 @@ impl St {
                 _ => crc.left - 12.0,
             };
             let hotkey_text;
+            let status_text;
             let caption = match row.ctl {
                 Ctl::Accent(id) => Some(ACCENTS[self.vals.choice(id).min(ACCENTS.len() - 1)].1),
                 Ctl::Hotkey(id) if self.recording_hotkey == Some(id) => Some("Нажмите сочетание или Esc для отмены"),
@@ -2644,18 +2947,25 @@ impl St {
                     hotkey_text = self.vals.hotkey(id).map(|key| key.label());
                     hotkey_text.as_deref().or(row.caption)
                 }
+                Ctl::Button(Id::UpdateCheckNow, ..) => {
+                    status_text = crate::updater::status();
+                    Some(status_text.as_str())
+                }
                 _ => row.caption,
             };
+            // значок слева; у высокой строки с длинным пояснением он у первой строки текста
+            let icy = if row.h > ROW_CAP_H { row.y + ROW_CAP_H / 2.0 } else { row.y + row.h / 2.0 };
+            res.glyph(row.icon, &res.f.badge, rect(CL + PADX, icy - 12.0, CL + PADX + 24.0, icy + 12.0), white(0.72 * am));
             if let Some(cap) = caption {
-                res.text(row.label, &res.f.text, rect(CL + PADX, row.y + 9.0, label_r, row.y + 29.0), white(0.92 * am));
+                res.text(row.label, &res.f.text, rect(tx, row.y + 11.0, label_r, row.y + 34.0), white(0.92 * am));
                 let (font, end) = if matches!(row.ctl, Ctl::Toggle(Id::GlassWindowsVisible)) {
-                    (&res.f.caption_wrap, bottom - 7.0)
+                    (&res.f.caption_wrap, bottom - 8.0)
                 } else {
-                    (&res.f.small, row.y + 46.0)
+                    (&res.f.small, row.y + 57.0)
                 };
-                res.text(cap, font, rect(CL + PADX, row.y + 28.0, label_r, end), white(0.55 * am));
+                res.text(cap, font, rect(tx, row.y + 34.0, label_r, end), white(0.55 * am));
             } else {
-                res.text(row.label, &res.f.text, rect(CL + PADX, row.y, label_r, bottom), white(0.92 * am));
+                res.text(row.label, &res.f.text, rect(tx, row.y, label_r, bottom), white(0.92 * am));
             }
             match row.ctl {
                 Ctl::Toggle(id) => self.draw_toggle(res, crc, id, am, lw),
@@ -3126,6 +3436,17 @@ impl St {
             }
             WM_SYSKEYUP if self.recording_hotkey.is_some() => Some(LRESULT(0)),
             WM_SYSCHAR if self.recording_hotkey.is_some() || self.recorded_vk.is_some() => Some(LRESULT(0)),
+            WM_CHAR if self.recording_hotkey.is_some() || self.recorded_vk.is_some() => Some(LRESULT(0)),
+            WM_CHAR => {
+                // ввод в строку поиска (на меню не реагируем: сначала его закрывает Esc или щелчок)
+                if !self.closing && !self.popup_open() {
+                    if !self.search_focus {
+                        self.set_search_focus(true);
+                    }
+                    self.query_char(wp.0 as u16);
+                }
+                Some(LRESULT(0))
+            }
             WM_KEYDOWN => {
                 let vk = wp.0 as u16;
                 let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
@@ -3144,8 +3465,15 @@ impl St {
                     return Some(LRESULT(0));
                 }
                 let page = PH - VIEW_TOP - 60.0;
-                if vk == VK_ESCAPE.0 || (ctrl && vk == b'W' as u16) {
+                if vk == VK_ESCAPE.0 && !self.qbuf.is_empty() {
+                    // Esc сначала очищает поиск, окно закрывает только следующий
+                    self.clear_query();
+                } else if vk == VK_ESCAPE.0 || (ctrl && vk == b'W' as u16) {
                     self.close(After::Nothing, post);
+                } else if self.searching() && (vk == VK_UP.0 || vk == VK_DOWN.0) {
+                    // в результатах стрелки двигают список
+                    let t = self.scroll.target + if vk == VK_UP.0 { -56.0 } else { 56.0 };
+                    self.scroll_to(t, false);
                 } else if vk == VK_UP.0 || (ctrl && vk == VK_TAB.0 && unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0) {
                     let pos = side_pos(self.section);
                     self.set_section(SIDEBAR[(pos + N_SEC - 1) % N_SEC]);
@@ -3181,7 +3509,11 @@ impl St {
             }
             WM_SETCURSOR => {
                 if (lp.0 & 0xFFFF) as u32 == HTCLIENT {
-                    let id = if matches!(self.hover, Some(Hit::Ctl(Id::OpenFolder))) { IDC_HAND } else { IDC_ARROW };
+                    let id = match self.hover {
+                        Some(Hit::Ctl(Id::OpenFolder)) | Some(Hit::SearchClear) => IDC_HAND,
+                        Some(Hit::Search) => IDC_IBEAM,
+                        _ => IDC_ARROW,
+                    };
                     unsafe {
                         if let Ok(c) = LoadCursorW(None, id) {
                             let _ = SetCursor(Some(c));
@@ -3246,6 +3578,21 @@ impl St {
                 if wp.0 == T_DRAG {
                     self.backdrop_fresh = true;
                     self.frame(post);
+                } else if wp.0 == T_UPD {
+                    if self.section != SECTION_UPDATES && !self.searching() {
+                        unsafe {
+                            let _ = KillTimer(Some(self.hwnd), T_UPD);
+                        }
+                    } else {
+                        let st = crate::updater::status();
+                        if st != self.upd_status {
+                            self.upd_status = st;
+                            self.need_frame = true;
+                            if !self.minimized {
+                                self.frame(post);
+                            }
+                        }
+                    }
                 } else if wp.0 == T_SBAR {
                     unsafe {
                         let _ = KillTimer(Some(self.hwnd), T_SBAR);
@@ -3341,6 +3688,16 @@ fn register_class(hinst: HINSTANCE) -> bool {
     true
 }
 
+/// Масштаб окна: dpi монитора, но не больше, чем позволяет рабочая область (окно большое: 1032 x 732
+/// логических px с полем под тень, на экране 1366x768 или при крупном масштабе оно иначе не влезло бы).
+fn fit_scale(s: f32, work: RECT) -> f32 {
+    let (ww, wh) = ((work.right - work.left) as f32, (work.bottom - work.top) as f32);
+    if ww < 100.0 || wh < 100.0 {
+        return s;
+    }
+    s.min(ww / (PW + 2.0 * MARGIN)).min(wh / (PH + 2.0 * MARGIN)).max(0.5)
+}
+
 fn monitor_info(hmon: HMONITOR) -> (RECT, RECT, f32) {
     unsafe {
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -3349,10 +3706,10 @@ fn monitor_info(hmon: HMONITOR) -> (RECT, RECT, f32) {
         let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
         let s = (dx as f32 / 96.0).clamp(0.5, 4.0);
         if ok {
-            (mi.rcMonitor, mi.rcWork, s)
+            (mi.rcMonitor, mi.rcWork, fit_scale(s, mi.rcWork))
         } else {
             let r = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
-            (r, r, s)
+            (r, r, fit_scale(s, r))
         }
     }
 }
@@ -3365,7 +3722,8 @@ fn centered(work: RECT, w: i32, h: i32) -> (i32, i32) {
 }
 
 /// Открыть окно настроек (если уже открыто: вывести вперёд). section: SECTION_NOTCH, SECTION_DOCK,
-/// SECTION_MENUBAR, SECTION_APPEARANCE, SECTION_GENERAL (0 и 1 как раньше: чёлка и док).
+/// SECTION_MENUBAR, SECTION_CCENTER, SECTION_GLASS, SECTION_LOCK, SECTION_WALLPAPER, SECTION_LIGHTS,
+/// SECTION_UPDATES, SECTION_ABOUT (0 и 1 как раньше: чёлка и док).
 pub fn open(hinst: HINSTANCE, section: usize) {
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open_inner(hinst, section)));
     match r {
@@ -3653,6 +4011,12 @@ fn apply(hwnd: HWND, post: Post) {
         if post.preview_lockscreen {
             crate::lockscreen::preview();
         }
+        if post.check_updates {
+            crate::updater::check_now(true);
+        }
+        if post.install_update {
+            crate::updater::install_available();
+        }
         if post.minimize {
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
         }
@@ -3684,6 +4048,7 @@ fn apply(hwnd: HWND, post: Post) {
             let after = st.as_ref().map(|s| s.after).unwrap_or(After::Nothing);
             let _ = KillTimer(Some(hwnd), T_DRAG);
             let _ = KillTimer(Some(hwnd), T_SBAR);
+            let _ = KillTimer(Some(hwnd), T_UPD);
             if GetCapture() == hwnd {
                 let _ = ReleaseCapture();
             }
@@ -3802,7 +4167,9 @@ mod tests {
         // оформление
         assert_eq!(ACCENTS[v.choice(Accent)].0, "blue");
         assert_eq!(GLASS_MODES[v.choice(GlassMode)].val, "liquid");
-        assert!(!v.on(GlassWindowsVisible) && !v.on(TrafficLights));
+        assert!(!v.on(GlassWindowsVisible) && v.on(TrafficLights) && v.on(TrafficLightsAll), "светофоры по умолчанию включены");
+        assert!(v.on(WallpaperGuard) && v.on(UpdateCheck), "обои и проверка обновлений по умолчанию включены");
+        assert_eq!(spec(WallpaperGuard).key, "wallpaper_guard");
         assert!(v.on(Lockscreen) && v.on(LockSounds) && v.on(StartupSound));
         // подписи значений
         assert_eq!(v.slider_text(NotchVolumeMs), "1,8 с");
@@ -3817,7 +4184,7 @@ mod tests {
         keys.sort();
         keys.dedup();
         assert_eq!(keys.len(), n, "ключи повторяются");
-        assert_eq!(n, 59);
+        assert_eq!(n, 62);
     }
 
     #[test]
@@ -3895,7 +4262,8 @@ mod tests {
         for (id, key, val) in [
             (DockVisible, "dock_visible", "1"), (DockReserve, "dock_reserve", "0"), (Menubar, "menubar", "0"),
             (NotchClick, "notch_clickthrough", "0"), (DockLiquid, "dock_liquid", "0"),
-            (TrafficLights, "traffic_lights", "1"),
+            (TrafficLights, "traffic_lights", "0"), (TrafficLightsAll, "traffic_lights_all", "0"),
+            (WallpaperGuard, "wallpaper_guard", "0"), (UpdateCheck, "update_check", "0"),
         ] {
             let on = v2.on(id);
             v2.set_toggle(id, !on);
@@ -3905,7 +4273,7 @@ mod tests {
         v2.set_toggle(Autostart, true);
         persist(Autostart, &v2);
         // каждая запись в файл сообщила модулям (автозапуск живёт в реестре: без сообщения)
-        assert_eq!(notified() - n0, 20);
+        assert_eq!(notified() - n0, 22);
 
         // перечитываем файл: всё сохранилось
         let r = Values::load(&store_get, autostart_get_test());
@@ -4038,6 +4406,8 @@ mod tests {
         let (x, y) = center(ctl_rect(r, &bw));
         assert_eq!(hit_test(&lay, x, y, 0.0, &bw, None, false), Some(Hit::Ctl(Id::MagOn)));
         assert_eq!(hit_test(&lay, CL + 30.0, y, 0.0, &bw, None, false), Some(Hit::Ctl(Id::MagOn)));
+        assert_eq!(r.icon, SECTION_GLYPH[SECTION_DOCK], "у строки есть значок");
+        assert!(r.h >= 56.0 && r.h <= 96.0);
 
         // слайдер: дорожка с запасом по высоте, подпись мимо
         let r = row(Id::DockSize);
@@ -4089,8 +4459,14 @@ mod tests {
         assert!(!is_caption(400.0, HEADER + 2.0));
         assert_eq!(hit_test(&lay, LIGHT_X0, LIGHT_Y, 0.0, &bw, None, false), Some(Hit::Light(0)));
         assert_eq!(hit_test(&lay, LIGHT_X0 + 2.0 * LIGHT_GAP, LIGHT_Y, 0.0, &bw, None, false), Some(Hit::Light(2)));
-        let (x, y) = center(side_item(1));
+        let (x, y) = center(side_item(2));
         assert_eq!(hit_test(&lay, x, y, 0.0, &bw, None, false), Some(Hit::Side(SECTION_MENUBAR)));
+        let (x, y) = center(search_rect());
+        assert_eq!(hit_test(&lay, x, y, 0.0, &bw, None, false), Some(Hit::Search));
+        assert_eq!(hit_test_q(&lay, search_clear_rect().left + 4.0, y, 0.0, &bw, None, false, true), Some(Hit::SearchClear));
+        assert_eq!(hit_test_q(&lay, search_clear_rect().left + 4.0, y, 0.0, &bw, None, false, false), Some(Hit::Search));
+        assert!(search_rect().bottom < side_item(0).top);
+        assert!(SIDE_R >= 260.0 && SIDE_R <= 280.0 && ROW_H >= 56.0 && ROW_CAP_H <= 68.0);
         let (x, y) = center(side_item(side_pos(SECTION_DOCK)));
         assert_eq!(hit_test(&lay, x, y, 0.0, &bw, None, false), Some(Hit::Side(SECTION_DOCK)));
         assert!(side_item(N_SEC - 1).bottom < PH - 44.0, "сайдбар влезает над подписью версии");
@@ -4103,18 +4479,18 @@ mod tests {
         assert_eq!(hit_test(&lay, b.left + 20.0, y, 0.0, &bw, Some(b), false), None);
 
         // кружки акцента: девять ячеек, попадание в каждую
-        let lay3 = layout(SECTION_APPEARANCE);
+        let lay3 = layout(SECTION_GLASS);
         let r = lay3.rows.iter().find(|r| r.ctl == Ctl::Accent(Id::Accent)).expect("акцент");
         let rc = ctl_rect(r, &bw);
-        assert!(rc.left > CL + PADX + 100.0, "подпись «Цвет акцента» влезает слева от кружков");
+        assert!(rc.left > CL + PADX + ICON_W + 100.0, "подпись «Цвет акцента» влезает слева от кружков");
         for i in 0..ACCENTS.len() {
             let (cx, cy) = accent_center(rc, i);
             assert_eq!(hit_test(&lay3, cx, cy, 0.0, &bw, None, false), Some(Hit::Ctl(Id::Accent)));
             assert_eq!(seg_index(rc, cx, ACCENTS.len()), i);
         }
 
-        // раздел «Общее»: кнопки; «Строка меню»: три переключателя
-        let lay2 = layout(SECTION_GENERAL);
+        // раздел «Об AquaShell»: кнопки; «Строка меню»: три переключателя
+        let lay2 = layout(SECTION_ABOUT);
         let r = lay2.rows.iter().find(|r| r.ctl.id() == Some(Id::Exit)).expect("выход");
         let (x, y) = center(ctl_rect(r, &bw));
         assert_eq!(hit_test(&lay2, x, y, 0.0, &bw, None, false), Some(Hit::Ctl(Id::Exit)));
@@ -4124,8 +4500,65 @@ mod tests {
         for sec in 0..N_SEC {
             for r in &layout(sec).rows {
                 let rc = ctl_rect(r, &bw);
-                assert!(rc.left > CL + PADX + 90.0, "раздел {sec}: контрол «{}» слишком широкий", r.label);
+                assert!(rc.left > CL + PADX + ICON_W + 90.0, "раздел {sec}: контрол «{}» слишком широкий", r.label);
+                assert!(r.h >= ROW_H && r.icon != 0);
             }
+        }
+    }
+
+    #[test]
+    fn settings_new_sections_and_search() {
+        let bw = default_bw();
+        // порядок и номера: первые три как раньше
+        assert_eq!((SECTION_NOTCH, SECTION_DOCK, SECTION_MENUBAR), (0, 1, 2));
+        assert_eq!(SIDEBAR.len(), N_SEC);
+        for sec in 0..N_SEC {
+            assert!(SIDEBAR.contains(&sec));
+            assert!(!layout(sec).rows.is_empty(), "раздел {sec} пуст");
+        }
+        // обои и светофоры
+        let lw = layout(SECTION_WALLPAPER);
+        let r = lw.rows.iter().find(|r| r.ctl == Ctl::Toggle(Id::WallpaperGuard)).expect("обои");
+        assert_eq!(r.label, "Хранить мои обои");
+        let ll = layout(SECTION_LIGHTS);
+        assert!(ll.rows.iter().any(|r| r.ctl == Ctl::Toggle(Id::TrafficLights)));
+        assert!(ll.rows.iter().any(|r| r.ctl == Ctl::Toggle(Id::TrafficLightsAll)));
+        let lu = layout(SECTION_UPDATES);
+        assert!(lu.rows.iter().any(|r| r.ctl.id() == Some(Id::UpdateCheckNow)) && lu.rows.iter().any(|r| r.ctl.id() == Some(Id::UpdateInstall)));
+        // каждый контрол есть ровно в одном разделе, кроме служебных
+        for id in ALL {
+            if matches!(id, Id::BannerRestart) {
+                continue;
+            }
+            let n: usize = (0..N_SEC).map(|s| layout(s).rows.iter().filter(|r| r.ctl.id() == Some(id)).count()).sum();
+            assert_eq!(n, 1, "{id:?} в {n} разделах");
+        }
+        // поиск: по названию, по пояснению, с именем раздела; пустой запрос и мусор
+        let res = search("обои");
+        assert!(res.rows.iter().any(|r| r.ctl == Ctl::Toggle(Id::WallpaperGuard)));
+        assert_eq!(res.rows.first().map(|r| r.label), Some("Хранить мои обои"));
+        assert!(res.heads.iter().any(|&(_, t)| t == "Обои"));
+        let res = search("  ОБОИ ");
+        assert!(res.rows.iter().any(|r| r.ctl == Ctl::Toggle(Id::WallpaperGuard)), "регистр и пробелы не важны");
+        assert!(search("светофор").rows.len() >= 2);
+        assert!(search("яяяяя").rows.is_empty());
+        assert!(search("   ").rows.is_empty());
+        // результаты ложатся в карточки без наложений, попадание работает как в разделе
+        let res = search("размер");
+        assert!(res.rows.len() >= 2);
+        for w in res.rows.windows(2) {
+            assert!(w[1].y >= w[0].y + w[0].h - 0.01);
+        }
+        for r in &res.rows {
+            assert!(res.groups.iter().any(|&(a, b)| r.y >= a - 0.01 && r.y + r.h <= b + 0.01), "строка вне карточки: {}", r.label);
+        }
+        let r = &res.rows[0];
+        let rc = ctl_rect(r, &bw);
+        let (x, y) = ((rc.left + rc.right) / 2.0, (rc.top + rc.bottom) / 2.0);
+        assert_eq!(hit_test(&res, x, y, 0.0, &bw, None, false), r.ctl.id().map(Hit::Ctl));
+        // шаг по подписям: у каждого раздела свои
+        for sec in 0..N_SEC {
+            assert!(!SECTIONS[sec].is_empty() && SECTION_GLYPH[sec] != 0);
         }
     }
 
@@ -4398,7 +4831,7 @@ mod tests {
             st.vals.set_choice(Id::DockHideMode, 0);
 
             // Оформление: фиолетовый акцент красит выделение
-            goto(&mut st, SECTION_APPEARANCE);
+            goto(&mut st, SECTION_GLASS);
             st.vals.set_choice(Id::Accent, 2);
             st.sync(true);
             settle(&mut st);
@@ -4406,8 +4839,29 @@ mod tests {
             st.vals.set_choice(Id::Accent, ACCENT_DEFAULT);
             st.sync(true);
 
-            // Общее: неактивное окно (светофор серый, выделение серое)
-            goto(&mut st, SECTION_GENERAL);
+            // Обои, светофоры, обновления
+            goto(&mut st, SECTION_WALLPAPER);
+            shot(&st, "settings_wallpaper.png");
+            goto(&mut st, SECTION_LIGHTS);
+            shot(&st, "settings_lights.png");
+            goto(&mut st, SECTION_UPDATES);
+            shot(&st, "settings_updates.png");
+
+            // Поиск: «обои», поле в фокусе
+            st.set_search_focus(true);
+            for c in "обои".encode_utf16() {
+                st.query_char(c);
+            }
+            settle(&mut st);
+            shot(&st, "settings_search.png");
+            st.query_char(27);
+            for _ in 0..4 {
+                st.query_char(8);
+            }
+            st.set_search_focus(false);
+
+            // Об AquaShell: неактивное окно (светофор серый, выделение серое)
+            goto(&mut st, SECTION_ABOUT);
             st.active = false;
             shot(&st, "settings_general_inactive.png");
             drop(st);
@@ -4416,7 +4870,7 @@ mod tests {
             // Светофор крупно (x4): обычный, наведение, нажатый красный, неактивное окно
             let s4 = 4.0;
             let hwnd = hidden_window(hinst, s4, work);
-            let mut st = St::new(hwnd, s4, hmon, mon, SECTION_GENERAL, Bg::Wallpaper, false, &mut t).expect("состояние x4");
+            let mut st = St::new(hwnd, s4, hmon, mon, SECTION_ABOUT, Bg::Wallpaper, false, &mut t).expect("состояние x4");
             settle(&mut st);
             let (x0, y0) = (((MARGIN + 10.0) * s4) as u32, ((MARGIN + 12.0) * s4) as u32);
             let (cw_c, ch_c) = ((64.0 * s4) as u32, (28.0 * s4) as u32);

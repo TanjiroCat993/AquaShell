@@ -1,6 +1,6 @@
 [package]
 name = "aqua_shell"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 description = "AquaShell: Dynamic Island и (позже) док, строка меню и Launchpad в стиле macOS для Windows"
 
