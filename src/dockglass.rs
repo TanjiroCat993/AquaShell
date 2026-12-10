@@ -36,6 +36,15 @@ const SRC: &str = include_str!("dock.hlsl");
 /// Backdrop шлёт это окну notify, когда пришёл новый кадр фона.
 pub const WM_APP_BACKDROP: u32 = 0x8000 + 21;
 
+/// Пока true, стекло не берёт новые кадры захвата и держит последний: на время снимка экрана
+/// (shotguard.rs) окна стекла видны захвату, и свежий кадр содержал бы само стекло.
+static FREEZE_BACKDROP: AtomicBool = AtomicBool::new(false);
+
+/// Заморозить (true) или вернуть (false) обновление подложки стекла. Вызывает shotguard.
+pub fn freeze_backdrop(on: bool) {
+    FREEZE_BACKDROP.store(on, Ordering::Release);
+}
+
 /// Параметры кадра (координаты в пикселях окна, начало в левом верхнем углу).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -797,6 +806,16 @@ impl Backdrop {
 
     fn pull_after(&mut self, g: &Gfx, glass: &DockGlass, win_x: i32, win_y: i32, after: Option<i64>) -> bool {
         self.pending.store(false, Ordering::Release);
+        if FREEZE_BACKDROP.load(Ordering::Acquire) {
+            // подложка заморожена: кадры забираем и выбрасываем, чтобы пул не переполнился
+            if let Some(old) = self.held.take() {
+                let _ = old.Close();
+            }
+            while let Ok(f) = self.pool.TryGetNextFrame() {
+                let _ = f.Close();
+            }
+            return false;
+        }
         // оставляем только самый свежий кадр
         while let Ok(f) = self.pool.TryGetNextFrame() {
             if let Some(old) = self.held.replace(f) {

@@ -69,6 +69,224 @@ const HOLD_S: f32 = 5.0;
 const RADIUS: f32 = 16.0;
 const ICON: f32 = 36.0;
 
+// ---------------- баннеры Windows: ShowBanner=0 в реестре ----------------
+
+/// Подключи HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\<AUMID>:
+/// DWORD ShowBanner=0 прячет системный баннер, уведомление остаётся в центре уведомлений
+/// (UserNotificationListener читает именно центр, поэтому слушатель его по-прежнему получает).
+mod banners {
+    use std::collections::{BTreeMap, HashSet};
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::*;
+
+    const SETTINGS: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings";
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn backup_path() -> Option<std::path::PathBuf> {
+        let base = std::env::var_os("LOCALAPPDATA")?;
+        Some(std::path::PathBuf::from(base).join("AquaShell").join("banners_backup.txt"))
+    }
+
+    /// Строка файла: имя ключа, табуляция, прежнее значение или «-» (значения не было).
+    fn load_backup() -> BTreeMap<String, Option<u32>> {
+        let mut m = BTreeMap::new();
+        if let Some(t) = backup_path().and_then(|p| std::fs::read_to_string(p).ok()) {
+            for l in t.lines() {
+                if l.starts_with('#') {
+                    continue;
+                }
+                if let Some((k, v)) = l.rsplit_once('\t') {
+                    if !k.is_empty() {
+                        m.insert(k.to_string(), v.trim().parse::<u32>().ok());
+                    }
+                }
+            }
+        }
+        m
+    }
+
+    fn save_backup(m: &BTreeMap<String, Option<u32>>) {
+        let Some(p) = backup_path() else { return };
+        if m.is_empty() {
+            let _ = std::fs::remove_file(&p);
+            return;
+        }
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let mut t = String::from("# Прежние значения ShowBanner (имя ключа, табуляция, число или минус, если значения не было)\n");
+        for (k, v) in m {
+            t.push_str(&format!("{}\t{}\n", k, v.map(|n| n.to_string()).unwrap_or_else(|| "-".into())));
+        }
+        if let Err(e) = std::fs::write(&p, t) {
+            crate::log(&format!("баннеры Windows: не удалось записать резервную копию: {e}"));
+        }
+    }
+
+    /// Ключи AquaShell (если у него есть AUMID) не трогаем.
+    fn own(name: &str) -> bool {
+        name.to_lowercase().contains("aquashell")
+    }
+
+    unsafe fn open(sub: &str, access: REG_SAM_FLAGS) -> Option<HKEY> {
+        let path = wide(&if sub.is_empty() { SETTINGS.to_string() } else { format!("{}\\{}", SETTINGS, sub) });
+        let mut hk = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(path.as_ptr()), None, access, &mut hk).is_err() {
+            return None;
+        }
+        Some(hk)
+    }
+
+    unsafe fn read(hk: HKEY) -> Option<u32> {
+        let name = wide("ShowBanner");
+        let mut v = 0u32;
+        let mut cb = 4u32;
+        if RegGetValueW(hk, PCWSTR::null(), PCWSTR(name.as_ptr()), RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as *mut c_void), Some(&mut cb)).is_err() {
+            return None;
+        }
+        Some(v)
+    }
+
+    unsafe fn write(hk: HKEY, v: Option<u32>) -> bool {
+        let name = wide("ShowBanner");
+        match v {
+            Some(n) => RegSetValueExW(hk, PCWSTR(name.as_ptr()), None, REG_DWORD, Some(&n.to_le_bytes())).is_ok(),
+            None => {
+                let r = RegDeleteValueW(hk, PCWSTR(name.as_ptr()));
+                r.is_ok() || r == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND
+            }
+        }
+    }
+
+    fn list_keys() -> Vec<String> {
+        let mut out = Vec::new();
+        unsafe {
+            let Some(hk) = open("", KEY_READ) else { return out };
+            let mut i = 0u32;
+            loop {
+                let mut buf = [0u16; 512];
+                let mut n = buf.len() as u32;
+                if RegEnumKeyExW(hk, i, Some(windows::core::PWSTR(buf.as_mut_ptr())), &mut n, None, None, None, None).is_err() {
+                    break;
+                }
+                i += 1;
+                out.push(String::from_utf16_lossy(&buf[..n as usize]));
+            }
+            let _ = RegCloseKey(hk);
+        }
+        out
+    }
+
+    /// Ставит ShowBanner=0 для ключа, запомнив прежнее значение. create: создать ключ, если его нет.
+    fn hide_one(name: &str, create: bool, backup: &mut BTreeMap<String, Option<u32>>) -> bool {
+        if own(name) || backup.contains_key(name) {
+            return false;
+        }
+        unsafe {
+            let (hk, existed) = match open(name, KEY_READ | KEY_SET_VALUE) {
+                Some(h) => (h, true),
+                None if create && !name.contains('\\') && !name.is_empty() => {
+                    let path = wide(&format!("{}\\{}", SETTINGS, name));
+                    let mut h = HKEY::default();
+                    if RegCreateKeyExW(HKEY_CURRENT_USER, PCWSTR(path.as_ptr()), None, PCWSTR::null(), REG_OPTION_NON_VOLATILE, KEY_READ | KEY_SET_VALUE, None, &mut h, None).is_err() {
+                        return false;
+                    }
+                    (h, false)
+                }
+                None => return false,
+            };
+            let prev = if existed { read(hk) } else { None };
+            let mut changed = false;
+            if prev != Some(0) && write(hk, Some(0)) {
+                backup.insert(name.to_string(), prev);
+                changed = true;
+            }
+            let _ = RegCloseKey(hk);
+            changed
+        }
+    }
+
+    /// При старте: все существующие подключи.
+    pub fn hide_all() {
+        let _g = LOCK.lock();
+        let mut backup = load_backup();
+        let mut n = 0;
+        for k in list_keys() {
+            if hide_one(&k, false, &mut backup) {
+                n += 1;
+            }
+        }
+        save_backup(&backup);
+        crate::log(&format!("баннеры Windows: скрыто для {n} приложений (ShowBanner=0)"));
+    }
+
+    /// Приложение, у которого ключа ещё нет (или он без ShowBanner).
+    pub fn hide_new(aumid: &str, known: &mut HashSet<String>) {
+        if aumid.is_empty() || !known.insert(aumid.to_string()) {
+            return;
+        }
+        let _g = LOCK.lock();
+        let mut backup = load_backup();
+        if hide_one(aumid, true, &mut backup) {
+            save_backup(&backup);
+            crate::log(&format!("баннеры Windows: скрыт баннер для {aumid}"));
+        }
+    }
+
+    /// Вернуть прежние значения из резервной копии.
+    pub fn restore() {
+        let _g = LOCK.lock();
+        let backup = load_backup();
+        let mut left = BTreeMap::new();
+        let mut n = 0;
+        for (k, prev) in backup {
+            unsafe {
+                if let Some(hk) = open(&k, KEY_READ | KEY_SET_VALUE) {
+                    if write(hk, prev) {
+                        n += 1;
+                    } else {
+                        left.insert(k, prev);
+                    }
+                    let _ = RegCloseKey(hk);
+                }
+            }
+        }
+        save_backup(&left);
+        crate::log(&format!("баннеры Windows: возвращено прежнее состояние для {n} приложений"));
+    }
+}
+
+static HIDE_TOASTS: AtomicBool = AtomicBool::new(false);
+
+fn setting_hide_toasts() -> bool {
+    crate::setting("hide_windows_toasts").as_deref() != Some("0")
+}
+
+/// Применить или откатить в отдельном потоке (реестр и диск не на главном потоке).
+fn sync_banners(on: bool) {
+    let prev = HIDE_TOASTS.swap(on, Ordering::AcqRel);
+    if prev == on && !on {
+        return;
+    }
+    if prev == on {
+        // повторный вызов при смене других настроек: ключи уже обработаны
+        return;
+    }
+    let _ = std::thread::Builder::new().name("notify-banners".into()).spawn(move || {
+        if on {
+            banners::hide_all();
+        } else {
+            banners::restore();
+        }
+    });
+}
+
 // ---------------- слушатель уведомлений (свой поток) ----------------
 
 struct Incoming {
@@ -141,6 +359,7 @@ fn listen() -> Result<()> {
     let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut baseline = false;
     let mut fails = 0;
+    let mut known_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     while !STOP.load(Ordering::Acquire) {
         if !ENABLED.load(Ordering::Acquire) {
             seen.clear();
@@ -158,6 +377,9 @@ fn listen() -> Result<()> {
                     now.insert(id);
                     if baseline && !seen.contains(&id) {
                         if let Some(inc) = read_notification(&n) {
+                            if HIDE_TOASTS.load(Ordering::Acquire) {
+                                banners::hide_new(&inc.aumid, &mut known_keys);
+                            }
                             fresh.push(inc);
                         }
                     }
@@ -692,11 +914,13 @@ fn kill_window() {
 pub fn start(_hinst: HINSTANCE) {
     MAIN_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
     ENABLED.store(setting_enabled(), Ordering::Release);
+    sync_banners(setting_hide_toasts());
     spawn_listener();
 }
 
 pub fn reload_settings() {
     reload_dialog_glass();
+    sync_banners(setting_hide_toasts());
     let on = setting_enabled();
     ENABLED.store(on, Ordering::Release);
     if !on {
@@ -905,6 +1129,12 @@ struct DialogRequest {
     title: String,
     message: String,
     confirm: bool,
+    /// подписи кнопок (отказ, согласие); пусто: «Позже» и «Обновить»
+    labels: Option<(String, String)>,
+    /// своя картинка вместо значка AquaShell (PNG, ICO, путь к программе)
+    icon: Option<String>,
+    /// жёлтый значок «осторожно» в углу картинки, кнопка согласия красная
+    warning: bool,
     reply: Sender<bool>,
 }
 
@@ -932,6 +1162,38 @@ pub(crate) fn update_dialog(title: &str, message: &str, confirm: bool) -> bool {
             title: title.into(),
             message: message.into(),
             confirm,
+            labels: None,
+            icon: None,
+            warning: false,
+            reply,
+        });
+    }
+    wake_main();
+    answer.recv().unwrap_or(false)
+}
+
+/// Вопрос в стиле macOS со своей картинкой и подписями кнопок. Вызывать только из фонового потока:
+/// ждёт ответа, пока главный поток рисует окно. true: нажата кнопка согласия.
+pub(crate) fn ask_dialog(title: &str, message: &str, cancel: &str, ok: &str, icon: Option<String>, warning: bool) -> bool {
+    let main = MAIN_THREAD.load(Ordering::Acquire);
+    if main == 0 || main == unsafe { GetCurrentThreadId() } {
+        return false;
+    }
+    let (reply, answer) = mpsc::channel();
+    {
+        let Ok(mut pending) = DIALOG_REQUEST.lock() else {
+            return false;
+        };
+        if STOP.load(Ordering::Acquire) || pending.is_some() {
+            return false;
+        }
+        *pending = Some(DialogRequest {
+            title: title.into(),
+            message: message.into(),
+            confirm: true,
+            labels: Some((cancel.into(), ok.into())),
+            icon,
+            warning,
             reply,
         });
     }
@@ -1025,7 +1287,8 @@ impl UpdateDialog {
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
         let icon_size = (DIALOG_ICON * s).ceil() as u32;
-        let icon = std::env::current_exe().ok()
+        let own = request.icon.as_deref().and_then(|spec| crate::icons::from_spec(spec, icon_size)).and_then(|icon| make_bitmap(&g, &icon));
+        let icon = own.or_else(|| std::env::current_exe().ok()
             .and_then(|exe| {
                 let path = exe.to_string_lossy();
                 if crate::icons::resource_count(&path) == 0 {
@@ -1033,7 +1296,7 @@ impl UpdateDialog {
                 }
                 crate::icons::from_resource(&path, 0, icon_size)
             })
-            .and_then(|icon| make_bitmap(&g, &icon));
+            .and_then(|icon| make_bitmap(&g, &icon)));
         let (brush, effect) = unsafe {
             let brush = g.d2d.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 1.0), None)?;
             let effect = g.dcomp.CreateEffectGroup()?;
@@ -1088,8 +1351,8 @@ impl UpdateDialog {
         let center = (left + right) / 2.0;
         let (left, right, label) = match (self.request.confirm, i) {
             (false, _) => (left, right, "ОК"),
-            (true, 0) => (left, center - 4.0, "Позже"),
-            (true, _) => (center + 4.0, right, "Обновить"),
+            (true, 0) => (left, center - 4.0, self.request.labels.as_ref().map_or("Позже", |l| l.0.as_str())),
+            (true, _) => (center + 4.0, right, self.request.labels.as_ref().map_or("Обновить", |l| l.1.as_str())),
         };
         let y = self.layout.button_y;
         (rect(left, y, right, y + BUTTON_H), label)
@@ -1168,12 +1431,82 @@ impl UpdateDialog {
         Ok(None)
     }
 
+    /// Жёлтый треугольник «осторожно» как в macOS: левый верхний угол описывающего квадрата (x, y), ширина 36 (в 1,4 раза больше прежних 26).
+    fn draw_warning(&self, x: f32, y: f32) {
+        let d = &self.g.d2d;
+        let k = 1.4f32;
+        let (w, h, r) = (26.0f32 * k, 23.0f32 * k, 3.6f32 * k);
+        let verts = [(x + w / 2.0, y), (x + w, y + h), (x, y + h)];
+        let mut pts: Vec<Vector2> = Vec::new();
+        for i in 0..3 {
+            let (px, py) = verts[(i + 2) % 3];
+            let (cx, cy) = verts[i];
+            let (nx, ny) = verts[(i + 1) % 3];
+            let towards = |ax: f32, ay: f32| {
+                let (dx, dy) = (ax - cx, ay - cy);
+                let len = (dx * dx + dy * dy).sqrt();
+                (cx + dx / len * r * 1.6, cy + dy / len * r * 1.6)
+            };
+            let (sx, sy) = towards(px, py);
+            let (ex, ey) = towards(nx, ny);
+            // скругление угла: квадратичная кривая через вершину, 8 отрезков
+            for k in 0..=8 {
+                let t = k as f32 / 8.0;
+                let u = 1.0 - t;
+                pts.push(Vector2 {
+                    x: u * u * sx + 2.0 * u * t * cx + t * t * ex,
+                    y: u * u * sy + 2.0 * u * t * cy + t * t * ey,
+                });
+            }
+        }
+        unsafe {
+            let Ok(geo) = self.g.d2d_factory.CreatePathGeometry() else { return };
+            let Ok(sink) = geo.Open() else { return };
+            sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLines(&pts[1..]);
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_err() {
+                return;
+            }
+            d.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: color(1.0, 0.82, 0.12, 1.0) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: color(1.0, 0.72, 0.0, 1.0) },
+            ];
+            let fill = d.CreateGradientStopCollection(
+                &stops, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SRGB, D2D1_BUFFER_PRECISION_8BPC_UNORM,
+                D2D1_EXTEND_MODE_CLAMP, D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT,
+            ).ok().and_then(|coll| {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2 { x: 0.0, y },
+                    endPoint: Vector2 { x: 0.0, y: y + h },
+                };
+                d.CreateLinearGradientBrush(&props, None, &coll).ok()
+            });
+            match &fill {
+                Some(b) => d.FillGeometry(&geo, b, None),
+                None => d.FillGeometry(&geo, self.brush(color(1.0, 0.80, 0.0, 1.0)), None),
+            }
+            // тонкая тёмная обводка
+            d.DrawGeometry(&geo, self.brush(color(0.55, 0.38, 0.0, 0.85)), 1.1, None);
+            // знак «!»: палочка и точка
+            let ink = color(0.13, 0.10, 0.02, 1.0);
+            let cx = x + w / 2.0;
+            let bar = rect(cx - 2.2, y + 11.0, cx + 2.2, y + 21.6);
+            d.FillRoundedRectangle(&rounded(bar, 2.0), self.brush(ink));
+            d.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { x: cx, y: y + 25.6 }, radiusX: 2.5, radiusY: 2.5 }, self.brush(ink));
+        }
+    }
+
     fn draw_icon(&self, x: f32, y: f32) {
         let d = &self.g.d2d;
         let bounds = rect(x, y, x + DIALOG_ICON, y + DIALOG_ICON);
         unsafe {
             if let Some(icon) = &self.icon {
                 d.DrawBitmap(icon, Some(&bounds), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+                if self.request.warning {
+                    self.draw_warning(x + DIALOG_ICON - 30.8, y + DIALOG_ICON - 30.8);
+                }
                 return;
             }
             d.FillRoundedRectangle(&rounded(bounds, 14.0), self.brush(color(0.11, 0.42, 0.80, 1.0)));
@@ -1182,6 +1515,9 @@ impl UpdateDialog {
             d.DrawLine(point(16.0, 45.0), point(30.0, 15.0), ink, 3.5, None);
             d.DrawLine(point(30.0, 15.0), point(44.0, 45.0), ink, 3.5, None);
             d.DrawLine(point(22.0, 34.0), point(38.0, 34.0), ink, 3.0, None);
+            if self.request.warning {
+                self.draw_warning(x + DIALOG_ICON - 30.8, y + DIALOG_ICON - 30.8);
+            }
         }
     }
 
@@ -1223,7 +1559,12 @@ impl UpdateDialog {
                 if self.request.confirm && i == 0 {
                     d.FillRoundedRectangle(&shape, self.brush(color(1.0, 1.0, 1.0, 0.15 + 0.08 * light + focus)));
                 } else {
-                    d.FillRoundedRectangle(&shape, self.brush(color(0.05, 0.37 + 0.08 * light + focus, 0.88 + 0.09 * light, 1.0)));
+                    if self.request.warning {
+                        // опасное действие: красная кнопка
+                        d.FillRoundedRectangle(&shape, self.brush(color(0.90 + 0.05 * light, 0.20 + 0.07 * light + focus, 0.19 + 0.06 * light + focus, 1.0)));
+                    } else {
+                        d.FillRoundedRectangle(&shape, self.brush(color(0.05, 0.37 + 0.08 * light + focus, 0.88 + 0.09 * light, 1.0)));
+                    }
                 }
                 let label: Vec<u16> = label.encode_utf16().collect();
                 d.DrawText(&label, &self.button_format, &r, self.brush(color(1.0, 1.0, 1.0, 1.0)),

@@ -71,6 +71,8 @@ const G_VOL1: char = '\u{E993}';
 const G_VOL2: char = '\u{E994}';
 const G_VOL3: char = '\u{E995}';
 const G_MORE: char = '\u{E712}';
+const G_CHEV_UP: char = '\u{E70E}';
+const G_CHEV_DOWN: char = '\u{E70D}';
 
 // ---------------------------------------------------------------- состояние
 
@@ -82,6 +84,8 @@ enum Kind {
     Menu(usize),
     /// «ещё»: не поместившиеся пункты
     More,
+    /// шеврон значков трея слева от раскладки
+    Tray,
     Lang,
     Volume,
     Control,
@@ -91,7 +95,7 @@ enum Kind {
 impl Kind {
     /// открывает наше меню (а не панель центра управления)
     fn is_menu(self) -> bool {
-        matches!(self, Kind::Logo | Kind::App | Kind::Menu(_) | Kind::More | Kind::Lang)
+        matches!(self, Kind::Logo | Kind::App | Kind::Menu(_) | Kind::More | Kind::Tray | Kind::Lang)
     }
 }
 
@@ -170,6 +174,8 @@ enum Action {
     /// открыть пункт меню программы (из «ещё»)
     Top(usize),
     Layout(isize),
+    /// значок трея (индекс в Bars::tray_icons)
+    Tray(usize),
     /// действие программы без родного меню (индекс в AppState::actions, appactions.rs)
     App(usize),
 }
@@ -306,6 +312,8 @@ struct Bars {
     audio: Option<crate::audio::Audio>,
     uia: Option<Uia>,
     open: Option<Open>,
+    /// значки трея, показанные в открытом меню шеврона
+    tray_icons: Vec<crate::tray::TrayIcon>,
     /// Пункт, закрытый тем же сообщением мыши, и время этого сообщения.
     popup_click: Option<(usize, Kind, i32)>,
     taskbar_created: u32,
@@ -1238,7 +1246,7 @@ impl MB {
     fn add(&mut self, text: &str, act: Action, checked: bool, danger: bool, disabled: bool, hint: &str, submenu: bool) {
         let id = self.items.len() as u32 + 1;
         self.items.push(MenuItem { id, text: text.into(), glyph: None, checked, danger, separator: false });
-        self.extras.push(menu::Extra { disabled, submenu, hint: hint.into() });
+        self.extras.push(menu::Extra { disabled, submenu, hint: hint.into(), image: None });
         self.actions.push(act);
     }
     fn item(&mut self, text: &str, act: Action) {
@@ -1353,7 +1361,7 @@ pub fn start(hinst: HINSTANCE) {
     let uia = Uia::start(notify);
     let tc = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     TASKBAR_MSG.with(|c| c.set(tc));
-    let mut all = Bars { bars, sh, hook, move_hooks, audio: Some(audio), uia, open: None, popup_click: None, taskbar_created: tc };
+    let mut all = Bars { bars, sh, hook, move_hooks, audio: Some(audio), uia, open: None, tray_icons: Vec::new(), popup_click: None, taskbar_created: tc };
     all.update_fullscreen();
     all.on_foreground();
     all.update_lang();
@@ -1993,6 +2001,26 @@ impl Bars {
         m
     }
 
+    /// Меню значков трея: картинка и имя программы, без повторов по (owner, uid).
+    fn tray_menu(&mut self) -> MB {
+        let mut seen = std::collections::HashSet::new();
+        let icons: Vec<crate::tray::TrayIcon> = crate::tray::icons().into_iter().filter(|i| seen.insert((i.owner, i.uid))).take(60).collect();
+        let mut m = MB::default();
+        for (n, ic) in icons.iter().enumerate() {
+            let name = if ic.name.is_empty() { "Значок" } else { ic.name.as_str() };
+            m.item(name, Action::Tray(n));
+            if let Some(e) = m.extras.last_mut() {
+                e.image = crate::tray::image(ic).map(std::sync::Arc::new);
+            }
+        }
+        if m.items.is_empty() {
+            m.add("Значков нет", Action::None, false, false, true, "", false);
+        }
+        crate::log(&format!("трей: меню в строке меню, значков {}", icons.len()));
+        self.tray_icons = icons;
+        m
+    }
+
     fn lang_menu(&self) -> MB {
         let mut m = MB::default();
         for h in layouts() {
@@ -2076,6 +2104,10 @@ impl Bars {
                 let mb = self.app_menu(bar);
                 self.show_mb(bar, kind, mb, Vec::new(), None);
             }
+            Kind::Tray => {
+                let mb = self.tray_menu();
+                self.show_mb(bar, kind, mb, Vec::new(), None);
+            }
             Kind::Lang => {
                 let mb = self.lang_menu();
                 self.show_mb(bar, kind, mb, Vec::new(), None);
@@ -2132,7 +2164,7 @@ impl Bars {
     }
 
     /// Выбор пункта нашего меню (id = индекс + 1) или его закрытие (id = 0).
-    fn on_menu(&mut self, id: usize) {
+    fn on_menu(&mut self, id: usize, right: bool) {
         if id == 0 {
             if !menu::is_open() && self.open.as_ref().map(|o| !o.ccenter).unwrap_or(false) {
                 self.close_open();
@@ -2184,6 +2216,11 @@ impl Bars {
                 if let (Some(h), Some(a)) = (app, self.bars.get(open.bar).and_then(|b| b.app.actions.get(i))) {
                     crate::log(&format!("строка меню: действие «{}» для {}", a.label, self.bars[open.bar].app.exe));
                     appactions::run(h.0 as isize, a);
+                }
+            }
+            Action::Tray(n) => {
+                if let Some(ic) = self.tray_icons.get(n).cloned() {
+                    crate::tray::click(&ic, if right { crate::tray::Click::Right } else { crate::tray::Click::Left });
                 }
             }
             Action::Layout(hkl) => {
@@ -2499,7 +2536,7 @@ impl Bars {
             }
             WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
             WM_APP_MENU => {
-                self.on_menu(wp.0);
+                self.on_menu(wp.0, lp.0 == 1);
                 Some(LRESULT(0))
             }
             WM_APP_FG => {
@@ -2923,6 +2960,7 @@ impl Bar {
             let lw = (self.measure(&sh.lang, &self.fonts.lang) + 8.0 * s).max(18.0 * s) + 14.0 * s;
             push_r(Kind::Lang, lw, &mut x);
         }
+        push_r(Kind::Tray, 32.0 * s, &mut x);
         let left_limit = if has_island { cx - self.island_half_gap } else { x - pad };
         let mut slots = Vec::new();
         // слева
@@ -3134,6 +3172,10 @@ impl Bar {
                     }
                     Kind::More => self.draw_text(&G_MORE.to_string(), &self.fonts.icon, rect(l, 0.0, r, h), color(1.0, 1.0, 1.0, 0.9)),
                     Kind::Clock => self.draw_text(&sh.clock, &self.fonts.text, rect(l, 0.0, r, h), white),
+                    Kind::Tray => {
+                        let g = if open == Some(Kind::Tray) { G_CHEV_DOWN } else { G_CHEV_UP };
+                        self.draw_text(&g.to_string(), &self.fonts.icon, rect(l, 0.0, r, h), white)
+                    }
                     Kind::Volume => self.draw_text(&vol_glyph(sh.vol).to_string(), &self.fonts.icon, rect(l, 0.0, r, h), white),
                     Kind::Control => self.draw_control(mid, cy),
                     Kind::Lang => {

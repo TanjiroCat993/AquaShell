@@ -157,6 +157,7 @@ const MI_NEW: u32 = 900;
 const MI_PIN: u32 = 901;
 const MI_UNPIN: u32 = 902;
 const MI_CLOSE_ALL: u32 = 903;
+const MI_UNPIN_CLOSE_ALL: u32 = 904;
 const MI_TRASH_OPEN: u32 = 910;
 const MI_TRASH_EMPTY: u32 = 911;
 const MI_SIZE: u32 = 920; // 920.. размеры
@@ -348,8 +349,8 @@ fn badge_text(n: u32) -> String {
 struct Pin {
     path: String,
     id: u32,
-    /// Для разделителя среди запущенных: сколько незакреплённых значков идёт перед ним.
-    after_running: usize,
+    /// Число незакреплённых значков перед разделителем, явно размещённым среди запущенных.
+    after_running: Option<usize>,
 }
 
 static PIN_IDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
@@ -359,9 +360,18 @@ impl Pin {
         Pin {
             path: path.to_string(),
             id: PIN_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            after_running: 0,
+            after_running: None,
         }
     }
+
+    /// Обычный разделитель в конце списка идёт после всех запущенных.
+    fn running_position(&self, trailing: bool) -> Option<usize> {
+        self.after_running.or(trailing.then_some(usize::MAX))
+    }
+}
+
+fn pinned_paths_end(pins: &[Pin]) -> usize {
+    pins.iter().rposition(|p| p.path != SEP_PATH).map_or(0, |i| i + 1)
 }
 
 /// Общее для всех доков: закреплённые, окна, кэш иконок и имён, настройки.
@@ -691,7 +701,7 @@ fn parse_pins(text: &str) -> Vec<Pin> {
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         if let Some(n) = line.strip_prefix(SEP_RUNNING_PREFIX) {
             if let Some(sep) = pins.last_mut().filter(|pin| pin.path == SEP_PATH) {
-                sep.after_running = n.parse().unwrap_or(0);
+                sep.after_running = n.parse().ok();
             }
         } else if !line.starts_with('#') {
             pins.push(Pin::new(line));
@@ -710,8 +720,8 @@ fn pins_text(pins: &[Pin]) -> String {
     for p in pins {
         out.push_str(&p.path);
         out.push('\n');
-        if p.path == SEP_PATH && p.after_running != 0 {
-            out.push_str(&format!("{SEP_RUNNING_PREFIX}{}\n", p.after_running));
+        if let Some(n) = p.after_running {
+            out.push_str(&format!("{SEP_RUNNING_PREFIX}{n}\n"));
         }
     }
     out
@@ -736,6 +746,11 @@ struct Ent {
     pinned: bool,
     /// номер закреплённого (Pin::id), 0 у незакреплённых и новых
     id: u32,
+    after_running: Option<usize>,
+}
+
+fn pinned_apps_end(ents: &[Ent]) -> usize {
+    ents.iter().rposition(|e| e.pinned && e.path != SEP_PATH).map_or(0, |i| i + 1)
 }
 
 /// Тащить можно всё, кроме корзины, пока значки не заблокированы.
@@ -749,23 +764,28 @@ fn can_remove(kind: Kind, key: &str, pinned: bool) -> bool {
 }
 
 /// Перенос элемента с места from на место to (to: индекс в ряду без переносимого).
-/// Закреплённое приложение остаётся среди закреплённых. Незакреплённое закрепляется при переносе в их зону.
+/// Приложение можно переставить только в пределах его группы.
 /// None: ничего не меняется.
 fn plan_move(ents: &[Ent], from: usize, to: usize) -> Option<Vec<Ent>> {
-    if from >= ents.len() {
-        return None;
-    }
-    let pinned_end = ents.iter().take_while(|x| x.pinned).count();
-    let mut rest = ents.to_vec();
-    let mut e = rest.remove(from);
-    let mut to = to.min(rest.len());
-    if e.pinned && e.path != SEP_PATH {
-        to = to.min(pinned_end.saturating_sub(1));
+    let e = ents.get(from)?;
+    let pinned_end = pinned_apps_end(ents);
+    let mut to = to.min(ents.len() - 1);
+    if !e.pinned {
+        let trailing = ents.iter().rev().take_while(|e| e.path == SEP_PATH && e.after_running.is_none()).count();
+        to = to.max(pinned_end).min(ents.len() - 1 - trailing);
+    } else if e.path != SEP_PATH {
+        to = to.min(pinned_end - 1);
     }
     if to == from {
         return None;
     }
-    e.pinned = e.pinned || to <= pinned_end;
+    let mut rest = ents.to_vec();
+    let mut e = rest.remove(from);
+    if e.path == SEP_PATH {
+        let pinned_end = pinned_end - usize::from(from < pinned_end);
+        let among_running = to >= pinned_end && rest[to..].iter().any(|e| !e.pinned);
+        e.after_running = among_running.then(|| rest[..to].iter().filter(|e| !e.pinned).count());
+    }
     rest.insert(to, e);
     Some(rest)
 }
@@ -786,7 +806,7 @@ fn plan_remove(ents: &[Ent], idx: usize) -> Option<Vec<Ent>> {
 /// Закрепить пути из Проводника на месте to (не дальше конца закреплённых). Уже закреплённый путь переезжает,
 /// запущенный незакреплённый становится закреплённым.
 fn plan_insert(ents: &[Ent], to: usize, paths: &[String]) -> Vec<Ent> {
-    let pinned = ents.iter().take_while(|e| e.pinned).count();
+    let pinned = pinned_apps_end(ents);
     let mut out = ents.to_vec();
     let mut at = to.min(pinned);
     for path in paths {
@@ -801,7 +821,7 @@ fn plan_insert(ents: &[Ent], to: usize, paths: &[String]) -> Vec<Ent> {
                 at -= 1;
             }
         }
-        out.insert(at, Ent { key, path: path.clone(), pinned: true, id });
+        out.insert(at, Ent { key, path: path.clone(), pinned: true, id, after_running: None });
         at += 1;
     }
     out
@@ -811,16 +831,16 @@ fn plan_insert(ents: &[Ent], to: usize, paths: &[String]) -> Vec<Ent> {
 fn pins_from(seq: &[Ent]) -> Vec<Pin> {
     let mut pins = Vec::new();
     let mut running = 0;
+    let running_total = seq.iter().filter(|e| !e.pinned).count();
     for e in seq {
         if e.pinned {
             let mut pin = if e.id == 0 {
                 Pin::new(&e.path)
             } else {
-                Pin { path: e.path.clone(), id: e.id, after_running: 0 }
+                Pin { path: e.path.clone(), id: e.id, after_running: None }
             };
-            if e.path == SEP_PATH {
-                pin.after_running = running;
-            }
+            // Позиция может быть временно прижата к концу, если открыто меньше окон.
+            pin.after_running = e.after_running.map(|after| if running == running_total { after.max(running) } else { running });
             pins.push(pin);
         } else {
             running += 1;
@@ -1959,6 +1979,58 @@ fn tb_stop() {
     }
 }
 
+/// Число объектов и размер корзины на всех дисках.
+fn trash_info() -> (i64, i64) {
+    let mut info = SHQUERYRBINFO { cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
+    if unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info) }.is_ok() { (info.i64NumItems, info.i64Size) } else { (0, 0) }
+}
+
+fn human_size(bytes: i64) -> String {
+    let b = bytes.max(0) as f64;
+    if b >= 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.1} ГБ", b / 1024.0 / 1024.0 / 1024.0)
+    } else if b >= 1024.0 * 1024.0 {
+        format!("{:.0} МБ", b / 1024.0 / 1024.0)
+    } else if b >= 1024.0 {
+        format!("{:.0} КБ", b / 1024.0)
+    } else {
+        format!("{} Б", b as i64)
+    }
+}
+
+/// «1 объект», «3 объекта», «12 объектов»
+fn objects_text(n: i64) -> String {
+    let (d10, d100) = (n % 10, n % 100);
+    let word = if d10 == 1 && d100 != 11 { "объект" } else if (2..=4).contains(&d10) && !(12..=14).contains(&d100) { "объекта" } else { "объектов" };
+    format!("{n} {word}")
+}
+
+/// Очистка корзины как в macOS: свой вопрос с картинкой корзины, без серого окна Windows.
+/// Звук очистки играет система. После очистки значок корзины обновляется.
+fn empty_trash(notify: isize) {
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+    }
+    let (n, size) = trash_info();
+    if n <= 0 {
+        return;
+    }
+    let icon = Some(format!(r"{MDF}\icons\mac-icon\app\Trash_Full.png")).filter(|p| std::path::Path::new(p).exists());
+    let text = format!("В корзине {}, всего {}. Это действие нельзя отменить.", objects_text(n), human_size(size));
+    if !crate::notify::ask_dialog("Очистить корзину?", &text, "Отменить", "Очистить", icon, true) {
+        return;
+    }
+    let r = unsafe { SHEmptyRecycleBinW(None, PCWSTR::null(), SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI) };
+    if let Err(e) = r {
+        crate::log(&format!("док: корзина не очистилась: {e}"));
+    }
+    if notify != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(notify as *mut _)), WM_APP_TRASHED, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 fn trash_full() -> bool {
     let mut info = SHQUERYRBINFO { cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
     unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info).is_ok() && info.i64NumItems > 0 }
@@ -2063,13 +2135,14 @@ impl Docks {
         // Закреплённые, затем запущенные. Разделители среди запущенных расставим после сортировки.
         let mut order: Vec<(String, String, bool, Option<isize>)> = Vec::new();
         let mut running_separators = Vec::new();
-        for p in self.sh.pins.iter() {
+        let pinned_end = pinned_paths_end(&self.sh.pins);
+        for (i, p) in self.sh.pins.iter().enumerate() {
             if p.path == SEP_PATH {
                 let entry = (format!("sep:{}", p.id), SEP_PATH.to_string(), true, None);
-                if p.after_running == 0 {
-                    order.push(entry);
+                if let Some(after) = p.running_position(i >= pinned_end) {
+                    running_separators.push((after, entry));
                 } else {
-                    running_separators.push((p.after_running, entry));
+                    order.push(entry);
                 }
                 continue;
             }
@@ -2269,6 +2342,8 @@ impl Docks {
                 if let Some(t) = d.items.iter_mut().find(|t| t.kind == Kind::Trash) {
                     t.bmp = bmp;
                     t.bmp_key = Some(ik.clone());
+                    // корзина наполнилась или опустела: значок коротко подпрыгивает, как в macOS
+                    t.start_jump(1, 0.35);
                 }
                 d.need_frame = true;
             }
@@ -2469,7 +2544,8 @@ impl Docks {
             MI_PIN => {
                 if let Some(t) = item {
                     let p = t.path.clone();
-                    self.sh.pins.push(Pin::new(&p));
+                    let at = pinned_paths_end(&self.sh.pins);
+                    self.sh.pins.insert(at, Pin::new(&p));
                     save_pins(&self.sh.pins);
                     self.refresh();
                 }
@@ -2481,21 +2557,18 @@ impl Docks {
                     self.refresh();
                 }
             }
-            MI_CLOSE_ALL => {
+            MI_CLOSE_ALL | MI_UNPIN_CLOSE_ALL => {
                 if let Some(t) = item {
-                    // закреплённые окна (pins.rs) не закрываем
-                    for h in t.here.iter().copied().chain(t.other.iter().map(|o| o.0)).filter(|h| !crate::pins::is_pinned(*h)) {
-                        winlist::close(h);
+                    for h in t.here.iter().copied().chain(t.other.iter().map(|o| o.0)) {
+                        winlist::close_from_dock(h, id == MI_UNPIN_CLOSE_ALL);
                     }
                 }
             }
             MI_TRASH_OPEN => winlist::launch("shell:RecycleBinFolder", ""),
             MI_TRASH_EMPTY => {
                 // в отдельном потоке: окно подтверждения и обход дисков не должны держать док
-                let _ = std::thread::Builder::new().name("trash".into()).spawn(|| unsafe {
-                    let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
-                    let _ = SHEmptyRecycleBinW(None, PCWSTR::null(), 0);
-                });
+                let notify = self.docks.first().map(|d| d.hwnd.0 as isize).unwrap_or(0);
+                let _ = std::thread::Builder::new().name("trash".into()).spawn(move || empty_trash(notify));
             }
             MI_MAG => {
                 self.sh.mag_on = !self.sh.mag_on;
@@ -2507,7 +2580,7 @@ impl Docks {
                 crate::settings_changed();
             }
             MI_ADD_SEP => {
-                let last = self.sh.pins.iter().rfind(|p| p.after_running == 0);
+                let last = self.sh.pins.iter().rfind(|p| p.after_running.is_none());
                 if last.is_some_and(|p| p.path != SEP_PATH) {
                     self.sh.pins.push(Pin::new(SEP_PATH));
                     save_pins(&self.sh.pins);
@@ -2517,7 +2590,7 @@ impl Docks {
             MI_ADD_SEP_AFTER => {
                 if let Some(k) = &key {
                     if let Some(pi) = self.sh.pins.iter().position(|p| p.path != SEP_PATH && &pin_key(&p.path) == k) {
-                        let next = self.sh.pins[pi + 1..].iter().find(|p| p.after_running == 0);
+                        let next = self.sh.pins[pi + 1..].iter().find(|p| p.after_running.is_none());
                         if next.is_none_or(|p| p.path != SEP_PATH) {
                             self.sh.pins.insert(pi + 1, Pin::new(SEP_PATH));
                             save_pins(&self.sh.pins);
@@ -2884,7 +2957,8 @@ impl Dock {
         let mut trash = take_old("trash", Kind::Trash).unwrap_or_else(|| Item::new("trash", Kind::Trash, "shell:RecycleBinFolder", "Корзина", true, Spring::unit(1.0, 0.3, 1.0)));
         trash.appear.set(1.0);
         new_items.push(trash);
-        // исчезнувшие: плавно схлопываются на своём месте
+        // Исчезающие значки схлопываются в конце ряда приложений, перед разделителями у корзины.
+        let mut pos = new_items.iter().rposition(|t| t.kind == Kind::App).map_or(0, |i| i + 1);
         for mut t in old {
             if t.kind != Kind::Trash {
                 t.removing = true;
@@ -2894,9 +2968,8 @@ impl Dock {
                 t.set_run_dot(false);
                 t.badge = 0;
                 t.appear.set(0.0);
-                // вставить рядом с тем, кто шёл перед ним раньше (приблизительно: в конец запущенных)
-                let pos = new_items.len().saturating_sub(1);
                 new_items.insert(pos, t);
+                pos += 1;
             }
         }
         self.items = new_items;
@@ -2947,6 +3020,9 @@ impl Dock {
         let dock = RECT { left, top: self.mon.bottom - self.visible_height(sh), right, bottom: self.mon.bottom };
         let coverage = winlist::dock_coverage(HMONITOR(self.hmon as *mut _), self.mon, dock);
         let fullscreen = coverage == DockCoverage::Fullscreen;
+        if self.fullscreen != fullscreen {
+            crate::log(&format!("док {}x{}: полноэкранное окно {}", self.mon.left, self.mon.top, if fullscreen { "появилось" } else { "ушло" }));
+        }
         self.need_frame |= self.fullscreen != fullscreen;
         self.fullscreen = fullscreen;
         self.overlapped = sh.hide_mode == HideMode::Smart && coverage == DockCoverage::Window;
@@ -3634,6 +3710,7 @@ impl Dock {
         }
         let t = if v { 1.0 } else { 0.0 };
         if (self.shown.target - t).abs() > 0.5 {
+            crate::log(&format!("док {}x{}: {}{}", self.mon.left, self.mon.top, if v { "показан" } else { "спрятан" }, if self.fullscreen { " (полный экран)" } else { "" }));
             self.shown.set(t);
             if v {
                 unsafe { let _ = KillTimer(Some(self.hwnd), T_EDGE); }
@@ -3914,20 +3991,26 @@ impl Dock {
         self.items.len().saturating_sub(1)
     }
 
+    fn pinned_apps_end(&self, movable: &[usize]) -> usize {
+        movable.iter().rposition(|&i| self.items[i].kind == Kind::App && self.items[i].pinned).map_or(0, |i| i + 1)
+    }
+
     /// Ряд для логики перестановки (порядок как на экране).
     fn ents(&self, sh: &Shared) -> Vec<Ent> {
         self.movable(None)
             .into_iter()
             .map(|i| {
                 let t = &self.items[i];
-                let id = if t.kind == Kind::Sep {
-                    t.key.strip_prefix("sep:").and_then(|n| n.parse::<u32>().ok()).unwrap_or(0)
+                let (id, after_running) = if t.kind == Kind::Sep {
+                    let id = t.key.strip_prefix("sep:").and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+                    (id, sh.pins.iter().find(|p| p.id == id).and_then(|p| p.after_running))
                 } else if t.pinned {
-                    sh.pins.iter().find(|p| p.path != SEP_PATH && pin_key(&p.path) == t.key).map(|p| p.id).unwrap_or(0)
+                    let id = sh.pins.iter().find(|p| p.path != SEP_PATH && pin_key(&p.path) == t.key).map(|p| p.id).unwrap_or(0);
+                    (id, None)
                 } else {
-                    0
+                    (0, None)
                 };
-                Ent { key: t.key.clone(), path: t.path.clone(), pinned: t.pinned, id }
+                Ent { key: t.key.clone(), path: t.path.clone(), pinned: t.pinned, id, after_running }
             })
             .collect()
     }
@@ -4017,13 +4100,18 @@ impl Dock {
         let b = sh.size * s;
         // зона «Удалить»: выше панели больше чем на полторы высоты значка
         let out = y < self.panel.1 - 1.5 * b;
-        let movable = self.movable(Some(&key));
-        let max_j = if d.pinned && d.kind != Kind::Sep {
-            movable.iter().take_while(|i| self.items[**i].pinned).count()
+        let movable = self.movable(None);
+        let end = movable.len().saturating_sub(1);
+        let pinned_end = self.pinned_apps_end(&movable);
+        let (min_j, max_j) = if d.kind == Kind::Sep {
+            (0, end)
+        } else if d.pinned {
+            (0, pinned_end.saturating_sub(1))
         } else {
-            movable.len()
+            let trailing = sh.pins[pinned_paths_end(&sh.pins)..].iter().filter(|p| p.after_running.is_none()).count();
+            (pinned_end, end.saturating_sub(trailing))
         };
-        let j = self.insert_at(sh, x, Some(&key), max_j);
+        let j = self.insert_at(sh, x, Some(&key), max_j).max(min_j.min(max_j));
         let sz = b * (1.0 + 0.18 * self.flift.value.clamp(0.0, 1.2));
         self.fx.snap(x - grab.0 * sz);
         self.fy.snap(y - grab.1 * sz);
@@ -4195,7 +4283,7 @@ impl Dock {
         }
         if ext.pinnable && !sh.lock_icons && y >= self.panel.1 - 40.0 * self.s {
             let movable = self.movable(None);
-            let pinned = movable.iter().take_while(|i| self.items[**i].pinned).count();
+            let pinned = self.pinned_apps_end(&movable);
             // дальше закреплённых не встаёт: брошенное среди запущенных встаёт сразу после последнего закреплённого
             let j = self.insert_at(sh, x, None, movable.len()).min(pinned);
             return ExtTarget::Insert(j);
@@ -4618,15 +4706,18 @@ impl Dock {
         match hit.map(|i| &self.items[i]) {
             Some(t) if t.kind == Kind::Trash => {
                 items.push(item(MI_TRASH_OPEN, "Открыть".into(), '\u{E838}'));
-                let mut e = item(MI_TRASH_EMPTY, "Очистить корзину".into(), '\u{E74D}');
-                e.danger = true;
-                items.push(e);
+                if sh.trash_full {
+                    items.push(sep());
+                    let mut e = item(MI_TRASH_EMPTY, "Очистить корзину…".into(), '\u{E74D}');
+                    e.danger = true;
+                    items.push(e);
+                }
             }
             Some(t) if t.kind == Kind::App => {
                 let aumid = sh.wins.iter().filter(|w| t.here.contains(&w.hwnd) || t.other.iter().any(|o| o.0 == w.hwnd)).find_map(|w| w.aumid.clone());
                 let mut n = 0u32;
                 self.menu_wins = t.here.iter().copied().chain(t.other.iter().map(|o| o.0)).collect();
-                // закреплённое окно со значком булавки: «Закрыть все окна» его не тронет
+                // Булавка отмечает окно с защитой от обычного закрытия из меню.
                 let glyph = |h: isize| if crate::pins::is_pinned(h) { '\u{E718}' } else { '\u{E737}' };
                 for h in t.here.iter() {
                     items.push(item(MI_WIN + n, menu_title(sh, *h), glyph(*h)));
@@ -4663,8 +4754,10 @@ impl Dock {
                 }
                 let reveal = (items.len(), item(MI_REVEAL, "Показать в Проводнике".into(), '\u{E838}'));
                 items.push(item(MI_ICON, "Изменить иконку…".into(), '\u{E8B9}'));
-                if closable > 0 {
+                if n > 0 {
                     items.push(sep());
+                }
+                if closable > 0 {
                     let text = match (closable, closable < n as usize) {
                         (1, false) => "Закрыть",
                         (_, false) => "Закрыть все окна",
@@ -4672,6 +4765,12 @@ impl Dock {
                         (_, true) => "Закрыть незакреплённые окна",
                     };
                     let mut c = item(MI_CLOSE_ALL, text.into(), '\u{E711}');
+                    c.danger = true;
+                    items.push(c);
+                }
+                if closable < n as usize {
+                    let text = if n == 1 { "Открепить и закрыть окно" } else { "Открепить и закрыть все окна" };
+                    let mut c = item(MI_UNPIN_CLOSE_ALL, text.into(), '\u{E711}');
                     c.danger = true;
                     items.push(c);
                 }
@@ -4761,7 +4860,7 @@ mod tests {
 
     fn ent(key: &str, pinned: bool, id: u32) -> Ent {
         let path = if key.starts_with("sep") { SEP_PATH.to_string() } else { key.to_string() };
-        Ent { key: key.to_string(), path, pinned, id }
+        Ent { key: key.to_string(), path, pinned, id, after_running: None }
     }
 
     /// Finder, a, разделитель, b закреплены; r1, r2 запущены.
@@ -4781,15 +4880,14 @@ mod tests {
         assert_eq!(keys(&m), ["+windows\\explorer", "+sep:3", "+b", "+a", "-r1", "-r2"]);
         // закреплённый не уходит в запущенные: место ограничено концом закреплённых
         assert_eq!(plan_move(&r, 1, 5), Some(m.clone()));
-        // запущенный r1 в зону закреплённых: закрепляется
-        let m = plan_move(&r, 4, 1).expect("закрепить");
-        assert_eq!(keys(&m), ["+windows\\explorer", "+r1", "+a", "+sep:3", "+b", "-r2"]);
-        // r2 на границу (сразу после закреплённых): закрепляется
+        // При переносе влево первый запущенный остаётся на своём месте.
+        assert_eq!(plan_move(&r, 4, 1), None);
+        // Второй запущенный может стать первым среди запущенных.
         let m = plan_move(&r, 5, 4).expect("граница");
-        assert_eq!(keys(&m), ["+windows\\explorer", "+a", "+sep:3", "+b", "+r2", "-r1"]);
-        // r1 за r2: остаётся незакреплённым, порядок запущенных меняется
-        let m = plan_move(&r, 4, 5).expect("порядок запущенных");
         assert_eq!(keys(&m), ["+windows\\explorer", "+a", "+sep:3", "+b", "-r2", "-r1"]);
+        assert_eq!(plan_move(&r, 5, 0), Some(m.clone()));
+        assert_eq!(plan_move(&r, 4, 5), Some(m.clone()));
+        assert_eq!(pins_from(&m).iter().map(|p| p.id).collect::<Vec<_>>(), [1, 2, 3, 4]);
         // на то же место: ничего не меняется (первый запущенный не закрепляется случайно)
         assert_eq!(plan_move(&r, 4, 4), None);
         assert_eq!(plan_move(&r, 1, 1), None);
@@ -4799,12 +4897,6 @@ mod tests {
         assert_eq!(keys(&m), ["+sep:3", "+windows\\explorer", "+a", "+b", "-r1", "-r2"]);
         let pins = pins_from(&m);
         assert_eq!(pins.iter().map(|p| (p.path.as_str(), p.id)).collect::<Vec<_>>(), [(SEP_PATH, 3), (EXPLORER, 1), ("c:\\a.exe", 2), ("c:\\b.exe", 4)]);
-        // незакреплённые в dock.txt не попадают, новые закреплённые получают свежий номер
-        let m = plan_move(&r, 4, 0).expect("r1 в начало");
-        let pins = pins_from(&m);
-        assert_eq!(pins.len(), 5);
-        assert_eq!(pins[0].path, "c:\\r1.exe");
-        assert!(pins[0].id != 0);
     }
 
     #[test]
@@ -4814,10 +4906,9 @@ mod tests {
         assert_eq!(keys(&moved), ["+windows\\explorer", "+a", "+b", "-r1", "+sep:3", "-r2"]);
         let pins = pins_from(&moved);
         assert_eq!(pins.len(), 4);
-        assert_eq!((pins[3].id, pins[3].after_running), (3, 1));
+        assert_eq!((pins[3].id, pins[3].after_running), (3, Some(1)));
         let restored = parse_pins(&pins_text(&pins));
-        assert_eq!((restored[3].path.as_str(), restored[3].after_running), (SEP_PATH, 1));
-        assert_eq!(parse_pins("---\n")[0].after_running, 0);
+        assert_eq!((restored[3].path.as_str(), restored[3].running_position(true)), (SEP_PATH, Some(1)));
 
         let pinned_move = plan_move(&moved, 1, 4).expect("закреплённый до запущенных");
         assert_eq!(keys(&pinned_move), ["+windows\\explorer", "+b", "+a", "-r1", "+sep:3", "-r2"]);
@@ -4826,7 +4917,21 @@ mod tests {
 
         let moved = plan_move(&moved, 3, 4).expect("r1 за разделитель");
         assert_eq!(keys(&moved), ["+windows\\explorer", "+a", "+b", "+sep:3", "-r1", "-r2"]);
-        assert_eq!(pins_from(&moved)[3].after_running, 0);
+        let restored = parse_pins(&pins_text(&pins_from(&moved)));
+        assert_eq!(restored[3].running_position(true), Some(0));
+
+        let moved = plan_move(&r, 2, 5).expect("разделитель перед корзиной");
+        let reordered = plan_move(&moved, 3, 5).expect("запущенный перед разделителем");
+        assert_eq!(keys(&reordered), ["+windows\\explorer", "+a", "+b", "-r2", "-r1", "+sep:3"]);
+        let restored = parse_pins(&pins_text(&pins_from(&reordered)));
+        assert_eq!(restored[3].after_running, None);
+        assert_eq!(restored[3].running_position(true), Some(usize::MAX));
+
+        // Существующий файл без метаданных различает внутренний и завершающий разделители.
+        let legacy = parse_pins("c:\\a.exe\n---\nc:\\b.exe\n---\n");
+        let end = pinned_paths_end(&legacy);
+        assert_eq!(legacy[1].running_position(1 >= end), None);
+        assert_eq!(legacy[3].running_position(3 >= end), Some(usize::MAX));
     }
 
     #[test]
@@ -4869,6 +4974,7 @@ mod tests {
         let m = plan_insert(&r, 1, &["C:\\New\\App.exe".to_string()]);
         assert_eq!(keys(&m), ["+windows\\explorer", "+new\\app", "+a", "+sep:3", "+b", "-r1", "-r2"]);
         assert_eq!(m[1].path, "C:\\New\\App.exe");
+        assert_ne!(pins_from(&m)[1].id, 0);
         // место дальше закреплённых обрезается до их конца
         let m = plan_insert(&r, 9, &["c:\\z.exe".to_string()]);
         assert_eq!(keys(&m)[4], "+z");
@@ -4879,6 +4985,10 @@ mod tests {
         // запущенный незакреплённый становится закреплённым, несколько файлов по порядку
         let m = plan_insert(&r, 2, &["c:\\r2.exe".to_string(), "D:\\Папка".to_string()]);
         assert_eq!(keys(&m), ["+windows\\explorer", "+a", "+r2", "+d:\\папка", "+sep:3", "+b", "-r1"]);
+        // При пустом ряде запущенных последний разделитель остаётся за новым закреплением.
+        let r = [ent(EXPLORER, true, 1), ent("sep:3", true, 3)];
+        let m = plan_insert(&r, 2, &["c:\\z.exe".into()]);
+        assert_eq!(keys(&m), ["+windows\\explorer", "+z", "+sep:3"]);
     }
 
     #[test]
@@ -5209,7 +5319,7 @@ mod tests {
             tr.bmp = d.make_bitmap(&fake_icon(0.75, 0.78, 0.82));
             d.items.push(tr);
             sh.pins = [names[0], "c:\\a.exe", SEP_PATH, "c:\\b.exe", "c:\\c.exe"].into_iter().zip([1, 2, 7, 3, 4])
-                .map(|(path, id)| Pin { path: path.into(), id, after_running: 0 }).collect();
+                .map(|(path, id)| Pin { path: path.into(), id, after_running: None }).collect();
             let dir = format!("{}\\png", env!("CARGO_MANIFEST_DIR"));
             let _ = std::fs::create_dir_all(&dir);
             let (w, h) = (d.g.w, d.g.h);
@@ -5284,8 +5394,8 @@ mod tests {
             assert!(d.start_drag(&sh, rsl.0 - 8.0, rsl.1));
             let first = d.slots.iter().find(|s| s.key == EXPLORER).map(|s| s.l).unwrap();
             d.drag_move(&sh, first + 4.0, rsl.1);
-            // Finder всегда первый: место открывается сразу после него
-            assert_eq!(d.drag.as_ref().unwrap().insert, 1);
+            // Промежуток остаётся в зоне запущенных.
+            assert_eq!(d.drag.as_ref().unwrap().insert, 4);
             d.cancel_drag(true);
             assert_eq!(d.land.as_deref(), Some("c:\\run.exe"));
             settle(&mut d, &sh, 120);

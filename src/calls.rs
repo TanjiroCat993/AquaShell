@@ -828,7 +828,10 @@ impl Watch {
                     .or_else(|| self.cur.as_ref().filter(|c| c.exe == exe).map(|c| c.path.clone()))
                     .unwrap_or_default(),
                 since: t.since.unwrap_or(now),
-                mic_muted: if is_discord_exe(exe) { discord_mic } else { Some(all_muted(&caps)) },
+                // Discord: 1) чтение кнопки микрофона через UIA (липкое), 2) мы сами заглушили захват,
+                // 3) окно Discord скрыто (UIA не видит кнопок), но захват микрофона идёт: значит, не выключен.
+                // Обратное (захвата нет = выключен) не выводим: так выглядит и режим «рация», и пауза.
+                mic_muted: if is_discord_exe(exe) { discord_mic.or_else(|| all_muted(&caps).then_some(true)).or_else(|| cap_active.then_some(false)) } else { Some(all_muted(&caps)) },
                 out_muted: discord.deafened || all_muted(&outs),
                 has_out: !outs.is_empty(),
                 discord,
@@ -911,6 +914,11 @@ impl Watch {
             return;
         }
         let Some(call) = self.discord.get_mut(cur.exe.as_str()) else { return };
+        if action == DiscordAction::Mic && hotkey.is_some_and(|key| key.send()) {
+            // После отправки сочетания ждём состояния от Discord, чтобы не переключить микрофон дважды.
+            call.mic_muted = None;
+            return;
+        }
         let button = call.controls.button(action).filter(|button| button.name().is_some_and(|name| match action {
             DiscordAction::Mic => mic_button_name(&name),
             DiscordAction::Leave => named(&name, LEAVE),
@@ -926,8 +934,8 @@ impl Watch {
                 }
             }
         }
-        if hotkey.is_some_and(|key| key.send()) && action == DiscordAction::Mic {
-            call.mic_muted = None;
+        if action == DiscordAction::Leave {
+            let _ = hotkey.is_some_and(|key| key.send());
         }
     }
 
@@ -962,9 +970,7 @@ impl Watch {
     /// Переключить микрофон (mic=true) или звук программы звонка.
     fn toggle_session(&mut self, since: Instant, mic: bool) {
         let Some(cur) = self.cur.clone().filter(|c| c.since == since) else { return };
-        if mic && cur.is_discord() {
-            return;
-        }
+        // Discord без сочетания и без доступа к своей кнопке: глушим его захват звука в Windows.
         let want = !(if mic { cur.mic_muted == Some(true) } else { cur.out_muted });
         let ss = self.sessions();
         let mut n = 0;

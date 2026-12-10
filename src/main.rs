@@ -33,6 +33,10 @@ mod appactions;
 mod notify;
 mod trafficlights;
 mod updater;
+mod wallguard;
+mod tray;
+mod cursorfind;
+mod shotguard;
 
 use std::io::Write;
 
@@ -98,9 +102,26 @@ pub fn log(s: &str) {
     if std::fs::metadata(&path).map(|m| m.len() > 512 * 1024).unwrap_or(false) {
         let _ = std::fs::rename(&path, format!("{dir}\\log.old.txt"));
     }
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(mut f) => {
+            if let Err(e) = writeln!(f, "[{t}] {s}") {
+                log_fallback(&format!("[{t}] запись в {path}: {e}; строка: {s}"));
+            }
+        }
+        // раньше ошибка глоталась молча (при запуске из автозагрузки лог не писался): пишем причину в запасной файл
+        Err(e) => log_fallback(&format!("[{t}] открыть {path}: {e}; строка: {s}")),
+    }
+}
+
+fn log_fallback(line: &str) {
+    let tmp = std::env::var("TEMP").unwrap_or_else(|_| ".".into());
+    let path = format!(r"{tmp}\aquashell-log-error.txt");
+    if std::fs::metadata(&path).map(|m| m.len() > 256 * 1024).unwrap_or(false) {
+        let _ = std::fs::remove_file(&path);
+    }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let _ = writeln!(f, "[{t}] {s}");
+        let _ = writeln!(f, "{line}");
     }
 }
 
@@ -143,6 +164,20 @@ fn main() -> Result<()> {
     if let Some(i) = args.iter().position(|a| a == "--taskbar-guard") {
         if let Some(pid) = args.get(i + 1).and_then(|p| p.parse::<u32>().ok()) {
             dock::taskbar_guard(pid);
+        }
+        return Ok(());
+    }
+    if std::env::args().any(|a| a == "--tray-probe") {
+        // служебное: значки трея в лог
+        tray::probe();
+        // --tray-probe click N [left|right]: щёлкнуть по значку N (проверка)
+        if let Some(i) = args.iter().position(|a| a == "click") {
+            let n: i32 = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(-1);
+            let how = if args.get(i + 2).map(|s| s.as_str()) == Some("right") { tray::Click::Right } else { tray::Click::Left };
+            if let Some(ic) = tray::icons().into_iter().find(|t| t.index == n) {
+                tray::click(&ic, how);
+                std::thread::sleep(std::time::Duration::from_millis(900));
+            }
         }
         return Ok(());
     }
@@ -208,6 +243,9 @@ fn main() -> Result<()> {
         menubar::start(hinst);
         notify::start(hinst);
         updater::start();
+        wallguard::start();
+        cursorfind::start();
+        shotguard::start();
         ccenter::prewarm();
 
         let mut msg = MSG::default();
@@ -271,12 +309,14 @@ fn main() -> Result<()> {
         aboutpc::shutdown();
         iconpick::shutdown();
         trafficlights::shutdown();
+        cursorfind::shutdown();
         genie::shutdown();
         island::shutdown();
         preview::shutdown();
         mixer::shutdown();
         ccenter::shutdown();
         menubar::shutdown();
+        shotguard::shutdown();
         dock::shutdown();
         log("выход");
         if RESTART.load(std::sync::atomic::Ordering::Acquire) {

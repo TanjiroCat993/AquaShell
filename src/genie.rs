@@ -359,6 +359,30 @@ impl Anim {
     fn restoring(&self) -> bool {
         self.to < self.from
     }
+
+    /// Накладить на кадр окна светофоры (текущий кадр накладки trafficlights): без этого в анимации
+    /// видны родные кнопки. Работает при масштабе кадра 1 (окна без поддержки DPI не трогаем).
+    fn blend_overlay(&self, shot: &Shot) {
+        let Some((rect, ow, oh, px)) = crate::trafficlights::overlay_image(self.hwnd) else { return };
+        let sw = (self.src.right - self.src.left).max(1) as f32;
+        if (self.win.w() / sw - 1.0).abs() > 0.02 || px.len() < (ow * oh * 4) as usize {
+            return;
+        }
+        // накладка должна лежать у правого верхнего угла окна, иначе запомненное место устарело
+        if (rect.top as f32 - self.win.t).abs() > 120.0 || (rect.right as f32 - self.win.r).abs() > 120.0 {
+            return;
+        }
+        let sx = self.src.left + (rect.left as f32 - self.win.l).round() as i32;
+        let sy = self.src.top + (rect.top as f32 - self.win.t).round() as i32;
+        let (x0, y0) = (sx.max(0), sy.max(0));
+        let (x1, y1) = ((sx + ow).min(shot.w as i32), (sy + oh).min(shot.h as i32));
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        if let Err(e) = blend_into_shot(shot, x0, y0, x1 - x0, y1 - y0, &px, ow, x0 - sx, y0 - sy) {
+            crate::log(&format!("джинн: светофоры на кадр окна не наложены: {e}"));
+        }
+    }
 }
 
 fn is_cloaked(hwnd: HWND) -> bool {
@@ -372,7 +396,55 @@ fn is_cloaked(hwnd: HWND) -> bool {
 impl Drop for Anim {
     fn drop(&mut self) {
         self.release();
+        // накладка светофоров вернётся: окно уже показано или анимации конец
+        crate::trafficlights::suspend(self.hwnd, false);
     }
+}
+
+/// Источник мерцания в анимации: родные кнопки окна на кадре. Светофоры лежат отдельным окном и в кадр не
+/// попадают, поэтому кадр окна показывал бы виндовые кнопки. Кладём картинку накладки в кадр на место.
+fn blend_into_shot(shot: &Shot, x0: i32, y0: i32, w: i32, h: i32, px: &[u8], ow: i32, ox: i32, oy: i32) -> windows::core::Result<()> {
+    use windows::Win32::Graphics::Direct3D11::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let (d, c) = crate::gfx::shared_device()?;
+    unsafe {
+        let res: ID3D11Resource = shot.srv.GetResource()?;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w as u32,
+            Height: h as u32,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: (D3D11_CPU_ACCESS_READ.0 | D3D11_CPU_ACCESS_WRITE.0) as u32,
+            MiscFlags: 0,
+        };
+        let mut staging: Option<ID3D11Texture2D> = None;
+        d.CreateTexture2D(&desc, None, Some(&mut staging))?;
+        let staging = staging.ok_or_else(|| windows::core::Error::from(E_POINTER))?;
+        let b = D3D11_BOX { left: x0 as u32, top: y0 as u32, front: 0, right: (x0 + w) as u32, bottom: (y0 + h) as u32, back: 1 };
+        c.CopySubresourceRegion(&staging, 0, 0, 0, 0, &res, 0, Some(&b));
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        c.Map(&staging, 0, D3D11_MAP_READ_WRITE, 0, Some(&mut m))?;
+        for row in 0..h {
+            let dst = std::slice::from_raw_parts_mut((m.pData as *mut u8).add(row as usize * m.RowPitch as usize), w as usize * 4);
+            let from = (((oy + row) * ow + ox) * 4) as usize;
+            for col in 0..w as usize {
+                let s = &px[from + col * 4..from + col * 4 + 4];
+                let inv = 255 - s[3] as u32;
+                for ch in 0..4 {
+                    let v = s[ch] as u32 + (dst[col * 4 + ch] as u32 * inv + 127) / 255;
+                    dst[col * 4 + ch] = v.min(255) as u8;
+                }
+            }
+        }
+        c.Unmap(&staging, 0);
+        c.CopySubresourceRegion(&res, 0, x0 as u32, y0 as u32, 0, &staging, 0, None);
+        c.GenerateMips(&shot.srv);
+    }
+    Ok(())
 }
 
 /// Подложка: у окон с фоном «Слюда» (Проводник, Параметры) кадр DWM без фона, и без подложки от окна
@@ -1042,6 +1114,7 @@ impl St {
         remember(h);
         let win = Rf::from_rect(seen.frame);
         let source = Src::Wait(crate::gfx::shared_device().and_then(|(d, _)| Grab::start_visible(h, &d)).ok()?);
+        crate::trafficlights::suspend(h, true);
         Some(Anim {
             hwnd: h,
             pid: pid_of(h),
@@ -1126,7 +1199,8 @@ impl St {
             }
             let n = thumbs.len().max(1);
             let (from, to) = if restore { (1.0, 0.0) } else { (0.0, 1.0) };
-            Some(Anim {
+            crate::trafficlights::suspend(h, true);
+            let anim = Anim {
                 hwnd: h,
                 pid: pid_of(h),
                 mode: self.mode,
@@ -1149,7 +1223,11 @@ impl St {
                 source,
                 mesh_presented: false,
                 live: None,
-            })
+            };
+            if let Src::Tex(shot) = &anim.source {
+                anim.blend_overlay(shot);
+            }
+            Some(anim)
         }
     }
 
@@ -1655,6 +1733,7 @@ fn frame_inner() {
                         "джинн: кадр {}×{} пикселей, окно {:.0}×{:.0} пикселей, уровней мипмапов {}, захват {:.1} мс",
                         shot.w, shot.h, a.win.w(), a.win.h(), shot.mip_levels, waited * 1000.0
                     ));
+                    a.blend_overlay(&shot);
                     a.source = Src::Tex(shot);
                     a.t0 = now;
                 } else if expired {

@@ -47,6 +47,8 @@ pub struct Extra {
     pub submenu: bool,
     /// подпись справа (сочетание клавиш)
     pub hint: String,
+    /// картинка вместо значка-глифа (значки трея)
+    pub image: Option<std::sync::Arc<crate::icons::Icon>>,
 }
 
 /// Как показать меню (show_ex).
@@ -221,6 +223,9 @@ struct Menu {
     texts: Vec<Vec<u16>>,
     glyphs: Vec<Option<Vec<u16>>>,
     any_glyph: bool,
+    /// картинки пунктов (из extras.image), создаются при первой отрисовке
+    images: Vec<Option<ID2D1Bitmap1>>,
+    images_ready: bool,
     /// (верх относительно панели, высота), физические пиксели
     rows: Vec<(f32, f32)>,
     s: f32,
@@ -261,6 +266,8 @@ struct Menu {
 #[derive(Default)]
 struct Post {
     choose: Option<(HWND, u32)>,
+    /// пункт выбран правой кнопкой (владелец получает LPARAM 1)
+    right: bool,
     release_capture: bool,
     bar_click: Option<HWND>,
     restore_fg: Option<HWND>,
@@ -582,7 +589,7 @@ fn show_inner(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32, doc
                     })
                 })
                 .collect();
-            let any_glyph = items.iter().any(|it| it.glyph.is_some() && !it.separator);
+            let any_glyph = items.iter().any(|it| it.glyph.is_some() && !it.separator) || extras.iter().any(|e| e.image.is_some());
             let mut opacity = Spring::unit(0.85, 0.25, 1.0);
             opacity.set(1.0);
             let mut scale_sp = Spring::unit(0.96, 0.28, 1.0);
@@ -598,6 +605,8 @@ fn show_inner(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32, doc
                 hints,
                 texts,
                 glyphs,
+                images: Vec::new(),
+                images_ready: false,
                 any_glyph,
                 rows,
                 s,
@@ -767,7 +776,8 @@ impl Menu {
             let mut wide = [0; 2];
             c.encode_utf16(&mut wide).to_vec()
         })).collect();
-        self.any_glyph = items.iter().any(|it| it.glyph.is_some() && !it.separator);
+        self.any_glyph = items.iter().any(|it| it.glyph.is_some() && !it.separator) || extras.iter().any(|e| e.image.is_some());
+        self.images_ready = false;
         self.items_k = vec![Spring::unit(1.0, 0.30, 0.85); items.len()];
         self.items = items;
         self.extras = extras;
@@ -985,6 +995,10 @@ impl Menu {
 
     /// Нарисовать кадр. false: отрисовка сломалась, меню надо закрыть.
     fn render(&mut self) -> bool {
+        if !self.images_ready {
+            self.images_ready = true;
+            self.images = self.extras.iter().map(|e| e.image.as_ref().and_then(|ic| image_bitmap(&self.g, ic))).collect();
+        }
         let s = self.s;
         let d = self.g.d2d.clone();
         let opacity = self.opacity.value.clamp(0.0, 1.0);
@@ -1102,7 +1116,12 @@ impl Menu {
             } else {
                 color(1.0, 1.0, 1.0, 0.92 * k)
             };
-            if let Some(gl) = &self.glyphs[i] {
+            if let Some(Some(bmp)) = self.images.get(i) {
+                let side = 18.0 * s;
+                let (cx, cy) = (left + icon_w / 2.0, y0 + h / 2.0);
+                let a = if ex.disabled { 0.4 } else { 1.0 } * k;
+                unsafe { self.g.d2d.DrawBitmap(bmp, Some(&rect(cx - side / 2.0, cy - side / 2.0, cx + side / 2.0, cy + side / 2.0)), a, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) };
+            } else if let Some(gl) = &self.glyphs[i] {
                 self.text(gl, &self.icon_fmt, rect(left, y0, left + icon_w, y0 + h), c);
             }
             let mut right = right;
@@ -1184,6 +1203,7 @@ impl Menu {
                     let armed = self.pressed || self.t_open.elapsed().as_secs_f32() > 0.3;
                     if let (true, Some(i)) = (armed, self.hit(x as f32, y as f32)) {
                         self.set_hover(Some(i));
+                        post.right = msg == WM_RBUTTONUP;
                         self.choose(i, post);
                     }
                 }
@@ -1290,7 +1310,7 @@ fn apply(hwnd: HWND, post: Post) {
             }
         }
         if let Some((owner, id)) = post.choose {
-            let _ = PostMessageW(Some(owner), WM_APP_MENU, WPARAM(id as usize), LPARAM(0));
+            let _ = PostMessageW(Some(owner), WM_APP_MENU, WPARAM(id as usize), LPARAM(post.right as isize));
         }
         if post.destroy {
             let st = MENU.with(|m| {
@@ -1481,6 +1501,8 @@ pub(crate) mod jumplist_preview {
                 texts: items.iter().map(|it| it.text.encode_utf16().collect()).collect(),
                 hints: extras.iter().map(|e| e.hint.encode_utf16().collect()).collect(),
                 glyphs,
+                images: Vec::new(),
+                images_ready: false,
                 any_glyph: items.iter().any(|it| it.glyph.is_some() && !it.separator),
                 items,
                 extras,
@@ -1582,4 +1604,17 @@ pub(crate) mod jumplist_preview {
             render_png(items, opts, 1.5, &format!("{dir}\\{name}"), name.contains("chrome"));
         }
     }
+}
+
+
+/// Картинка пункта (BGRA с премультипликацией) в битмап Direct2D.
+fn image_bitmap(g: &Gfx, ic: &crate::icons::Icon) -> Option<ID2D1Bitmap1> {
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+        colorContext: std::mem::ManuallyDrop::new(None),
+    };
+    unsafe { g.d2d.CreateBitmap(D2D_SIZE_U { width: ic.w, height: ic.h }, Some(ic.pixels.as_ptr() as *const _), ic.w * 4, &props).ok() }
 }
