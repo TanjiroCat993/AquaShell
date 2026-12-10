@@ -15,6 +15,10 @@
 //! закрытые окнами выше, в медиану не идут: снимок удаётся и у частично перекрытого окна. Позже цвет
 //! уточняется по полоске слева от кнопок, если она совпала с заголовком под кнопками. Цвета активного
 //! и неактивного состояния хранятся отдельно. Смена темы не стирает цвета, а только просит снять их заново.
+//! Шум убирается: строки снимка с разницей в пару уровней сливаются (дизеринг Mica и акрила), новый цвет,
+//! почти равный прежнему, не принимается, а перекраска по полоске слева требует подтверждения вторым снимком.
+//! Консоли (conhost, Windows Terminal, ISE): подложка берётся, только если заголовок ровный; акрил,
+//! градиент и общая прозрачность окна отключают светофоры на таком окне (traffic_lights_console).
 //! Угол: если накладка доходит до скруглённого угла окна (Windows 11, DWMWA_WINDOW_CORNER_PREFERENCE),
 //! альфа срезается по той же дуге со сглаживанием, а рамка окна толщиной в пиксель остаётся видна.
 //! Страховка: каждые 500 мс накладка сверяется с настоящим окном (видимость, cloak, место, z-порядок),
@@ -32,7 +36,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::mem::{replace, size_of, take};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -109,6 +113,24 @@ const PROBE_ACTIVE: Duration = Duration::from_secs(1);
 const PROBE_OTHER: Duration = Duration::from_secs(4);
 /// Порог отличия цвета полоски по каналу, с которого заголовок считается перекрашенным.
 const PROBE_DELTA: u32 = 12;
+/// Если полоска слева не похожа на заголовок (вкладки, надписи), ей верим только при большой разнице:
+/// по такой полоске ловим смену темы, а не подсветку вкладки.
+const PROBE_DELTA_LOOSE: u32 = 40;
+/// Отличие полоски должно подтвердиться вторым снимком через это время, иначе это мигание, а не смена цвета.
+const PROBE_CONFIRM: Duration = Duration::from_millis(250);
+/// Новый цвет заголовка, отличающийся от прежнего не больше чем на столько по каналу, не принимаем:
+/// мелкий шум (дизеринг Mica и акрила) не должен перерисовывать накладку.
+const COLOR_HYSTERESIS: u32 = 4;
+/// Цвет строк одного снимка в пределах этого порога считается одним цветом (шум акрила).
+const ROW_NOISE: u32 = 3;
+/// Все строки в пределах этого порога от медианы: заголовок ровный, красим накладку одним цветом.
+const FLAT_ROWS: u32 = 8;
+/// Консоль: пиксель заголовка «свой», если отличается от медианы строки не больше чем на столько.
+const CONSOLE_PIXEL: u32 = 10;
+/// Консоль: сколько процентов пикселей должно быть «своими» (остальное значки кнопок и подсветка).
+const CONSOLE_AGREE: u32 = 70;
+/// Консоль: после отказа (заголовок не ровный) снова пробуем не раньше этого.
+const CONSOLE_RETRY: Duration = Duration::from_secs(15);
 /// Сколько накладка может быть спрятана на время анимации джинна, если конец анимации потерялся.
 const ANIMATION_HOLD: Duration = Duration::from_secs(4);
 /// Пересоздавать накладку, спрятанную системой (cloak), не чаще этого.
@@ -145,6 +167,25 @@ const SKIP_CLASSES: [&str; 15] = [
     "ApplicationManager_ImmersiveShellWindow", "TopLevelWindowForOverflowXamlIsland", "NotifyIconOverflowWindow",
     "Shell_InputSwitchTopLevelWindow", "TaskListThumbnailWnd", "LockScreenControllerProxyWindow",
 ];
+/// Консоли: conhost, Windows Terminal (вкладки, акрил и Mica), PowerShell ISE (класс начинается с
+/// HwndWrapper[PowerShell_ISE). Заголовок у них часто не ровный, поэтому подложку берём осторожно,
+/// а если ровного цвета нет, светофоры на таком окне не показываем. Настройка traffic_lights_console:
+/// 0 выключает светофоры на консолях, 1 включает всегда без проверки ровности, иначе (по умолчанию)
+/// автоматический режим с проверкой.
+const CONSOLE_CLASSES: [&str; 2] = ["ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS"];
+const CONSOLE_OFF: u8 = 0;
+const CONSOLE_FORCED: u8 = 1;
+const CONSOLE_AUTO: u8 = 2;
+static CONSOLE_MODE: AtomicU8 = AtomicU8::new(CONSOLE_AUTO);
+
+fn console_mode() -> u8 {
+    CONSOLE_MODE.load(Ordering::Relaxed)
+}
+
+fn is_console(class: &str) -> bool {
+    CONSOLE_CLASSES.contains(&class) || class.starts_with("HwndWrapper[PowerShell_ISE")
+}
+
 /// Движки и известные игры: светофоры в играх не нужны.
 const GAME_CLASSES: [&str; 15] = [
     "UnityWndClass", "UnrealWindow", "SDL_app", "GLFW30", "Valve001", "WINDOWSCLIENT", "Roblox", "LWJGL",
@@ -366,6 +407,14 @@ struct Target {
     probe: Option<(usize, Vec<u32>)>,
     /// Когда сверять полоску в следующий раз.
     probe_at: Option<Instant>,
+    /// Первый снимок, отличавшийся от запомненного: ждёт подтверждения вторым снимком.
+    probe_next: Option<Vec<u32>>,
+    /// Консольное окно (conhost, Terminal, ISE).
+    console: bool,
+    /// Подложка консоли не ровная: до этого момента накладку не показываем.
+    rejected_until: Option<Instant>,
+    /// Отказ уже записан в журнал.
+    rejected_noted: bool,
 }
 
 struct Hook(HWINEVENTHOOK);
@@ -737,8 +786,15 @@ unsafe fn capturable(target: HWND, rect: RECT) -> bool {
 
 // ---------------- снимок заголовка ----------------
 
+/// Снимок заголовка: цвет каждой строки и доля пикселей, совпавших с цветом своей строки.
+struct Shot {
+    rows: Vec<u32>,
+    /// Проценты (0..=100). Низкая доля: под областью градиент, вкладки, акрил или рисунок.
+    agree: u32,
+}
+
 /// Один BitBlt с экрана, потом медиана по открытым пикселям каждой строки.
-unsafe fn capture_rows(rect: RECT, holes: &[RECT]) -> Option<Vec<u32>> {
+unsafe fn capture_rows(rect: RECT, holes: &[RECT]) -> Option<Shot> {
     let (w, h) = (width(rect), height(rect));
     if w <= 0 || h <= 0 || w * h > 120_000 {
         return None;
@@ -752,6 +808,7 @@ unsafe fn capture_rows(rect: RECT, holes: &[RECT]) -> Option<Vec<u32>> {
     ReleaseDC(None, screen);
     copied.ok()?;
     let mut rows = Vec::with_capacity(h as usize);
+    let (mut same, mut total) = (0u64, 0u64);
     for (y, row) in surface.pixels().chunks(w as usize).enumerate() {
         let open = open_row(rect, holes, rect.top + y as i32);
         if !enough_open(&open) {
@@ -760,15 +817,80 @@ unsafe fn capture_rows(rect: RECT, holes: &[RECT]) -> Option<Vec<u32>> {
         let mut colors: Vec<u32> =
             row.iter().zip(&open).filter(|(_, &open)| open).map(|(pixel, _)| pixel & 0xFF_FFFF).collect();
         colors.sort_unstable_by_key(|&rgb| luma(rgb));
-        rows.push(colors[colors.len() / 2]);
+        let median = colors[colors.len() / 2];
+        same += colors.iter().filter(|&&rgb| near_color(rgb, median, CONSOLE_PIXEL)).count() as u64;
+        total += colors.len() as u64;
+        rows.push(median);
     }
-    Some(rows)
+    Some(Shot { rows: calm_rows(rows), agree: (same * 100 / total.max(1)) as u32 })
+}
+
+/// Убирает шум между строками одного снимка. Если все строки почти одного цвета, заголовок ровный и
+/// красится одним цветом: иначе дизеринг Mica и акрила даёт полосы по ±1-3 уровня. Настоящие границы
+/// (линия под заголовком, смена цвета) сохраняются.
+fn calm_rows(rows: Vec<u32>) -> Vec<u32> {
+    if rows.is_empty() {
+        return rows;
+    }
+    let mut sorted = rows.clone();
+    sorted.sort_unstable_by_key(|&rgb| luma(rgb));
+    let median = sorted[sorted.len() / 2];
+    if rows.iter().all(|&rgb| near_color(rgb, median, FLAT_ROWS)) {
+        return vec![median; rows.len()];
+    }
+    let mut out = rows.clone();
+    for i in 1..out.len() {
+        if near_color(rows[i], out[i - 1], ROW_NOISE) {
+            out[i] = out[i - 1];
+        }
+    }
+    out
+}
+
+/// Новый цвет почти не отличается от прежнего: оставляем прежний, чтобы накладка не дрожала.
+fn steady(old: Option<&Vec<u32>>, rows: Vec<u32>) -> Vec<u32> {
+    match old {
+        Some(old) if old.len() == rows.len() && old.iter().zip(&rows).all(|(a, b)| near_color(*a, *b, COLOR_HYSTERESIS)) => {
+            old.clone()
+        }
+        _ => rows,
+    }
+}
+
+/// Консольный заголовок годится для подложки: строки почти одного цвета (допускаем пару крайних
+/// строк с границей), и почти все пиксели совпадают с цветом своей строки.
+fn console_flat(shot: &Shot) -> bool {
+    if shot.rows.is_empty() || shot.agree < CONSOLE_AGREE {
+        return false;
+    }
+    let mut sorted = shot.rows.clone();
+    sorted.sort_unstable_by_key(|&rgb| luma(rgb));
+    let median = sorted[sorted.len() / 2];
+    let odd = shot.rows.iter().filter(|&&rgb| !near_color(rgb, median, FLAT_ROWS * 2)).count();
+    odd <= (shot.rows.len() / 10).max(2)
+}
+
+/// Окно с общей прозрачностью (слоёное, альфа меньше 100%): заголовок просвечивает, и снятый цвет
+/// перестаёт совпадать, как только окно сдвинется.
+unsafe fn translucent(hwnd: HWND) -> bool {
+    let ex = WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);
+    if !ex.contains(WS_EX_LAYERED) {
+        return false;
+    }
+    let (mut alpha, mut flags) = (255u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+    GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha as *mut u8), Some(&mut flags as *mut _)).is_ok()
+        && flags.0 & LWA_ALPHA.0 != 0
+        && alpha < 250
 }
 
 /// Снимок заголовка под прямоугольником с учётом окон выше цели.
-unsafe fn capture_clear(target: HWND, rect: RECT) -> Option<Vec<u32>> {
+unsafe fn capture_shot(target: HWND, rect: RECT) -> Option<Shot> {
     let holes = occluders(target, rect)?;
     capture_rows(rect, &holes)
+}
+
+unsafe fn capture_clear(target: HWND, rect: RECT) -> Option<Vec<u32>> {
+    capture_shot(target, rect).map(|shot| shot.rows)
 }
 
 /// Радиус скругления углов окна в пикселях (0: углы прямые). Windows 11 не скругляет развёрнутые и
@@ -1149,6 +1271,18 @@ unsafe fn sync(s: &mut State, index: usize, sample: bool) -> bool {
     if !t.visible && shown_at.get(&key(hwnd)).is_some_and(|at| now < *at + OPEN_ANIMATION) {
         return true;
     }
+    // Консоль с неровным заголовком (акрил, градиент, вкладки) или с общей прозрачностью: подложка не
+    // совпала бы с настоящим заголовком, поэтому светофоры не показываем, пока это так.
+    if t.console && console_mode() == CONSOLE_AUTO {
+        if translucent(hwnd) {
+            hide(t);
+            return true;
+        }
+        if t.rejected_until.is_some_and(|until| now < until) {
+            hide(t);
+            return true;
+        }
+    }
 
     let active = hwnd == *foreground;
     let state = active as usize;
@@ -1165,7 +1299,24 @@ unsafe fn sync(s: &mut State, index: usize, sample: bool) -> bool {
         } else {
             // Накладка скрыта: снимаем сам заголовок под кнопками (закрытые другими окнами части не в счёт).
             t.blind = None;
-            if let Some(rows) = capture_clear(hwnd, area) {
+            if let Some(shot) = capture_shot(hwnd, area) {
+                if t.console && console_mode() == CONSOLE_AUTO && !console_flat(&shot) {
+                    palette.rows[state] = None;
+                    palette.stale[state] = false;
+                    palette.recapture[state] = false;
+                    t.rejected_until = Some(now + CONSOLE_RETRY);
+                    if !t.rejected_noted {
+                        t.rejected_noted = true;
+                        crate::log(&format!(
+                            "Светофоры: заголовок консоли {:#x} не ровный (совпало {}%), накладка не показана; \
+                             traffic_lights_console=1 включает её принудительно",
+                            key(hwnd), shot.agree,
+                        ));
+                    }
+                    return true;
+                }
+                t.rejected_until = None;
+                let rows = steady(palette.rows[state].as_ref(), shot.rows);
                 let strip = strip_rect(area, frame.bounds, scale).and_then(|rect| capture_clear(hwnd, rect));
                 palette.strip = strip.is_some_and(|strip| similar(&strip, &rows));
                 palette.rows[state] = Some(rows);
@@ -1183,7 +1334,7 @@ unsafe fn sync(s: &mut State, index: usize, sample: bool) -> bool {
             None
         };
         if let Some(rows) = strip {
-            palette.rows[state] = Some(fit(&rows, layout.height));
+            palette.rows[state] = Some(steady(palette.rows[state].as_ref(), fit(&rows, layout.height)));
             palette.stale[state] = false;
         } else if palette.rows[state].is_none() || palette.recapture[state] {
             // Заголовок в этом состоянии ещё не видели (или тема сменилась), а полоске слева верить нельзя:
@@ -1316,7 +1467,10 @@ unsafe fn admissible(s: &mut State, hwnd: HWND) -> Option<u32> {
         return None;
     }
     let class = class_of(hwnd);
-    if SKIP_CLASSES.contains(&class.as_str()) || GAME_CLASSES.contains(&class.as_str()) {
+    if SKIP_CLASSES.contains(&class.as_str()) || GAME_CLASSES.contains(&class.as_str()) || crate::winlist::is_game_window(hwnd) {
+        return None;
+    }
+    if is_console(&class) && console_mode() == CONSOLE_OFF {
         return None;
     }
     if !s.self_elevated && *s.elevated.entry(pid).or_insert_with(|| elevated(pid)) {
@@ -1339,7 +1493,10 @@ unsafe fn try_track(s: &mut State, hwnd: HWND) {
     }
     let class = class_of(hwnd);
     let scale = scale_at(&outer, hwnd);
-    let source = if draws_own_caption(&class) {
+    // Windows Terminal без вкладок в заголовке рисует обычный заголовок DWM: тогда кнопки берём у DWM.
+    let terminal_native = class == "CASCADIA_HOSTING_WINDOW_CLASS"
+        && dwm_area(hwnd, outer, scale).is_some_and(|area| native_caption_visible(hwnd, area));
+    let source = if draws_own_caption(&class) && !terminal_native {
         Source::Uia
     } else {
         match dwm_area(hwnd, outer, scale) {
@@ -1379,6 +1536,10 @@ unsafe fn try_track(s: &mut State, hwnd: HWND) {
         resync: false,
         probe: None,
         probe_at: None,
+        probe_next: None,
+        console: is_console(&class),
+        rejected_until: None,
+        rejected_noted: false,
     });
     update_hooks(s);
 }
@@ -1520,7 +1681,7 @@ unsafe fn theme_changed(s: &mut State, full: bool) {
 
 /// Отложенная работа: новые окна, пересчёт всех накладок, z-порядок, таймеры.
 unsafe fn flush(s: &mut State) {
-    s.exclusive = SHQueryUserNotificationState().is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN);
+    s.exclusive = SHQueryUserNotificationState().is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN) || crate::winlist::user_busy_fullscreen();
     let foreground = GetForegroundWindow();
     if foreground != s.foreground {
         on_foreground(s, foreground);
@@ -1566,7 +1727,9 @@ unsafe fn check(s: &mut State) {
 /// с запомненной. Заметно изменилась (тема самого приложения, содержимое под заголовком): цвет под
 /// накладкой считаем устаревшим, и sync возьмёт его заново, по той же полоске без пряток накладки,
 /// а если полоске верить нельзя, снимет заголовок под накладкой. Активное окно раз в секунду,
-/// остальные видимые раз в несколько секунд.
+/// остальные видимые раз в несколько секунд. Против мерцания: разница должна подтвердиться вторым
+/// снимком в том же цвете, запомненный цвет не обновляется шумом, а у полоски, не похожей на заголовок,
+/// порог втрое выше (консоль с такой полоской не сверяется вовсе).
 unsafe fn probe_colors(s: &mut State) {
     let now = Instant::now();
     if !s.sizing.0.is_null()
@@ -1588,24 +1751,54 @@ unsafe fn probe_colors(s: &mut State) {
         let Some(rect) = strip_rect(area, frame.bounds, scale) else { continue };
         let Some(rows) = capture_clear(t.hwnd, rect) else { continue };
         let state = active as usize;
-        let differs = match &t.probe {
-            Some((was, old)) if *was == state && old.len() == rows.len() => {
-                let far = |a: u32, b: u32| (0..3).any(|c| ((a >> (8 * c)) & 0xFF).abs_diff((b >> (8 * c)) & 0xFF) > PROBE_DELTA);
-                let count = rows.iter().zip(old).filter(|(a, b)| far(**a, **b)).count();
-                count * 2 >= rows.len().max(1)
-            }
-            _ => false,
+        let trusted = palettes.get(&key(t.hwnd)).is_some_and(|palette| palette.strip);
+        // Полоска не похожа на заголовок (у консоли там вкладки или надпись): подсветка и переключение
+        // вкладок не должны перекрашивать накладку, реагируем только на большую разницу, и консоль
+        // с такой полоской не сверяем вовсе (цвет задают первый снимок, смена активности и темы).
+        if t.console && !trusted {
+            t.probe = Some((state, rows));
+            t.probe_next = None;
+            continue;
+        }
+        let delta = if trusted { PROBE_DELTA } else { PROBE_DELTA_LOOSE };
+        let far = |a: u32, b: u32| (0..3).any(|c| ((a >> (8 * c)) & 0xFF).abs_diff((b >> (8 * c)) & 0xFF) > delta);
+        let differs_from = |old: &Vec<u32>| {
+            old.len() == rows.len() && rows.iter().zip(old).filter(|(a, b)| far(**a, **b)).count() * 2 >= rows.len().max(1)
         };
+        let baseline = match &t.probe {
+            Some((was, old)) if *was == state => Some(old),
+            _ => None,
+        };
+        let Some(old) = baseline else {
+            t.probe = Some((state, rows));
+            t.probe_next = None;
+            continue;
+        };
+        if !differs_from(old) {
+            // Всё как было (или дрожание в пределах порога): запомненный цвет не трогаем, чтобы медленный
+            // сдвиг накапливался и в конце концов был замечен.
+            t.probe_next = None;
+            continue;
+        }
+        // Заметная разница нужна дважды подряд и в одном и том же цвете: одиночный снимок часто ловит
+        // подсветку, анимацию или перерисовку и приводил к лишней пересъёмке (мерцанию накладки).
+        let confirmed = t.probe_next.as_ref().is_some_and(|next| {
+            next.len() == rows.len() && rows.iter().zip(next).filter(|(a, b)| far(**a, **b)).count() * 4 < rows.len().max(1)
+        });
+        if !confirmed {
+            t.probe_next = Some(rows);
+            t.probe_at = Some(now + PROBE_CONFIRM);
+            continue;
+        }
         t.probe = Some((state, rows));
-        if differs {
-            if let Some(palette) = palettes.get_mut(&key(t.hwnd)) {
-                palette.stale[state] = true;
-                if !palette.strip {
-                    palette.recapture[state] = true;
-                    palette.next_blind = None;
-                }
-                changed = true;
+        t.probe_next = None;
+        if let Some(palette) = palettes.get_mut(&key(t.hwnd)) {
+            palette.stale[state] = true;
+            if !palette.strip {
+                palette.recapture[state] = true;
+                palette.next_blind = None;
             }
+            changed = true;
         }
     }
     if changed {
@@ -1625,7 +1818,7 @@ unsafe fn schedule_wake(s: &State) {
     consider(s.theme_since + ACTIVATION_SETTLE);
     s.rechecks.iter().copied().for_each(&mut consider);
     for t in &s.targets {
-        t.hidden_until.into_iter().chain(t.blind).for_each(&mut consider);
+        t.hidden_until.into_iter().chain(t.blind).chain(t.rejected_until).for_each(&mut consider);
         if !t.visible {
             if let Some(at) = s.shown_at.get(&key(t.hwnd)) {
                 consider(*at + OPEN_ANIMATION);
@@ -2390,13 +2583,20 @@ pub fn start(hinst: HINSTANCE) {
 }
 
 /// Ключи: traffic_lights (вкл. по умолчанию), traffic_lights_all (все окна, вкл. по умолчанию;
-/// 0: только активное окно).
+/// 0: только активное окно), traffic_lights_console (консоли: 0 выкл., 1 всегда, пусто: авто с
+/// проверкой ровного заголовка).
 pub fn reload_settings() {
     let Some(hinst) = INSTANCE.with(Cell::get) else {
         return;
     };
     let enabled = crate::setting("traffic_lights").as_deref() != Some("0");
     let all = crate::setting("traffic_lights_all").as_deref() != Some("0");
+    let console = match crate::setting("traffic_lights_console").as_deref() {
+        Some("0") => CONSOLE_OFF,
+        Some("1") => CONSOLE_FORCED,
+        _ => CONSOLE_AUTO,
+    };
+    let console_before = CONSOLE_MODE.swap(console, Ordering::Relaxed);
     if !enabled {
         stop(hinst);
         return;
@@ -2413,6 +2613,21 @@ pub fn reload_settings() {
         with_state(|s| unsafe { rescan(s) });
     } else {
         with_state(|s| unsafe {
+            if console != console_before {
+                // Режим консолей сменился: выключенные убираем, остальным заново снимаем цвет.
+                let mut index = 0;
+                while index < s.targets.len() {
+                    if s.targets[index].console && console == CONSOLE_OFF {
+                        remove(s, index);
+                    } else {
+                        let t = &mut s.targets[index];
+                        t.rejected_until = None;
+                        t.rejected_noted = false;
+                        index += 1;
+                    }
+                }
+                rescan(s);
+            }
             if s.all != all {
                 s.all = all;
                 if !all {

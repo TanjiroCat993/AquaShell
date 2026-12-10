@@ -3019,7 +3019,12 @@ impl Dock {
         };
         let dock = RECT { left, top: self.mon.bottom - self.visible_height(sh), right, bottom: self.mon.bottom };
         let coverage = winlist::dock_coverage(HMONITOR(self.hmon as *mut _), self.mon, dock);
-        let fullscreen = coverage == DockCoverage::Fullscreen;
+        let mut fullscreen = coverage == DockCoverage::Fullscreen;
+        // Игра на весь экран на миг теряет и возвращает окно (смена режима, запуск): держим «полный экран»,
+        // пока активное окно закрывает монитор, и не поднимаем док над ним.
+        if !fullscreen && winlist::foreground_fullscreen_on(self.mon) {
+            fullscreen = true;
+        }
         if self.fullscreen != fullscreen {
             crate::log(&format!("док {}x{}: полноэкранное окно {}", self.mon.left, self.mon.top, if fullscreen { "появилось" } else { "ушло" }));
         }
@@ -3027,13 +3032,17 @@ impl Dock {
         self.fullscreen = fullscreen;
         self.overlapped = sh.hide_mode == HideMode::Smart && coverage == DockCoverage::Window;
         self.evaluate_hide(sh);
-        if !self.fullscreen || (self.shown.target > 0.5 && self.cursor_at_edge()) {
-            self.raise_dock();
+        if !self.fullscreen {
+            self.raise_dock(false);
+        } else if self.shown.target > 0.5 && self.cursor_at_edge() {
+            self.raise_dock(true);
         }
     }
 
-    fn raise_dock(&self) {
-        if !crate::lockscreen::is_showing() {
+    /// force: выезд от края, который хочет пользователь. Без него док не накрывает полноэкранную игру
+    /// и не переставляется зря (каждая перестановка TOPMOST над игрой может выбить её из полного экрана).
+    fn raise_dock(&self, force: bool) {
+        if !crate::lockscreen::is_showing() && (force || winlist::should_raise_over_others(self.hwnd, false)) {
             unsafe {
                 let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
             }
@@ -3714,7 +3723,7 @@ impl Dock {
             self.shown.set(t);
             if v {
                 unsafe { let _ = KillTimer(Some(self.hwnd), T_EDGE); }
-                self.raise_dock();
+                self.raise_dock(self.fullscreen);
                 self.backdrop_fresh = self.backdrop.is_some();
             } else {
                 self.stop_pointer_hover();
@@ -4597,7 +4606,8 @@ impl Dock {
 
     /// Свёрнутое окно разворачиваем обратным джинном из значка (genie.rs), иначе как раньше.
     fn activate_win(&self, sh: &Shared, key: &str, h: isize) {
-        if unsafe { IsIconic(HWND(h as *mut _)).as_bool() } {
+        // Игре (эксклюзивный полный экран) анимацию джинна не рисуем: снимок D3D-окна пустой, окно просто разворачиваем.
+        if unsafe { IsIconic(HWND(h as *mut _)).as_bool() } && !winlist::is_game_window(HWND(h as *mut _)) {
             if let Some(r) = self.icon_rect_of(sh, key) {
                 if crate::genie::restore(h, r) {
                     return;
@@ -4629,7 +4639,11 @@ impl Dock {
                     self.last_minimized = None;
                     self.activate_win(sh, &t.key, h);
                 } else if windows().any(|h| h == fg) && !unsafe { IsIconic(HWND(fg as *mut _)).as_bool() } {
-                    if crate::genie::cancel_minimize(fg) {
+                    if winlist::is_game_window(HWND(fg as *mut _)) && winlist::covers_whole_monitor(HWND(fg as *mut _)) {
+                        // Игра на весь экран уже активна: клик по её значку в доке её не сворачивает (джинн и сворачивание
+                        // выбивают игру из полного экрана). Свернуть можно самой игрой или Alt+Tab.
+                        self.last_minimized = None;
+                    } else if crate::genie::cancel_minimize(fg) {
                         self.last_minimized = None;
                     } else {
                         self.last_minimized = Some((fg, Instant::now()));

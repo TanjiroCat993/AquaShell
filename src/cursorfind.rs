@@ -918,7 +918,8 @@ fn run() {
             if samples.len() >= 4 {
                 let v: Vec<Sample> = samples.iter().copied().collect();
                 k = unsafe { dpi_scale_at(pt) };
-                if shake_detected(&v, k) {
+                // в полноэкранной игре или видео большой курсор не показываем: topmost-окно и смена курсора мешают игре
+                if shake_detected(&v, k) && !crate::winlist::user_busy_fullscreen() {
                     if let Some(live) = unsafe { live_arrow_cursor() } {
                         refresh_skin(&mut skin);
                         if let Some(b) = unsafe { begin_show(&mut overlay, &mut skin, live, k) } {

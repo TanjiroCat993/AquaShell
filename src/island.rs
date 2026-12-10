@@ -3011,7 +3011,9 @@ fn run_deferred() {
                     }
                     Act::Topmost(h) => {
                         // поверх экрана блокировки чёлку не поднимаем
-                        if !crate::lockscreen::is_showing() {
+                        // Не переставляем каждую секунду зря и не накрываем полноэкранную игру: перестановка TOPMOST над ней
+                        // может выбить игру из полного экрана.
+                        if !crate::lockscreen::is_showing() && crate::winlist::should_raise_over_others(h, true) {
                             let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
                         }
                     }

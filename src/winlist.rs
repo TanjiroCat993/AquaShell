@@ -196,6 +196,145 @@ fn monitor_of(h: HWND, minimized: bool) -> isize {
     }
 }
 
+// ---------------- игры и полноэкранные окна ----------------
+
+/// Классы окон игровых движков и известных игр.
+const GAME_CLASS: [&str; 15] = [
+    "UnityWndClass", "UnrealWindow", "SDL_app", "GLFW30", "Valve001", "WINDOWSCLIENT", "Roblox", "LWJGL",
+    "YYGameMakerYY", "Mf2MainClassTh", "Mf2MainClass", "Engine", "GLUT", "Direct3DWindowClass", "D3D Window",
+];
+/// Имена exe известных игр (нижний регистр).
+const GAME_EXE: [&str; 9] = [
+    "genshinimpact.exe", "yuanshen.exe", "starrail.exe", "zenlesszonezero.exe", "bh3.exe", "wuwa.exe",
+    "client-win64-shipping.exe", "fivem.exe", "cs2.exe",
+];
+/// Куски пути, по которым exe считается игрой (магазины игр и папки игр).
+const GAME_PATH: [&str; 6] = [
+    "\\steamapps\\common\\", "\\epic games\\", "\\genshin impact game\\", "\\games\\", "\\riot games\\", "\\battle.net\\",
+];
+
+static GAME_PIDS: std::sync::Mutex<Vec<(u32, bool)>> = std::sync::Mutex::new(Vec::new());
+
+fn exe_is_game(pid: u32) -> bool {
+    if let Ok(cache) = GAME_PIDS.lock() {
+        if let Some(&(_, game)) = cache.iter().find(|(p, _)| *p == pid) {
+            return game;
+        }
+    }
+    let exe = exe_path(pid);
+    let name = exe.rsplit('\\').next().unwrap_or("");
+    let game = !exe.is_empty() && (GAME_EXE.contains(&name) || GAME_PATH.iter().any(|p| exe.contains(p)));
+    if !exe.is_empty() {
+        if let Ok(mut cache) = GAME_PIDS.lock() {
+            if cache.len() > 256 {
+                cache.clear();
+            }
+            cache.push((pid, game));
+        }
+    }
+    game
+}
+
+/// Окно игры: по классу движка или по exe. Такие окна мы не двигаем, не накрываем своими и не вешаем на них накладки.
+pub(crate) fn is_game_window(h: HWND) -> bool {
+    if h.0.is_null() {
+        return false;
+    }
+    GAME_CLASS.contains(&class_name(h).as_str()) || exe_is_game(pid_of(h))
+}
+
+/// Windows считает, что на экране полноэкранное приложение, игра в D3D или презентация.
+pub(crate) fn user_busy_fullscreen() -> bool {
+    use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
+    unsafe {
+        SHQueryUserNotificationState()
+            .is_ok_and(|s| s == QUNS_BUSY || s == QUNS_RUNNING_D3D_FULL_SCREEN || s == QUNS_PRESENTATION_MODE)
+    }
+}
+
+fn frame_rect(h: HWND) -> Option<RECT> {
+    let mut r = RECT::default();
+    unsafe {
+        if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut r as *mut RECT).cast(), std::mem::size_of::<RECT>() as u32).is_err()
+            && GetWindowRect(h, &mut r).is_err()
+        {
+            return None;
+        }
+    }
+    (r.right > r.left && r.bottom > r.top).then_some(r)
+}
+
+fn monitor_rect_of(h: HWND) -> Option<RECT> {
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe { GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool().then_some(mi.rcMonitor) }
+}
+
+/// Окно закрывает весь свой монитор (полный экран, в том числе у игры с остатками рамки).
+pub(crate) fn covers_whole_monitor(h: HWND) -> bool {
+    let (Some(f), Some(m)) = (frame_rect(h), monitor_rect_of(h)) else { return false };
+    f.left <= m.left && f.top <= m.top && f.right >= m.right && f.bottom >= m.bottom
+}
+
+/// Активное окно не наше, не свёрнуто и закрывает весь монитор mon (кадр без рамки или игра).
+/// Нужно, чтобы не поднимать свои окна и не двигать чужие, пока игра входит в полный экран или держит его.
+pub(crate) fn foreground_fullscreen_on(mon: RECT) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || IsIconic(fg).as_bool() || pid_of(fg) == GetCurrentProcessId() {
+            return false;
+        }
+        let cls = class_name(fg);
+        if SKIP_CLASS.contains(&cls.as_str()) || cls == "ForegroundStaging" || cloak_flags(fg) != 0 {
+            return false;
+        }
+        let Some(f) = frame_rect(fg) else { return false };
+        if !(f.left <= mon.left && f.top <= mon.top && f.right >= mon.right && f.bottom >= mon.bottom) {
+            return false;
+        }
+        let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+        is_game_window(fg) || style & WS_CAPTION.0 != WS_CAPTION.0
+    }
+}
+
+/// Нужно ли поднимать наше TOPMOST-окно h выше соседей. Не нужно, если над ним нет чужих окон (своих: только при over_own).
+/// И не нужно, если над ним полноэкранная игра или окно на весь монитор: такое окно не накрываем,
+/// иначе эксклюзивный полный экран теряется и игру сворачивает.
+pub(crate) fn should_raise_over_others(h: HWND, over_own: bool) -> bool {
+    unsafe {
+        if GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0 {
+            return true;
+        }
+        let own = GetCurrentProcessId();
+        let mut need = false;
+        let mut cur = GetWindow(h, GW_HWNDPREV).ok();
+        for _ in 0..200 {
+            let Some(w) = cur.filter(|w| !w.0.is_null()) else { break };
+            cur = GetWindow(w, GW_HWNDPREV).ok();
+            if !IsWindowVisible(w).as_bool() || IsIconic(w).as_bool() {
+                continue;
+            }
+            if pid_of(w) == own {
+                // свои окна другого класса (строка меню над чёлкой) считаем, одноклассные (чёлки на двух экранах) нет: иначе они бы перебивали друг друга
+                if over_own && class_name(w) != class_name(h) {
+                    need = true;
+                }
+                continue;
+            }
+            let ex = GetWindowLongW(w, GWL_EXSTYLE) as u32;
+            // прозрачные оверлеи и окна-инструменты (подсказки и подобное) полным экраном не считаем
+            if ex & (WS_EX_TRANSPARENT.0 | WS_EX_TOOLWINDOW.0) != 0 && !is_game_window(w) {
+                need = true;
+                continue;
+            }
+            if is_game_window(w) || (covers_whole_monitor(w) && GetWindowLongW(w, GWL_STYLE) as u32 & WS_CAPTION.0 != WS_CAPTION.0) {
+                return false;
+            }
+            need = true;
+        }
+        need
+    }
+}
+
 /// Окна как в Alt+Tab, в Z-порядке сверху вниз. Наши окна (этот процесс) не входят.
 pub fn list() -> Vec<AppWindow> {
     collect_windows(|h| cloak_flags(h) == 0)
@@ -252,9 +391,10 @@ unsafe extern "system" fn find_dock_window(h: HWND, arg: LPARAM) -> BOOL {
     let zoomed = IsZoomed(h).as_bool();
     // Браузеры на Chromium в F11 и в полноэкранном видео оставляют флаг «развёрнуто» (WS_MAXIMIZE),
     // поэтому развёрнутость не мешает: обычное развёрнутое окно не закрывает весь монитор (док и строка меню отнимают место).
-    let fullscreen = style & WS_CAPTION.0 != WS_CAPTION.0
-        && bounds.left <= mon.left && bounds.top <= mon.top
+    let covers_monitor = bounds.left <= mon.left && bounds.top <= mon.top
         && bounds.right >= mon.right && bounds.bottom >= mon.bottom;
+    // Игра на весь монитор считается полноэкранной и с остатками рамки (WS_CAPTION у окна на время запуска).
+    let fullscreen = covers_monitor && (style & WS_CAPTION.0 != WS_CAPTION.0 || is_game_window(h));
     let topmost = GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
     // Плавающие окна поверх приложений, в том числе браузерные мини-плееры.
     if (topmost && !fullscreen && !zoomed) || !is_on_current_desktop(h) {
@@ -486,6 +626,10 @@ unsafe extern "system" fn find_obstruction(h: HWND, arg: LPARAM) -> BOOL {
 }
 
 unsafe fn raise_past_fullscreen(h: HWND) {
+    // Окну игры TOPMOST не ставим и не снимаем: DXGI держит его сам, смена слоя выбивает игру из полного экрана.
+    if is_game_window(h) {
+        return;
+    }
     let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
     if !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
         return;
@@ -530,6 +674,13 @@ fn release_raised(keep: Option<isize>) {
 }
 
 pub fn minimize(hwnd: isize) {
+    // Игре джинн не рисуем (снимок D3D-окна пустой, лишние окна поверх выбивают из полного экрана).
+    if is_game_window(HWND(hwnd as *mut c_void)) {
+        if !minimize_now(hwnd) {
+            crate::log("winlist: Windows отклонила сворачивание окна");
+        }
+        return;
+    }
     if !crate::genie::request_minimize(hwnd) {
         if !minimize_now(hwnd) {
             crate::log("winlist: Windows отклонила сворачивание окна");
