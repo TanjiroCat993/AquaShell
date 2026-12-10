@@ -771,6 +771,10 @@ fn raise_islands() {
     unsafe {
         let _ = EnumWindows(Some(enum_islands), LPARAM(&mut v as *mut _ as isize));
         for h in v {
+            // Не переставляем зря и не накрываем полноэкранную игру: каждая перестановка TOPMOST над ней может выбить её из полного экрана.
+            if !winlist::should_raise_over_others(h, true) {
+                continue;
+            }
             let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         }
     }
@@ -953,7 +957,9 @@ fn fullscreen_foreground() -> Option<RECT> {
         }
         let style = GetWindowLongW(fg, GWL_STYLE) as u32;
         let ex = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
-        if style & WS_CAPTION.0 == WS_CAPTION.0 || (style & WS_THICKFRAME.0 != 0 && IsZoomed(fg).as_bool())
+        // Игра на весь монитор с остатками рамки на время запуска всё равно полноэкранная.
+        let game = winlist::is_game_window(fg);
+        if (!game && (style & WS_CAPTION.0 == WS_CAPTION.0 || (style & WS_THICKFRAME.0 != 0 && IsZoomed(fg).as_bool())))
             || ex & WS_EX_TRANSPARENT.0 != 0
         {
             return None;
@@ -1862,7 +1868,10 @@ impl Bars {
                 return;
             }
             let frame = frame_bounds(h, raw);
+            // Игры и всё, что Windows считает полным экраном (в том числе при запуске игры),
+            // не сдвигаем: сдвиг на высоту строки выбивает игру из полного экрана и сворачивает её.
             if frame.top >= strip.bottom || (!captioned && covers_monitor(frame, bar.mon))
+                || winlist::is_game_window(h) || winlist::user_busy_fullscreen() || winlist::foreground_fullscreen_on(bar.mon)
                 || cloaked(h) || !winlist::is_on_current_desktop(h)
             {
                 return;
