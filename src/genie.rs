@@ -712,6 +712,11 @@ fn remember(h: isize) {
     });
 }
 
+thread_local! {
+    /// Последнее активное окно (для журнала потери фокуса играми).
+    static LAST_FG: Cell<isize> = const { Cell::new(0) };
+}
+
 fn enqueue_minimize(h: isize, reason: Minimize) {
     PENDING.with(|p| {
         let mut p = p.borrow_mut();
@@ -779,11 +784,30 @@ fn handle_event(event: u32, h: isize, id_object: i32, id_child: i32) {
             if ex & WS_EX_TOOLWINDOW.0 != 0 && ex & WS_EX_APPWINDOW.0 == 0 {
                 return;
             }
+            // Игра свернулась сама (обычно потеряла фокус в полном экране): джинн не рисуем. Снимок D3D-окна
+            // выходит пиксельным, а окно анимации поверх экрана мешает игре вернуться в полный экран.
+            if crate::winlist::is_game_window(hw) {
+                crate::log(&format!("джинн: игра {} свернулась сама, анимацию не рисую; фокус у {}",
+                    crate::winlist::describe(hw), crate::winlist::describe(unsafe { GetForegroundWindow() })));
+                return;
+            }
+            // Пока на экране игра на весь монитор, чужие сворачивания (например лаунчер HoYoPlay после «Играть»)
+            // тоже без анимации: окно анимации поверх игры выбивает её из полного экрана.
+            if crate::winlist::fullscreen_game_visible() {
+                crate::log(&format!("джинн: на экране игра, сворачивание {} без анимации", crate::winlist::describe(hw)));
+                return;
+            }
             if !OWN_MINIMIZE.with(|m| m.borrow_mut().remove(&h).is_some_and(|t| t.elapsed() < MINIMIZE_WAIT)) {
                 enqueue_minimize(h, Minimize::WinEvent(Instant::now()));
             }
         }
         EVENT_SYSTEM_FOREGROUND => {
+            // Для разбора случаев «игра сама свернулась»: кто забрал фокус у игры.
+            let prev = LAST_FG.with(|c| c.replace(h));
+            if prev != 0 && prev != h && crate::winlist::is_game_window(hwnd_of(prev)) {
+                crate::log(&format!("фокус: игра {} отдала фокус окну {}",
+                    crate::winlist::describe(hwnd_of(prev)), crate::winlist::describe(hw)));
+            }
             remember(h);
             follow_process(pid_of(h));
         }

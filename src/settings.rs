@@ -12,6 +12,7 @@
 //! Каждая запись настройки сразу зовёт crate::settings_changed(): модули перечитывают ключи на лету.
 //! Плашка «Применится после перезапуска» только для ключей, которые без перезапуска не применить.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;
 #[cfg(not(test))]
@@ -75,6 +76,9 @@ const VIEW_TOP: f32 = 76.0;
 const ROW_H: f32 = 56.0;
 const ROW_CAP_H: f32 = 68.0;
 const ROW_CAPTURE_H: f32 = 96.0;
+/// строка набора иконок: превью 64 px
+const ROW_PACK_H: f32 = 84.0;
+const PACK_PREV: f32 = 64.0;
 const PADX: f32 = 16.0;
 /// значок слева в строке карточки: ширина места под него
 const ICON_W: f32 = 36.0;
@@ -120,13 +124,15 @@ pub const SECTION_WALLPAPER: usize = 6;
 pub const SECTION_LIGHTS: usize = 7;
 pub const SECTION_UPDATES: usize = 8;
 pub const SECTION_ABOUT: usize = 9;
-const N_SEC: usize = 10;
-const SECTIONS: [&str; N_SEC] = ["Чёлка", "Док", "Строка меню", "Пункт управления", "Стекло", "Экран блокировки", "Обои", "Светофоры", "Обновления", "Об AquaShell"];
+pub const SECTION_ICONS: usize = 10;
+pub const SECTION_PLUGINS: usize = 11;
+const N_SEC: usize = 12;
+const SECTIONS: [&str; N_SEC] = ["Чёлка", "Док", "Строка меню", "Пункт управления", "Стекло", "Экран блокировки", "Обои", "Светофоры", "Обновления", "Об AquaShell", "Иконки", "Плагины"];
 /// значки Segoe Fluent Icons
-const SECTION_GLYPH: [u16; N_SEC] = [0xE7F4, 0xE8A9, 0xE700, 0xE9E9, 0xE790, 0xE72E, 0xE91B, 0xE8A7, 0xE895, 0xE946];
+const SECTION_GLYPH: [u16; N_SEC] = [0xE7F4, 0xE8A9, 0xE700, 0xE9E9, 0xE790, 0xE72E, 0xE91B, 0xE8A7, 0xE895, 0xE946, 0xECAA, 0xEA86];
 /// порядок разделов в сайдбаре сверху вниз
 const SIDEBAR: [usize; N_SEC] = [
-    SECTION_NOTCH, SECTION_DOCK, SECTION_MENUBAR, SECTION_CCENTER, SECTION_GLASS, SECTION_LOCK, SECTION_WALLPAPER, SECTION_LIGHTS, SECTION_UPDATES, SECTION_ABOUT,
+    SECTION_NOTCH, SECTION_DOCK, SECTION_ICONS, SECTION_MENUBAR, SECTION_CCENTER, SECTION_GLASS, SECTION_LOCK, SECTION_WALLPAPER, SECTION_LIGHTS, SECTION_PLUGINS, SECTION_UPDATES, SECTION_ABOUT,
 ];
 const BANNER_TEXT: &str = "Применится после перезапуска";
 const LOCKSCREEN_PREVIEW: &str = "Показать";
@@ -219,6 +225,9 @@ enum Id {
     NotchMic,
     NotchOut,
     NotchLeave,
+    NotchClaude,
+    DiscordId,
+    DiscordConnect,
     Autostart,
     Menubar,
     MenubarAppMenus,
@@ -266,11 +275,25 @@ enum Id {
     UpdateCheck,
     UpdateCheckNow,
     UpdateInstall,
+    IconPack0,
+    IconPack1,
+    IconPack2,
+    IconPack3,
+    IconPack4,
+    IconPack5,
+    IconPack6,
+    IconPack7,
     Lockscreen,
     LockSounds,
     StartupSound,
     VolumeTick,
     LockscreenPreview,
+    PluginSurround,
+    PluginClaude,
+    PluginDiscord,
+    PluginOpenSurround,
+    PluginMixer,
+    PluginOpenFolder,
     OpenFolder,
     Restart,
     Exit,
@@ -281,17 +304,22 @@ const N_ID: usize = Id::BannerRestart as usize + 1;
 const ALL: [Id; N_ID] = {
     use Id::*;
     [
-        NotchSize, NotchHover, NotchVolume, NotchVolumeMs, NotchWings, NotchAllScreens, NotchClick, NotchStyle, NotchWidth, NotchCalls, NotchMic, NotchOut, NotchLeave, Autostart, Menubar, MenubarAppMenus, MenubarReserve, DockSize, MagOn, DockMag,
+        NotchSize, NotchHover, NotchVolume, NotchVolumeMs, NotchWings, NotchAllScreens, NotchClick, NotchStyle, NotchWidth, NotchCalls, NotchMic, NotchOut, NotchLeave, NotchClaude, DiscordId, DiscordConnect, Autostart, Menubar, MenubarAppMenus, MenubarReserve, DockSize, MagOn, DockMag,
         DockMode, DockSpacing, DockMargin, DockHideMode, DockHideAnim, DockHideDelay, DockMinAnim, DockMinAnimMs, DockLabels, DockBounce, DockDots, DockRunning, DockLock, DockPreview, DockPreviewSize, DockPreviewDelay,
         DockReserve, DockReservePx, DockHideTaskbar, DockVisible, DockLiquid, Accent, GlassMode, GlassWindowsVisible,
         GlassMenus, GlassPreview, GlassSettings, GlassAbout, GlassCalendar, GlassSound, GlassCcenter, GlassMixer, GlassNotify, GlassDialog,
-        TrafficLights, TrafficLightsAll, WallpaperGuard, UpdateCheck, UpdateCheckNow, UpdateInstall, Lockscreen, LockSounds, StartupSound, VolumeTick, LockscreenPreview, OpenFolder, Restart, Exit, BannerRestart,
+        TrafficLights, TrafficLightsAll, WallpaperGuard, UpdateCheck, UpdateCheckNow, UpdateInstall, IconPack0, IconPack1, IconPack2, IconPack3, IconPack4, IconPack5, IconPack6, IconPack7, Lockscreen, LockSounds, StartupSound, VolumeTick, LockscreenPreview, PluginSurround, PluginClaude, PluginDiscord, PluginOpenSurround, PluginMixer, PluginOpenFolder, OpenFolder, Restart, Exit, BannerRestart,
     ]
 };
 
 impl Id {
     fn idx(self) -> usize {
         self as usize
+    }
+    /// Номер места набора иконок (0..8), если это IconPackN.
+    fn pack_slot(self) -> Option<usize> {
+        let i = self.idx();
+        (Id::IconPack0.idx()..=Id::IconPack7.idx()).contains(&i).then(|| i - Id::IconPack0.idx())
     }
     fn is_dock(self) -> bool {
         (Id::DockSize.idx()..=Id::DockLiquid.idx()).contains(&self.idx())
@@ -317,6 +345,12 @@ const DOCK_MODES: [Opt; 4] = [
     opt("off", "Выключен", "Выключен"),
 ];
 const DOCK_OFF: usize = 3;
+/// состояние плагина (plugins.rs): ключ plugin_<id>
+const PLUGIN_STATES: [Opt; 3] = [
+    opt("auto", "Авто (включится, когда найдётся программа)", "Авто"),
+    opt("on", "Включён", "Вкл"),
+    opt("off", "Выключен", "Выкл"),
+];
 /// вид чёлки (island.rs, Style)
 const NOTCH_STYLES: [Opt; 4] = [
     opt("classic", "Классика", "Классика"),
@@ -401,6 +435,12 @@ fn spec(id: Id) -> Spec {
         NotchStyle => ch("notch_style", &NOTCH_STYLES, 0),
         NotchWidth => sl("notch_width", 0.8, 1.3, 0.05, 1.0, Unit::Pct),
         NotchCalls => tg("notch_calls", true),
+        NotchClaude => tg("island_claude", true),
+        PluginSurround => ch("plugin_surround", &PLUGIN_STATES, 0),
+        // обёртка над той же настройкой, что и переключатель в «Чёлке»
+        PluginClaude => tg("", true),
+        PluginMixer => tg("surround_mixer", true),
+        DiscordId | DiscordConnect => Spec { key: "", kind: Kind::Action, restart: false },
         NotchMic | NotchOut | NotchLeave => Spec {
             key: match id {
                 NotchMic => DISCORD_MIC_KEY,
@@ -463,7 +503,7 @@ fn spec(id: Id) -> Spec {
         LockSounds => tg(crate::lockscreen::LOCK_SOUNDS, true),
         StartupSound => tg(crate::lockscreen::STARTUP_SOUND, true),
         VolumeTick => tg(crate::sound::VOLUME_TICK, true),
-        LockscreenPreview | UpdateCheckNow | UpdateInstall | OpenFolder | Restart | Exit | BannerRestart => Spec { key: "", kind: Kind::Action, restart: false },
+        PluginDiscord | PluginOpenSurround | PluginOpenFolder | LockscreenPreview | UpdateCheckNow | UpdateInstall | OpenFolder | Restart | Exit | BannerRestart | IconPack0 | IconPack1 | IconPack2 | IconPack3 | IconPack4 | IconPack5 | IconPack6 | IconPack7 => Spec { key: "", kind: Kind::Action, restart: false },
     }
 }
 
@@ -500,6 +540,8 @@ impl Values {
             let sp = spec(id);
             v[id.idx()] = match sp.kind {
                 Kind::Toggle(_) if id == Id::Autostart => autostart as i32 as f32,
+                // тот же ключ, что у «Показывать работу Claude в чёлке»
+                Kind::Toggle(d) if id == Id::PluginClaude => flag("island_claude", d) as i32 as f32,
                 Kind::Toggle(d) => flag(sp.key, d) as i32 as f32,
                 Kind::Slider { lo, hi, def, .. } => num(sp.key).unwrap_or(def).clamp(lo, hi),
                 Kind::Choice(..) if id == Id::GlassMode => glass_mode(get).choice() as f32,
@@ -578,6 +620,8 @@ impl Values {
         let dock_on = self.choice(DockMode) != DOCK_OFF;
         match id {
             NotchVolumeMs => self.on(NotchVolume),
+            PluginOpenSurround => crate::surround::is_installed(),
+            PluginMixer => crate::plugins::enabled(crate::plugins::ID_SURROUND),
             TrafficLightsAll => self.on(TrafficLights),
             MenubarAppMenus | MenubarReserve => self.on(Menubar),
             DockMode => true,
@@ -683,24 +727,21 @@ fn flag_str(b: bool) -> &'static str {
 }
 
 /// Записать настройку контрола id и сообщить модулям.
-fn persist(id: Id, v: &Values) {
+fn persist(id: Id, v: &Values) -> bool {
     let sp = spec(id);
-    match id {
+    let saved = match id {
         Id::Autostart => {
             autostart_set(v.on(id));
-            return;
+            return true;
         }
+        Id::PluginClaude => store_set("island_claude", flag_str(v.on(id))),
         Id::DockSize => {
-            store_set(sp.key, &v.slider_store(id));
-            if v.mag_set {
-                store_set("dock_mag", &v.slider_store(Id::DockMag));
-            }
+            store_set(sp.key, &v.slider_store(id)) && (!v.mag_set || store_set("dock_mag", &v.slider_store(Id::DockMag)))
         }
         Id::DockMode => {
             // и старый ключ «dock», пока его читает док
             let val = DOCK_MODES[v.choice(id).min(DOCK_MODES.len() - 1)].val;
-            store_set("dock_mode", val);
-            store_set("dock", val);
+            store_set("dock_mode", val) && store_set("dock", val)
         }
         _ => match sp.kind {
             Kind::Toggle(_) => store_set(sp.key, flag_str(v.on(id))),
@@ -708,22 +749,36 @@ fn persist(id: Id, v: &Values) {
             Kind::Choice(opts, _) => store_set(sp.key, opts[v.choice(id).min(opts.len() - 1)].val),
             Kind::Accent => store_set(sp.key, ACCENTS[v.choice(id).min(ACCENTS.len() - 1)].0),
             Kind::Hotkey => store_set(sp.key, &v.hotkey(id).map(|key| key.store()).unwrap_or_else(|| "off".into())),
-            Kind::Action => return,
+            Kind::Action => return false,
         },
+    };
+    if saved {
+        notify_changed();
     }
-    notify_changed();
+    saved
+}
+
+thread_local! {
+    /// «Вставить» ID приложения Discord: в буфере обмена не нашлось ID
+    static DISCORD_CLIP_FAIL: Cell<bool> = const { Cell::new(false) };
 }
 
 // ---------------- хранилище (в тестах: отдельный временный файл) ----------------
 
 #[cfg(not(test))]
 fn store_get(key: &str) -> Option<String> {
-    crate::setting(key)
+    use crate::plugins::{self, ID_CLAUDE, ID_SURROUND};
+    match key {
+        "plugin_surround" => Some(plugins::state(ID_SURROUND).key().into()),
+        "island_claude" => Some(flag_str(plugins::enabled(ID_CLAUDE)).into()),
+        "surround_mixer" => Some(flag_str(plugins::show_mixer()).into()),
+        _ => crate::setting(key),
+    }
 }
 
 #[cfg(not(test))]
-fn store_set(key: &str, value: &str) {
-    crate::set_setting(key, value)
+fn store_set(key: &str, value: &str) -> bool {
+    matches!(crate::update_setting(key, value, |_| true), Ok(true))
 }
 
 #[cfg(not(test))]
@@ -761,16 +816,9 @@ fn store_get(key: &str) -> Option<String> {
 
 /// Та же логика, что crate::set_setting, но в тестовый файл.
 #[cfg(test)]
-fn store_set(key: &str, value: &str) {
+fn store_set(key: &str, value: &str) -> bool {
     let path = test_path();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut lines: Vec<String> = text
-        .lines()
-        .filter(|l| l.split_once('=').map(|(k, _)| k.trim() != key).unwrap_or(!l.trim().is_empty()))
-        .map(|l| l.to_string())
-        .collect();
-    lines.push(format!("{key}={value}"));
-    let _ = std::fs::write(path, lines.join("\n") + "\n");
+    crate::update_setting_at(&path, key, value, |_| true, |_| {}).unwrap_or(false)
 }
 
 // ---------------- автозапуск (реестр через reg.exe, в фоне) ----------------
@@ -857,6 +905,27 @@ fn autostart_set(on: bool) {
     store_set("test_autostart", flag_str(on));
 }
 
+/// Подпись строки плагина: статус и короткое описание.
+fn plugin_caption(id: &str) -> String {
+    let st = crate::plugins::status(id);
+    let desc = crate::plugins::official(id).map(|p| p.desc).unwrap_or("");
+    if desc.is_empty() || st.chars().count() + desc.chars().count() > 70 {
+        st
+    } else {
+        format!("{st} · {desc}")
+    }
+}
+
+/// Сводка статусов плагинов и ревизия списка: изменилась, значит пора перерисовать раздел.
+fn plugins_sig() -> String {
+    let mut s = format!("{}", crate::plugins::revision());
+    for p in crate::plugins::OFFICIAL.iter() {
+        s.push('|');
+        s.push_str(&crate::plugins::status(p.id));
+    }
+    s
+}
+
 fn open_folder() {
     let Ok(base) = std::env::var("LOCALAPPDATA") else { return };
     let dir = format!("{base}\\AquaShell");
@@ -882,6 +951,8 @@ enum Ctl {
     Drop(Id),
     Hotkey(Id),
     Accent(Id),
+    /// набор иконок: плитка с превью и отметкой выбора
+    Pack(Id),
     Button(Id, &'static str, Tone),
     Link(Id, &'static str),
     Value(&'static str),
@@ -890,18 +961,18 @@ enum Ctl {
 impl Ctl {
     fn id(&self) -> Option<Id> {
         match *self {
-            Ctl::Toggle(i) | Ctl::Slider(i) | Ctl::Seg(i) | Ctl::Drop(i) | Ctl::Hotkey(i) | Ctl::Accent(i) | Ctl::Button(i, ..) | Ctl::Link(i, _) => Some(i),
+            Ctl::Toggle(i) | Ctl::Slider(i) | Ctl::Seg(i) | Ctl::Drop(i) | Ctl::Hotkey(i) | Ctl::Accent(i) | Ctl::Pack(i) | Ctl::Button(i, ..) | Ctl::Link(i, _) => Some(i),
             Ctl::Value(_) => None,
         }
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Row {
     y: f32,
     h: f32,
-    label: &'static str,
-    caption: Option<&'static str>,
+    label: Cow<'static, str>,
+    caption: Option<Cow<'static, str>>,
     ctl: Ctl,
     /// значок слева (Segoe Fluent Icons)
     icon: u16,
@@ -916,7 +987,12 @@ fn row_glyph(ctl: Ctl) -> Option<u16> {
         NotchHover => 0xE916,
         NotchVolume | NotchVolumeMs | VolumeTick => 0xE767,
         NotchWings | LockSounds | StartupSound => 0xE8D6,
-        NotchCalls => 0xE717,
+        NotchCalls | DiscordId | DiscordConnect => 0xE717,
+        NotchClaude | PluginClaude => 0xE943,
+        PluginSurround | PluginOpenSurround => 0xE767,
+        PluginMixer => 0xE9E9,
+        PluginDiscord => 0xE717,
+        PluginOpenFolder => 0xE838,
         NotchMic | NotchOut | NotchLeave => 0xE720,
         Autostart | Exit => 0xE7E8,
         DockMinAnim | DockMinAnimMs => 0xE921,
@@ -953,9 +1029,10 @@ struct Builder {
     lay: Lay,
 }
 
-fn row_height(ctl: Ctl, caption: Option<&'static str>) -> f32 {
+fn row_height(ctl: Ctl, caption: Option<&str>) -> f32 {
     match ctl {
         Ctl::Toggle(Id::GlassWindowsVisible) => ROW_CAPTURE_H,
+        Ctl::Pack(_) => ROW_PACK_H,
         _ if caption.is_some() => ROW_CAP_H,
         _ => ROW_H,
     }
@@ -974,14 +1051,17 @@ impl Builder {
         self.start = self.y;
     }
     fn row(&mut self, label: &'static str, caption: Option<&'static str>, ctl: Ctl) {
-        let h = row_height(ctl, caption);
+        self.row_text(label.into(), caption.map(Into::into), ctl);
+    }
+    fn row_text(&mut self, label: Cow<'static, str>, caption: Option<Cow<'static, str>>, ctl: Ctl) {
+        let h = row_height(ctl, caption.as_deref());
         let icon = row_glyph(ctl).unwrap_or(self.icon);
         self.lay.rows.push(Row { y: self.y, h, label, caption, ctl, icon });
         self.y += h;
     }
     /// готовая строка из другого раздела (поиск): положение пересчитываем, значок оставляем
     fn push(&mut self, r: &Row) {
-        self.lay.rows.push(Row { y: self.y, ..*r });
+        self.lay.rows.push(Row { y: self.y, ..r.clone() });
         self.y += r.h;
     }
     fn end(&mut self) {
@@ -1016,12 +1096,18 @@ fn layout(section: usize) -> Lay {
             b.row("Время показа громкости", None, Ctl::Slider(NotchVolumeMs));
             b.row("Звук при изменении громкости", Some("Короткий «тук» с новой громкостью"), Ctl::Toggle(VolumeTick));
             b.row("Музыка в свёрнутой чёлке", Some("Обложка и полоски по бокам"), Ctl::Toggle(NotchWings));
+            b.row("Показывать работу Claude в чёлке", Some("Таймер ответа и что Claude сейчас делает"), Ctl::Toggle(NotchClaude));
             b.row("Звонки Discord и Telegram", Some("Кружок сбоку, микрофон и звук в один клик"), Ctl::Toggle(NotchCalls));
             b.row("Сочетание Discord: микрофон", Some("Не задано"), Ctl::Hotkey(NotchMic));
             b.row("Сочетание Discord: не слышать", Some("Не задано"), Ctl::Hotkey(NotchOut));
             b.row("Сочетание Discord: покинуть звонок", Some("Не задано"), Ctl::Hotkey(NotchLeave));
             b.end();
             b.note("Назначьте такие же сочетания в Discord в разделе «Горячие клавиши»");
+            b.card(Some("Discord напрямую"));
+            b.row("Discord: ID приложения", Some("Не задан"), Ctl::Button(DiscordId, "Вставить", Tone::Plain));
+            b.row("Подключить Discord", Some("Не подключено"), Ctl::Button(DiscordConnect, "Подключить", Tone::Plain));
+            b.end();
+            b.note("Скопируйте Application ID в Discord Developer Portal и нажмите «Вставить»");
             b.card(Some("Экраны и мышь"));
             b.row("Чёлка на всех экранах", None, Ctl::Toggle(NotchAllScreens));
             b.row("Пропускать клики к окнам под чёлкой", Some("Свёрнутая чёлка не мешает нажимать на окна"), Ctl::Toggle(NotchClick));
@@ -1070,6 +1156,20 @@ fn layout(section: usize) -> Lay {
             b.row("Видно на скриншотах", Some("Стекло берёт обои, зато док виден на снимках экрана"), Ctl::Toggle(DockVisible));
             b.row("Жидкое стекло при наведении", None, Ctl::Toggle(DockLiquid));
             b.end();
+        }
+        SECTION_ICONS => {
+            let packs = crate::iconthemes::list();
+            b.card(None);
+            for (slot, p) in packs.iter().take(crate::iconthemes::MAX_PACKS).enumerate() {
+                let id = ALL[Id::IconPack0.idx() + slot];
+                let cap = if p.author.is_empty() { String::new() } else { format!("Автор: {}", p.author) };
+                b.row(crate::iconthemes::intern(&p.name), Some(crate::iconthemes::intern(&cap)), Ctl::Pack(id));
+            }
+            b.end();
+            b.note("Иконки папок в проводнике обновятся сразу или после перезагрузки");
+            if packs.len() <= 1 {
+                b.note("Других наборов нет: положите папки с pack.json в dev-tools\\icon-packs");
+            }
         }
         SECTION_MENUBAR => {
             b.card(None);
@@ -1130,6 +1230,27 @@ fn layout(section: usize) -> Lay {
             b.end();
             b.note("Функция экспериментальная");
         }
+        SECTION_PLUGINS => {
+            b.card(Some("Официальные"));
+            b.row("Surround 5.1", Some(crate::plugins::OFFICIAL[0].desc), Ctl::Drop(PluginSurround));
+            b.row("Открыть панель Surround", Some("Громкость колонок, темы и настройки звука"), Ctl::Button(PluginOpenSurround, "Открыть панель Surround", Tone::Plain));
+            b.row("Колонки 5.1 в микшере", Some("Шесть ползунков громкости колонок в микшере приложений, когда Surround работает"), Ctl::Toggle(PluginMixer));
+            b.row("Активность Claude", Some(crate::plugins::OFFICIAL[1].desc), Ctl::Toggle(PluginClaude));
+            b.row("Discord", Some(crate::plugins::OFFICIAL[2].desc), Ctl::Button(PluginDiscord, "Настроить", Tone::Plain));
+            b.end();
+            b.note("От AquaShell: встроены в программу и обновляются вместе с ней");
+            b.card(Some("Неофициальные"));
+            let extra = crate::plugins::unofficial();
+            if extra.is_empty() {
+                b.row("Пока нет", Some("Пока нет. Положи плагин в папку plugins"), Ctl::Value(""));
+            }
+            for u in extra {
+                b.row_text(u.name.into(), Some(u.caption.into()), Ctl::Value("Неофициальный"));
+            }
+            b.row("Папка плагинов", Some("%LOCALAPPDATA%\\AquaShell\\plugins"), Ctl::Link(PluginOpenFolder, "Открыть папку плагинов"));
+            b.end();
+            b.note("Запуск сторонних плагинов появится позже");
+        }
         SECTION_UPDATES => {
             b.card(None);
             b.row("Проверять обновления автоматически", Some("В фоне, примерно раз в шесть часов"), Ctl::Toggle(UpdateCheck));
@@ -1167,7 +1288,7 @@ fn search(query: &str) -> Lay {
         let hits: Vec<&Row> = src
             .rows
             .iter()
-            .filter(|r| r.label.to_lowercase().contains(&q) || r.caption.is_some_and(|c| c.to_lowercase().contains(&q)))
+            .filter(|r| r.label.to_lowercase().contains(&q) || r.caption.as_deref().is_some_and(|c| c.to_lowercase().contains(&q)))
             .collect();
         if hits.is_empty() {
             continue;
@@ -1190,6 +1311,10 @@ fn default_bw() -> [f32; N_ID] {
     b[Id::LockscreenPreview.idx()] = 110.0;
     b[Id::UpdateCheckNow.idx()] = 120.0;
     b[Id::UpdateInstall.idx()] = 120.0;
+    b[Id::PluginSurround.idx()] = 110.0;
+    b[Id::PluginOpenSurround.idx()] = 200.0;
+    b[Id::PluginDiscord.idx()] = 110.0;
+    b[Id::PluginOpenFolder.idx()] = 170.0;
     b
 }
 
@@ -1203,6 +1328,7 @@ fn ctl_rect(row: &Row, bw: &[f32; N_ID]) -> D2D_RECT_F {
         Ctl::Seg(id) => rect(r - bw[id.idx()], cy - 13.0, r, cy + 13.0),
         Ctl::Drop(id) => rect(r - bw[id.idx()], cy - DROP_H / 2.0, r, cy + DROP_H / 2.0),
         Ctl::Hotkey(_) => rect(r - 154.0, cy - 13.0, r, cy + 13.0),
+        Ctl::Pack(_) => rect(r - 24.0, cy - 12.0, r, cy + 12.0),
         Ctl::Accent(_) => rect(r - ACC_STEP * ACCENTS.len() as f32, cy - ACC_STEP / 2.0, r, cy + ACC_STEP / 2.0),
         Ctl::Button(id, ..) => rect(r - bw[id.idx()], cy - 13.0, r, cy + 13.0),
         Ctl::Link(id, _) => rect(r - bw[id.idx()], cy - 10.0, r, cy + 10.0),
@@ -1326,7 +1452,7 @@ fn hit_test_q(lay: &Lay, x: f32, y: f32, scroll: f32, bw: &[f32; N_ID], banner: 
         }
         let zone = match row.ctl {
             // переключатель: вся строка
-            Ctl::Toggle(_) => rect(CL, row.y, CR, row.y + row.h),
+            Ctl::Toggle(_) | Ctl::Pack(_) => rect(CL, row.y, CR, row.y + row.h),
             Ctl::Slider(_) if wheel => rc,
             Ctl::Slider(_) => rect(rc.left - 10.0, rc.top - 12.0, rc.right + 10.0, rc.bottom + 12.0),
             Ctl::Accent(_) => inflate(rc, 2.0, 0.0),
@@ -1437,7 +1563,9 @@ impl GlassAppearance {
     pub(crate) fn load(elem: &str) -> Self {
         Self {
             style: glass_style(elem),
-            windows_visible: store_get("glass_windows_visible").as_deref() == Some("1"),
+            // Окно настроек всегда на обоях: с живым захватом экрана (окно исключено из захвата)
+            // у пользователя оно не доходило до экрана, хотя рисовалось (12.12).
+            windows_visible: elem == "settings" || store_get("glass_windows_visible").as_deref() == Some("1"),
         }
     }
 
@@ -1550,6 +1678,8 @@ struct Res {
     /// ширина самого длинного пункта меню выпадающего списка
     pop_w: [f32; N_ID],
     banner_tw: f32,
+    /// превью наборов иконок (id набора -> картинка), читаются один раз
+    pack_bmp: RefCell<std::collections::HashMap<String, Option<ID2D1Bitmap1>>>,
 }
 
 fn icon_family() -> PCWSTR {
@@ -1757,6 +1887,11 @@ impl Res {
         bw[Id::LockscreenPreview.idx()] = measure(dw, &f.btn, LOCKSCREEN_PREVIEW) + 30.0;
         bw[Id::UpdateCheckNow.idx()] = measure(dw, &f.btn, "Проверить") + 30.0;
         bw[Id::UpdateInstall.idx()] = measure(dw, &f.btn, "Установить") + 30.0;
+        bw[Id::PluginOpenSurround.idx()] = measure(dw, &f.btn, "Открыть панель Surround") + 30.0;
+        bw[Id::PluginDiscord.idx()] = measure(dw, &f.btn, "Настроить") + 30.0;
+        bw[Id::PluginOpenFolder.idx()] = measure(dw, &f.text, "Открыть папку плагинов") + 2.0;
+        bw[Id::DiscordId.idx()] = measure(dw, &f.btn, "Вставить") + 30.0;
+        bw[Id::DiscordConnect.idx()] = measure(dw, &f.btn, "Подключить") + 30.0;
         let mut pop_w = [200.0f32; N_ID];
         for id in ALL {
             if let Kind::Choice(opts, _) = spec(id).kind {
@@ -1772,7 +1907,7 @@ impl Res {
         }
         let banner_tw = measure(dw, &f.text, BANNER_TEXT);
         t.res = ms_since(t0);
-        Ok(Res { g, glass, outside_panel, brush, rim, lights, round, fade, panel, f, bw, pop_w, banner_tw })
+        Ok(Res { g, glass, outside_panel, brush, rim, lights, round, fade, panel, f, bw, pop_w, banner_tw, pack_bmp: RefCell::new(Default::default()) })
     }
 
     fn color(&self, c: D2D1_COLOR_F) -> &ID2D1SolidColorBrush {
@@ -1899,6 +2034,25 @@ impl Res {
     fn glyph(&self, g: u16, f: &IDWriteTextFormat, rc: D2D_RECT_F, c: D2D1_COLOR_F) {
         unsafe { self.g.d2d.DrawText(&[g], f, &rc, self.color(c), D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL) };
     }
+
+    /// Превью набора иконок (PNG из pack.json), кэш по id набора. None: картинки нет или она не читается.
+    fn pack_preview(&self, pack: &crate::iconthemes::Pack) -> Option<ID2D1Bitmap1> {
+        if let Some(b) = self.pack_bmp.borrow().get(&pack.id) {
+            return b.clone();
+        }
+        let bmp = pack.preview.as_ref().and_then(|p| crate::icons::from_file_plain(&p.to_string_lossy(), 192)).and_then(|ic| {
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                colorContext: ManuallyDrop::new(None),
+            };
+            unsafe { self.g.d2d.CreateBitmap(D2D_SIZE_U { width: ic.w, height: ic.h }, Some(ic.pixels.as_ptr() as *const _), ic.w * 4, &props).ok() }
+        });
+        self.pack_bmp.borrow_mut().insert(pack.id.clone(), bmp.clone());
+        bmp
+    }
 }
 
 fn white(a: f32) -> D2D1_COLOR_F {
@@ -1964,6 +2118,8 @@ struct Post {
     open_folder: bool,
     check_updates: bool,
     install_update: bool,
+    /// выбран набор иконок: применить системные иконки (запуск с правами администратора)
+    apply_icons: Option<String>,
     preview_lockscreen: bool,
     start_backdrop: bool,
     stop_backdrop: bool,
@@ -1984,6 +2140,8 @@ struct St {
     vals: Values,
     section: usize,
     lay: Lay,
+    /// выбранный набор иконок (id)
+    icon_theme: String,
     // пружины
     op: Spring,
     sc: Spring,
@@ -2021,6 +2179,8 @@ struct St {
     search_focus: bool,
     /// последний показанный статус обновлений (для перерисовки по таймеру)
     upd_status: String,
+    /// сводка статусов плагинов (раздел «Плагины» перерисовывается, когда она меняется)
+    plug_sig: String,
     drag: Option<Id>,
     /// перетаскивание бегунка прокрутки: (y мыши в начале, прокрутка в начале)
     sb_drag: Option<(f32, f32)>,
@@ -2030,6 +2190,9 @@ struct St {
     tracking: bool,
     active: bool,
     minimized: bool,
+    /// секунда после открытия, за которую уже записан кадр в лог (диагностика)
+    diag_sec: Option<u64>,
+    diag_t0: Instant,
     in_move: bool,
     closing: bool,
     after: After,
@@ -2045,6 +2208,8 @@ impl St {
     #[allow(clippy::too_many_arguments)]
     fn new(hwnd: HWND, s: f32, hmon: HMONITOR, mon: RECT, section: usize, bg: Bg, capture: bool, t: &mut Times) -> Result<St> {
         let t0 = Instant::now();
+        // свежий список наборов иконок (папку могли пополнить, пока окно было закрыто)
+        crate::iconthemes::rescan();
         let cached = autostart_cached();
         let vals = Values::load(&store_get, cached.unwrap_or(false));
         let appearance = GlassAppearance::load("settings");
@@ -2066,6 +2231,7 @@ impl St {
             vals,
             section,
             lay: layout(section),
+            icon_theme: store_get(crate::iconthemes::THEME_KEY).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).unwrap_or_else(|| crate::iconthemes::STANDARD.into()),
             // первый кадр уже видимый: появление начинается не с пустоты
             op: Spring::unit(0.80, 0.28, 0.92),
             sc: Spring::unit(0.975, 0.30, 0.86),
@@ -2096,6 +2262,7 @@ impl St {
             query: String::new(),
             search_focus: false,
             upd_status: String::new(),
+            plug_sig: plugins_sig(),
             drag: None,
             sb_drag: None,
             wheel: crate::ccenter::WheelAcc::new(),
@@ -2103,6 +2270,8 @@ impl St {
             tracking: false,
             active: true,
             minimized: false,
+            diag_sec: None,
+            diag_t0: Instant::now(),
             in_move: false,
             closing: false,
             after: After::Nothing,
@@ -2177,6 +2346,10 @@ impl St {
                 }
                 Kind::Choice(..) | Kind::Accent => set(&mut self.knob[i], self.vals.choice(id) as f32),
                 Kind::Action | Kind::Hotkey => {}
+            }
+            if let Some(slot) = id.pack_slot() {
+                let on = crate::iconthemes::list().get(slot).is_some_and(|p| p.id == self.icon_theme);
+                set(&mut self.knob[i], if on { 1.0 } else { 0.0 });
             }
             set(&mut self.en[i], if self.vals.enabled(id) { 1.0 } else { 0.0 });
         }
@@ -2253,7 +2426,7 @@ impl St {
     /// Таймер статуса обновлений: нужен, пока на экране раздел «Обновления» или результаты поиска.
     fn sync_upd_timer(&self) {
         unsafe {
-            if self.section == SECTION_UPDATES || self.searching() {
+            if self.section == SECTION_UPDATES || self.section == SECTION_PLUGINS || self.searching() {
                 SetTimer(Some(self.hwnd), T_UPD, 700, None);
             } else {
                 let _ = KillTimer(Some(self.hwnd), T_UPD);
@@ -2284,12 +2457,19 @@ impl St {
         self.content_a.snap(0.0);
         self.content_a.set(1.0);
         self.scroll.snap(0.0);
+        self.sync_layout();
+    }
+
+    fn sync_layout(&mut self) {
         self.hover = None;
         self.pressed = None;
         self.drag = None;
         self.sb_drag = None;
+        self.sync(false);
+        let max = self.max_scroll();
+        self.scroll.snap(self.scroll.target.clamp(0.0, max));
         // длинный раздел: на миг показываем полосу прокрутки, как macOS
-        if self.max_scroll() > 0.0 {
+        if max > 0.0 {
             self.sbar.set(1.0);
         } else {
             self.sbar.snap(0.0);
@@ -2307,6 +2487,8 @@ impl St {
         }
         self.set_section(section);
         self.need_frame = true;
+        self.diag_sec = None;
+        self.diag_t0 = Instant::now();
     }
 
     fn close(&mut self, after: After, post: &mut Post) {
@@ -2484,8 +2666,11 @@ impl St {
     }
 
     fn set_choice(&mut self, id: Id, i: usize) {
+        let previous = self.vals.choice(id);
         if self.vals.set_choice(id, i) {
-            persist(id, &self.vals);
+            if !persist(id, &self.vals) {
+                self.vals.set_choice(id, previous);
+            }
             self.sync(false);
         }
     }
@@ -2558,9 +2743,34 @@ impl St {
                 Id::Restart | Id::BannerRestart => self.close(After::Restart, post),
                 Id::Exit => self.close(After::Quit, post),
                 Id::OpenFolder => post.open_folder = true,
+                Id::PluginOpenFolder => crate::plugins::open_dir(),
+                Id::PluginOpenSurround => {
+                    crate::surround::open_panel();
+                }
+                Id::PluginDiscord => self.set_section(SECTION_NOTCH),
                 Id::UpdateCheckNow => post.check_updates = true,
                 Id::UpdateInstall => post.install_update = true,
                 Id::LockscreenPreview => post.preview_lockscreen = true,
+                Id::DiscordId => {
+                    let id = crate::discordrpc::clipboard_text().and_then(|t| crate::discordrpc::parse_client_id(&t));
+                    DISCORD_CLIP_FAIL.with(|f| f.set(id.is_none()));
+                    if let Some(id) = id {
+                        store_set(crate::discordrpc::CLIENT_ID_KEY, &id);
+                        notify_changed();
+                        crate::discordrpc::reload();
+                    }
+                }
+                Id::DiscordConnect => crate::discordrpc::connect(),
+                _ if id.pack_slot().is_some() => {
+                    let pack = id.pack_slot().and_then(|s| crate::iconthemes::list().get(s).cloned());
+                    if let Some(p) = pack.filter(|p| p.id != self.icon_theme) {
+                        self.icon_theme = p.id.clone();
+                        store_set(crate::iconthemes::THEME_KEY, &p.id);
+                        notify_changed();
+                        self.sync(false);
+                        post.apply_icons = Some(p.id.clone());
+                    }
+                }
                 Id::NotchMic | Id::NotchOut | Id::NotchLeave => {
                     if recording != Some(id) {
                         self.recording_hotkey = Some(id);
@@ -2583,8 +2793,16 @@ impl St {
                         }
                         Kind::Toggle(_) => {
                             if let Some(on) = self.vals.toggle(id) {
+                                let previous = self.vals;
                                 self.vals.set_toggle(id, !on);
-                                persist(id, &self.vals);
+                                // «Активность Claude» в плагинах и в «Чёлке»: одна и та же настройка
+                                if matches!(id, Id::NotchClaude | Id::PluginClaude) {
+                                    self.vals.set_toggle(Id::NotchClaude, !on);
+                                    self.vals.set_toggle(Id::PluginClaude, !on);
+                                }
+                                if !persist(id, &self.vals) {
+                                    self.vals = previous;
+                                }
                                 self.sync(false);
                             }
                         }
@@ -2654,6 +2872,18 @@ impl St {
         self.pull_backdrop();
         self.need_frame = false;
         self.backdrop_fresh = false;
+        let age = self.diag_t0.elapsed().as_secs();
+        if age < 4 && self.diag_sec != Some(age) {
+            self.diag_sec = Some(age);
+            let ready = self.res.as_ref().map(|r| r.glass.ready).unwrap_or(false);
+            crate::log(&format!(
+                "настройки: кадр {age} с, прозрачность {:.2}, масштаб {:.2}, стекло {}, фон готов {ready}, раздел {}",
+                self.op.value,
+                self.sc.value,
+                if self.appearance.live() { "живое" } else if self.appearance.wallpaper() { "обои" } else { "без фона" },
+                self.section
+            ));
+        }
         if !self.render(true) {
             post.destroy = true;
         }
@@ -2945,19 +3175,47 @@ impl St {
                 Ctl::Hotkey(id) if self.recording_hotkey == Some(id) => Some("Нажмите сочетание или Esc для отмены"),
                 Ctl::Hotkey(id) => {
                     hotkey_text = self.vals.hotkey(id).map(|key| key.label());
-                    hotkey_text.as_deref().or(row.caption)
+                    hotkey_text.as_deref().or(row.caption.as_deref())
                 }
                 Ctl::Button(Id::UpdateCheckNow, ..) => {
                     status_text = crate::updater::status();
                     Some(status_text.as_str())
                 }
-                _ => row.caption,
+                Ctl::Button(Id::DiscordId, ..) => {
+                    status_text = if DISCORD_CLIP_FAIL.with(|f| f.get()) {
+                        "В буфере обмена нет ID приложения (17-20 цифр)".to_string()
+                    } else {
+                        match crate::plugins::discord_id() {
+                            Some(id) => format!("ID: {}", id.trim()),
+                            None => "Не задан".to_string(),
+                        }
+                    };
+                    Some(status_text.as_str())
+                }
+                Ctl::Button(Id::DiscordConnect, ..) => Some(crate::discordrpc::status_text()),
+                Ctl::Drop(Id::PluginSurround) => {
+                    status_text = plugin_caption(crate::plugins::ID_SURROUND);
+                    Some(status_text.as_str())
+                }
+                Ctl::Toggle(Id::PluginClaude) => {
+                    status_text = plugin_caption(crate::plugins::ID_CLAUDE);
+                    Some(status_text.as_str())
+                }
+                Ctl::Button(Id::PluginDiscord, ..) => {
+                    status_text = plugin_caption(crate::plugins::ID_DISCORD);
+                    Some(status_text.as_str())
+                }
+                _ => row.caption.as_deref(),
             };
             // значок слева; у высокой строки с длинным пояснением он у первой строки текста
             let icy = if row.h > ROW_CAP_H { row.y + ROW_CAP_H / 2.0 } else { row.y + row.h / 2.0 };
+            if let Ctl::Pack(id) = row.ctl {
+                self.draw_pack(res, row, id, lw);
+                continue;
+            }
             res.glyph(row.icon, &res.f.badge, rect(CL + PADX, icy - 12.0, CL + PADX + 24.0, icy + 12.0), white(0.72 * am));
             if let Some(cap) = caption {
-                res.text(row.label, &res.f.text, rect(tx, row.y + 11.0, label_r, row.y + 34.0), white(0.92 * am));
+                res.text(&row.label, &res.f.text, rect(tx, row.y + 11.0, label_r, row.y + 34.0), white(0.92 * am));
                 let (font, end) = if matches!(row.ctl, Ctl::Toggle(Id::GlassWindowsVisible)) {
                     (&res.f.caption_wrap, bottom - 8.0)
                 } else {
@@ -2965,7 +3223,7 @@ impl St {
                 };
                 res.text(cap, font, rect(tx, row.y + 34.0, label_r, end), white(0.55 * am));
             } else {
-                res.text(row.label, &res.f.text, rect(tx, row.y, label_r, bottom), white(0.92 * am));
+                res.text(&row.label, &res.f.text, rect(tx, row.y, label_r, bottom), white(0.92 * am));
             }
             match row.ctl {
                 Ctl::Toggle(id) => self.draw_toggle(res, crc, id, am, lw),
@@ -2994,6 +3252,7 @@ impl St {
                     }
                 }
                 Ctl::Value(v) => res.text(v, &res.f.text_r, crc, white(0.55)),
+                Ctl::Pack(_) => {}
             }
         }
     }
@@ -3094,6 +3353,49 @@ impl St {
         let c = white(0.78 * am);
         res.polyline(&[(cx - 3.0, cy - 1.8), (cx, cy - 4.6), (cx + 3.0, cy - 1.8)], c, 1.3);
         res.polyline(&[(cx - 3.0, cy + 1.8), (cx, cy + 4.6), (cx + 3.0, cy + 1.8)], c, 1.3);
+    }
+
+    /// Строка набора иконок: превью слева, название и автор, справа кружок выбора.
+    fn draw_pack(&self, res: &Res, row: &Row, id: Id, lw: f32) {
+        let i = id.idx();
+        let Some(pack) = id.pack_slot().and_then(|s| crate::iconthemes::list().get(s).cloned()) else { return };
+        let h = self.hov[i].value.clamp(0.0, 1.0);
+        let p = self.press[i].value.clamp(0.0, 1.2);
+        let k = self.knob[i].value.clamp(0.0, 1.0);
+        let cy = row.y + row.h / 2.0;
+        if h > 0.01 {
+            res.fill_rr(rect(CL + 6.0, row.y + 4.0, CR - 6.0, row.y + row.h - 4.0), 12.0, white(0.045 * h));
+        }
+        // превью: картинка набора, иначе значок раздела на мягкой плашке
+        let sc = 1.0 + 0.04 * h - 0.04 * p.min(1.0);
+        let half = PACK_PREV / 2.0 * sc;
+        let px = CL + PADX + PACK_PREV / 2.0;
+        let prc = rect(px - half, cy - half, px + half, cy + half);
+        match res.pack_preview(&pack) {
+            Some(b) => unsafe {
+                res.g.d2d.DrawBitmap(&b, Some(&prc), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+            },
+            None => {
+                res.fill_rr(prc, 14.0, white(0.08));
+                res.rim_rr(prc, 14.0, 0.5, lw);
+                res.glyph(0xECAA, &res.f.badge, prc, white(0.6));
+            }
+        }
+        let tx = CL + PADX + PACK_PREV + 16.0;
+        let label_r = CR - PADX - 24.0 - 12.0;
+        res.text(&pack.name, &res.f.text, rect(tx, cy - 22.0, label_r, cy + 2.0), white(0.92));
+        let cap = if pack.author.is_empty() { String::new() } else { format!("Автор: {}", pack.author) };
+        res.text(&cap, &res.f.small, rect(tx, cy + 2.0, label_r, cy + 22.0), white(0.55));
+        // кружок выбора: у выбранного заливка цветом акцента и галочка
+        let (cx, ccy) = (CR - PADX - 12.0, cy);
+        let acc = self.accent();
+        res.circle(cx, ccy, 10.0, white(0.14 + 0.05 * h));
+        if k > 0.01 {
+            res.circle(cx, ccy, 10.0 * (0.6 + 0.4 * k), rgb(acc, k));
+            res.polyline(&[(cx - 4.2, ccy + 0.2), (cx - 1.2, ccy + 3.2), (cx + 4.4, ccy - 3.4)], white(k), 1.8);
+        } else {
+            res.rim_rr(rect(cx - 10.0, ccy - 10.0, cx + 10.0, ccy + 10.0), 10.0, 0.55, lw);
+        }
     }
 
     /// Кружки цвета акцента; выбранный в белом кольце (кольцо переезжает пружиной).
@@ -3579,11 +3881,24 @@ impl St {
                     self.backdrop_fresh = true;
                     self.frame(post);
                 } else if wp.0 == T_UPD {
-                    if self.section != SECTION_UPDATES && !self.searching() {
+                    if self.section != SECTION_UPDATES && self.section != SECTION_PLUGINS && !self.searching() {
                         unsafe {
                             let _ = KillTimer(Some(self.hwnd), T_UPD);
                         }
                     } else {
+                        // плагины: статусы и список неофициальных меняются сами (программа запустилась, папка пополнилась)
+                        if self.section == SECTION_PLUGINS || self.searching() {
+                            crate::plugins::refresh_list();
+                            let sig = plugins_sig();
+                            if sig != self.plug_sig && self.drag.is_none() && self.sb_drag.is_none() && self.pressed.is_none() {
+                                self.plug_sig = sig;
+                                self.lay = if self.searching() { search(&self.query) } else { layout(self.section) };
+                                self.sync_layout();
+                                if !self.minimized {
+                                    self.frame(post);
+                                }
+                            }
+                        }
                         let st = crate::updater::status();
                         if st != self.upd_status {
                             self.upd_status = st;
@@ -3736,6 +4051,34 @@ pub fn open(hinst: HINSTANCE, section: usize) {
     }
 }
 
+/// Вывести окно настроек наверх: SetForegroundWindow из фона Windows может не выполнить,
+/// тогда окно остаётся под другими. Короткий TOPMOST поднимает его в любом случае.
+/// В лог: что лежит поверх центра окна (если не оно само), это видно и без скриншотов.
+unsafe fn bring_front(hwnd: HWND) {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+    let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+    let fg = SetForegroundWindow(hwnd).as_bool();
+    let wr = window_rect(hwnd);
+    let c = POINT { x: (wr.left + wr.right) / 2, y: (wr.top + wr.bottom) / 2 };
+    let top = WindowFromPoint(c);
+    let top_root = GetAncestor(top, GA_ROOT);
+    let mut cls = [0u16; 128];
+    let n = GetClassNameW(top_root, &mut cls);
+    let cls = String::from_utf16_lossy(&cls[..n.max(0) as usize]);
+    crate::log(&format!(
+        "настройки: показ, окно {}x{} в ({}, {}), видимо {}, свёрнуто {}, передний план {}, в центре {}",
+        wr.right - wr.left,
+        wr.bottom - wr.top,
+        wr.left,
+        wr.top,
+        IsWindowVisible(hwnd).as_bool(),
+        IsIconic(hwnd).as_bool(),
+        if fg { "да" } else { "нет" },
+        if top_root == hwnd { "оно само".to_string() } else { format!("чужое окно класса {cls}") }
+    ));
+}
+
 fn open_inner(hinst: HINSTANCE, section: usize) -> Result<()> {
     let t0 = Instant::now();
     let existing = STATE.with(|c| c.try_borrow_mut().ok().map(|mut g| g.as_mut().map(|st| {
@@ -3753,7 +4096,7 @@ fn open_inner(hinst: HINSTANCE, section: usize) -> Result<()> {
                     let _ = ShowWindow(h, SW_RESTORE);
                 }
                 let _ = ShowWindow(h, SW_SHOW);
-                let _ = SetForegroundWindow(h);
+                bring_front(h);
             }
             return Ok(());
         }
@@ -3810,7 +4153,7 @@ fn open_inner(hinst: HINSTANCE, section: usize) -> Result<()> {
         });
         let t1 = Instant::now();
         let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
+        bring_front(hwnd);
         let _ = SetFocus(Some(hwnd));
         let t_show = ms_since(t1);
         crate::log(&format!(
@@ -4017,6 +4360,9 @@ fn apply(hwnd: HWND, post: Post) {
         if post.install_update {
             crate::updater::install_available();
         }
+        if let Some(id) = post.apply_icons.clone() {
+            crate::iconthemes::apply_system_async(id);
+        }
         if post.minimize {
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
         }
@@ -4184,7 +4530,24 @@ mod tests {
         keys.sort();
         keys.dedup();
         assert_eq!(keys.len(), n, "ключи повторяются");
-        assert_eq!(n, 62);
+        assert_eq!(n, 64);
+    }
+
+    #[test]
+    fn plugin_settings_preserve_file() {
+        let path = temp_store("plugins");
+        let initial = "\u{feff}другое=значение\r\n\r\nplugin_surround=off\r\n";
+        std::fs::write(&path, initial).unwrap();
+        assert!(store_set("plugin_surround_seen", "1"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{initial}plugin_surround_seen=1\r\n"));
+        std::fs::write(&path, [0xff, 0x80]).unwrap();
+        let before = notified();
+        let vals = Values::load(&store_get, false);
+        assert!(!persist(Id::PluginSurround, &vals));
+        assert!(!store_set("plugin_surround_seen", "1"));
+        assert_eq!(notified(), before);
+        assert_eq!(std::fs::read(&path).unwrap(), [0xff, 0x80]);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -4311,7 +4674,7 @@ mod tests {
         let path = temp_store("glass");
         let n0 = notified();
         assert_eq!(glass_style("settings"), Liquid);
-        assert!(GlassAppearance::load("settings").live());
+        assert!(GlassAppearance::load("settings").wallpaper());
 
         for (liquid, frosted, expected) in [(false, false, Plain), (false, true, Frosted), (true, false, Liquid), (true, true, Frosted)] {
             store_set("glass_everywhere", flag_str(liquid));
@@ -4527,7 +4890,7 @@ mod tests {
         assert!(lu.rows.iter().any(|r| r.ctl.id() == Some(Id::UpdateCheckNow)) && lu.rows.iter().any(|r| r.ctl.id() == Some(Id::UpdateInstall)));
         // каждый контрол есть ровно в одном разделе, кроме служебных
         for id in ALL {
-            if matches!(id, Id::BannerRestart) {
+            if matches!(id, Id::BannerRestart) || id.pack_slot().is_some() {
                 continue;
             }
             let n: usize = (0..N_SEC).map(|s| layout(s).rows.iter().filter(|r| r.ctl.id() == Some(id)).count()).sum();
@@ -4536,7 +4899,7 @@ mod tests {
         // поиск: по названию, по пояснению, с именем раздела; пустой запрос и мусор
         let res = search("обои");
         assert!(res.rows.iter().any(|r| r.ctl == Ctl::Toggle(Id::WallpaperGuard)));
-        assert_eq!(res.rows.first().map(|r| r.label), Some("Хранить мои обои"));
+        assert_eq!(res.rows.first().map(|r| r.label.as_ref()), Some("Хранить мои обои"));
         assert!(res.heads.iter().any(|&(_, t)| t == "Обои"));
         let res = search("  ОБОИ ");
         assert!(res.rows.iter().any(|r| r.ctl == Ctl::Toggle(Id::WallpaperGuard)), "регистр и пробелы не важны");

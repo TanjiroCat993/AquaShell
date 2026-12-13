@@ -48,6 +48,7 @@ use windows_numerics::Matrix3x2;
 use crate::anim::{lerp, Spring};
 use crate::audio::{Audio, WM_APP_VOLUME};
 use crate::calls::{self, CallInfo, DiscordAction, Hotkey, WM_APP_CALL};
+use crate::claudeact::{self, ClaudeActivity};
 use crate::gfx::{color, rect, Gfx};
 use crate::glass::{Glass, Params};
 use crate::media::{Cmd, Media, WM_APP_MEDIA};
@@ -102,6 +103,9 @@ const LEAVE_DWELL: Duration = Duration::from_millis(150);
 const SUMMARY_MIN_W: f32 = 132.0;
 const SUMMARY_MIN_H: f32 = 22.0;
 const CALL_OPEN_H: f32 = 118.0;
+const CLAUDE_OPEN_H: f32 = 64.0;
+/// оранжевый Claude (#D97757)
+const CLAUDE: (f32, f32, f32) = (0.851, 0.467, 0.341);
 const RETRACT_H: f32 = 5.0;
 /// кнопок в раскрытой карточке не больше
 const NB: usize = 6;
@@ -122,6 +126,7 @@ enum View {
     Music,
     Volume,
     Call,
+    Claude,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -142,6 +147,13 @@ impl Stage {
 enum Live {
     Music,
     Call,
+    /// работа Claude Code (claudeact.rs)
+    Claude,
+}
+
+/// Активность, которая целиком видна в свёрнутой чёлке: наведение раскрывает её сразу, без сводки.
+fn direct_open(live: Option<Live>) -> bool {
+    matches!(live, Some(Live::Call | Live::Claude))
 }
 
 /// Вид чёлки (настройка notch_style).
@@ -258,10 +270,10 @@ impl GeoIn {
 /// Форма для состояния. Чистая функция (тесты).
 fn target_geo(c: GeoIn) -> Geo {
     let pill = c.style == Style::Pill;
-    let active = matches!(c.view, View::Music | View::Call);
+    let active = matches!(c.view, View::Music | View::Call | View::Claude);
     let wide = match c.view {
         View::Music => c.wings || c.summary,
-        View::Call => true,
+        View::Call | View::Claude => true,
         _ => false,
     };
     let mut g = if c.mini() {
@@ -271,6 +283,7 @@ fn target_geo(c: GeoIn) -> Geo {
         let (w, h) = match c.view {
             View::Music => (330.0, if c.progress { 120.0 } else { 98.0 }),
             View::Call => (360.0, CALL_OPEN_H),
+            View::Claude => (330.0, CLAUDE_OPEN_H),
             _ => (240.0, 74.0),
         };
         if pill {
@@ -327,6 +340,8 @@ pub struct Cfg {
     pub out: Option<Hotkey>,
     /// Запасное сочетание для отключения от голосового канала из строки меню.
     pub leave: Option<Hotkey>,
+    /// показывать работу Claude (island_claude)
+    pub claude: bool,
 }
 
 impl Cfg {
@@ -351,6 +366,7 @@ impl Cfg {
             mic: get(calls::DISCORD_MIC_KEY).and_then(|v| Hotkey::parse(&v)),
             out: get(calls::DISCORD_OUT_KEY).and_then(|v| Hotkey::parse(&v)),
             leave: get(calls::DISCORD_LEAVE_KEY).and_then(|v| Hotkey::parse(&v)),
+            claude: flag("island_claude"),
         }
     }
 }
@@ -501,6 +517,8 @@ pub struct Notch {
     bubble_kind: Option<Live>,
     /// звонок (снимок calls.rs, обновляется в retarget)
     call: Option<CallInfo>,
+    /// работа Claude (снимок claudeact.rs, обновляется в retarget)
+    claude: Option<ClaudeActivity>,
     mic_transition: Option<(Instant, f32)>,
     out_transition: Option<(Instant, f32)>,
     mic_hint: bool,
@@ -695,6 +713,7 @@ impl Notch {
             secondary: None,
             bubble_kind: None,
             call: None,
+            claude: None,
             mic_transition: None,
             out_transition: None,
             mic_hint: false,
@@ -857,6 +876,10 @@ impl Notch {
         if self.call.is_some() {
             v.push(Live::Call);
         }
+        // звонок важнее Claude; музыка остаётся в кружке и меняется местами по клику
+        if self.claude.is_some() {
+            v.push(Live::Claude);
+        }
         if self.music_active() {
             v.push(Live::Music);
         }
@@ -922,6 +945,7 @@ impl Notch {
             }
         };
         self.call = call;
+        self.claude = if self.cfg.claude { claudeact::snapshot() } else { None };
         if self.intro_step > 0 || self.exiting > 0 {
             return;
         }
@@ -943,12 +967,12 @@ impl Notch {
             if auto_open || self.pressed.is_some() {
                 self.release_press();
             }
-            if auto_open && primary != Some(Live::Call) {
+            if auto_open && !direct_open(primary) {
                 self.stage = Stage::Summary;
             }
             if self.stage == Stage::Summary {
                 self.dwell_since = None;
-                if primary == Some(Live::Call) && !self.fullscreen {
+                if direct_open(primary) && !self.fullscreen {
                     self.stage = if self.hover { Stage::Open { clicked: false } } else { Stage::Rest };
                 }
             }
@@ -962,6 +986,7 @@ impl Notch {
             match self.primary {
                 Some(Live::Music) => View::Music,
                 Some(Live::Call) => View::Call,
+                Some(Live::Claude) => View::Claude,
                 None => View::Idle,
             }
         };
@@ -1024,7 +1049,7 @@ impl Notch {
                 }
                 self.shown = face;
                 self.content.snap(1.0);
-            } else if view == View::Call && self.shown.view == View::Call {
+            } else if matches!(view, View::Call | View::Claude) && self.shown.view == view {
                 // Компактный и раскрытый звонок рисуются по текущей высоте одной формы.
                 self.shown = face;
             }
@@ -1048,6 +1073,9 @@ impl Notch {
             if open && self.view == View::Music {
                 SetTimer(Some(self.hwnd), T_PROGRESS, 500, None);
             } else if face.view == View::Call && (open || closed_content) {
+                SetTimer(Some(self.hwnd), T_PROGRESS, 1000, None);
+            } else if face.view == View::Claude && (open || closed_content) && self.claude.as_ref().is_some_and(|c| c.working) {
+                // таймер Claude раз в секунду, пока идёт ответ
                 SetTimer(Some(self.hwnd), T_PROGRESS, 1000, None);
             } else {
                 let _ = KillTimer(Some(self.hwnd), T_PROGRESS);
@@ -1208,10 +1236,10 @@ impl Notch {
                 }
                 // Ступени: мини (полный экран), обычная, раскрытая. Обычный звонок вне полного экрана уже
                 // виден целиком в свёрнутой чёлке, поэтому оттуда сразу раскрывается.
-                let next = if self.primary == Some(Live::Call) && !self.fullscreen { Stage::Open { clicked: false } } else { Stage::Summary };
+                let next = if direct_open(self.primary) && !self.fullscreen { Stage::Open { clicked: false } } else { Stage::Summary };
                 (Duration::from_millis(u64::from(self.cfg.hover_ms.max(HOVER_MIN_MS))), next)
             }
-            Stage::Summary if (self.face.summary || self.face.view == View::Call) && self.shown == self.face && self.content.value >= 0.5 => {
+            Stage::Summary if (self.face.summary || matches!(self.face.view, View::Call | View::Claude)) && self.shown == self.face && self.content.value >= 0.5 => {
                 (EXPAND_DWELL, Stage::Open { clicked: false })
             }
             _ => {
@@ -1551,6 +1579,7 @@ impl Notch {
                     (View::Idle, true) => self.draw_idle_open(cx, w0, h0, a),
                     (View::Music, true) => self.draw_music_open(cx, w0, h0, a),
                     (View::Call, _) => self.draw_call(cx, w0, h0, a),
+                    (View::Claude, _) => self.draw_claude(cx, w0, h0, a),
                     (View::Music, false) if self.shown.summary => self.draw_music_summary(cx, w0, h0, a),
                     (View::Music, false) if closed_ok => self.draw_music_wings(cx, w0, h0, a),
                     (View::Volume, _) => self.draw_volume(cx, w0, h0, a),
@@ -1608,6 +1637,10 @@ impl Notch {
             Live::Music => {
                 let rr = (rad - 4.0 * s * k).max(1.0);
                 self.draw_cover(rect(bx - rr, by - rr, bx + rr, by + rr), rr, ca);
+            }
+            Live::Claude => {
+                let g = 9.0 * s * k;
+                self.draw_claude_mark(rect(bx - g, by - g, bx + g, by + g), ca);
             }
         }
     }
@@ -1968,6 +2001,73 @@ impl Notch {
                 self.buttons.push(Btn { rc: rect(bx - step / 2.0 + 4.0 * s, by - d / 2.0 - 2.0 * s, bx + step / 2.0 - 4.0 * s, by + d / 2.0 + 15.0 * s), cmd });
             }
         }
+    }
+
+    /// Значок Claude: оранжевая звёздочка (после ответа чуть тусклее).
+    fn draw_claude_mark(&self, rc: D2D_RECT_F, a: f32) {
+        let working = self.claude.as_ref().is_some_and(|c| c.working);
+        let k = if working { 1.0 } else { 0.7 };
+        self.text("\u{273B}", &self.fonts.title, rc, color(CLAUDE.0, CLAUDE.1, CLAUDE.2, a * k), DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
+    fn draw_claude(&mut self, cx: f32, w: f32, h: f32, a: f32) {
+        // как у звонка: компактный вид по форме средней ступени, раскрытый проявляется с ростом высоты
+        let closed = target_geo(GeoIn { view: View::Claude, ..self.geo_in(Stage::Summary, false) });
+        let ch = closed.h * self.s;
+        let progress = ((h - ch) / (CLAUDE_OPEN_H * self.s - ch)).clamp(0.0, 1.0);
+        let compact = a * (1.0 - smooth(0.06, 0.52, progress));
+        if ch > 16.0 * self.s && h > 16.0 * self.s && compact > 0.01 {
+            let cw = (closed.w - 2.0 * closed.sh) * self.s;
+            self.draw_claude_wings(cx, w.min(cw), h.min(ch), compact);
+        }
+        let card = a * smooth(0.20, 1.0, progress);
+        if card > 0.01 && (self.view == View::Claude || self.shown.open) {
+            self.draw_claude_open(cx, w, card);
+        }
+    }
+
+    /// Свёрнутый Claude: звёздочка и «Claude» слева, таймер справа.
+    fn draw_claude_wings(&self, cx: f32, w: f32, h: f32, a: f32) {
+        let Some(c) = &self.claude else { return };
+        let s = self.s;
+        let l = cx - w / 2.0;
+        let r = cx + w / 2.0;
+        let cy = h / 2.0;
+        let side = 18.0 * s;
+        let a0 = Self::stagger(a, 0);
+        self.draw_claude_mark(rect(l + 8.0 * s, cy - side / 2.0, l + 8.0 * s + side, cy + side / 2.0), a0);
+        self.text("Claude", &self.fonts.sub, rect(l + 30.0 * s, 0.0, r - 80.0 * s, h), color(1.0, 1.0, 1.0, 0.85 * a0), DWRITE_TEXT_ALIGNMENT_LEADING);
+        let (txt, col) = if c.working { (calls::fmt_duration(c.elapsed_secs()), CLAUDE) } else { ("Готово".to_string(), GREEN) };
+        self.text(&txt, &self.fonts.sub, rect(r - 80.0 * s, 0.0, r - 10.0 * s, h), color(col.0, col.1, col.2, Self::stagger(a, 1)), DWRITE_TEXT_ALIGNMENT_TRAILING);
+    }
+
+    /// Раскрытый Claude: таймер, текущее действие и число параллельных сессий.
+    fn draw_claude_open(&mut self, cx: f32, w: f32, a: f32) {
+        let Some(c) = self.claude.clone() else { return };
+        let s = self.s;
+        let l = cx - w / 2.0;
+        let r = cx + w / 2.0;
+        let pad = 14.0 * s;
+        let top = 10.0 * s;
+        let av = 38.0 * s;
+        let a0 = Self::stagger(a, 0);
+        unsafe {
+            self.brush.SetColor(&color(CLAUDE.0, CLAUDE.1, CLAUDE.2, 0.22 * a0));
+            let e = D2D1_ELLIPSE { point: windows_numerics::Vector2 { x: l + pad + av / 2.0, y: top + av / 2.0 }, radiusX: av / 2.0, radiusY: av / 2.0 };
+            self.g.d2d.FillEllipse(&e, &self.brush);
+        }
+        self.draw_claude_mark(rect(l + pad, top, l + pad + av, top + av), a0);
+        let tx = l + pad + av + 11.0 * s;
+        let title = match c.sessions {
+            0 | 1 => "Claude".to_string(),
+            n if (2..=4).contains(&(n % 10)) && !(12..=14).contains(&(n % 100)) => format!("Claude · {n} сессии"),
+            n => format!("Claude · {n} сессий"),
+        };
+        self.text(&title, &self.fonts.title, rect(tx, top + 1.0 * s, r - pad - 70.0 * s, top + 20.0 * s), color(1.0, 1.0, 1.0, Self::stagger(a, 1)), DWRITE_TEXT_ALIGNMENT_LEADING);
+        let sub = if c.working { c.action.clone() } else { format!("Готово за {}", calls::fmt_duration(c.elapsed_secs())) };
+        self.text(&sub, &self.fonts.sub, rect(tx, top + 20.0 * s, r - pad, top + 38.0 * s), color(1.0, 1.0, 1.0, 0.6 * Self::stagger(a, 2)), DWRITE_TEXT_ALIGNMENT_LEADING);
+        let (txt, col) = if c.working { (calls::fmt_duration(c.elapsed_secs()), CLAUDE) } else { ("\u{2713}".to_string(), GREEN) };
+        self.text(&txt, &self.fonts.title, rect(r - pad - 70.0 * s, top, r - pad, top + 20.0 * s), color(col.0, col.1, col.2, Self::stagger(a, 1)), DWRITE_TEXT_ALIGNMENT_TRAILING);
     }
 
     fn draw_volume(&mut self, cx: f32, w: f32, h: f32, a: f32) {
@@ -3091,6 +3191,8 @@ pub fn start(hinst: HINSTANCE) -> Result<()> {
     let cfg = Cfg::load();
     calls::set_discord_hotkeys(cfg.mic, cfg.out, cfg.leave);
     calls::start(hub, cfg.calls);
+    // работа Claude: изменения приходят тем же сообщением, что и звонки (перерисовать чёлки)
+    claudeact::start(hub, WM_APP_CALL);
     let places = places(&cfg);
     let mut notches = Vec::new();
     for p in &places {
@@ -3183,6 +3285,7 @@ pub fn reload_settings() {
 pub fn shutdown() {
     // звук Discord, выключенный кнопками чёлки, вернуть до выхода
     calls::shutdown();
+    claudeact::shutdown();
     let taken = ISL.with(|s| s.try_borrow_mut().ok().and_then(|mut g| g.take()));
     HUB.store(0, Ordering::Release);
     if let Some(mut isl) = taken {

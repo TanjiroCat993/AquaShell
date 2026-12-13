@@ -20,18 +20,19 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::anim::Spring;
+use crate::anim::{lerp, Spring};
 use crate::ccenter::{
-    self as cc, circle_rect, draw_mute_raw, draw_round_raw, draw_slider_raw, inflate, inside, panel_frame_dt, pct, place, render_panel, retune, slider_zone, white, window_rect, Bg,
+    self as cc, circle_rect, draw_mute_raw, draw_round_raw, draw_slider_raw, inflate, inside, panel_frame_dt, pct, place, render_panel, retune, rgb, slider_zone, white, window_rect, Bg,
     PanelView, Res, WheelAcc, AQUA_CTX, G_SETTINGS, G_SPEAKER, HOVER_RESPONSE, MARGIN, TOGGLE_GUARD,
 };
 use crate::dockglass::WM_APP_BACKDROP;
-use crate::gfx::rect;
+use crate::gfx::{color, rect};
 
 const CLASS: PCWSTR = w!("AquaShellMixer");
 /// Внутреннее: закрыть сразу (после паники). Шлётся только своему окну.
@@ -44,14 +45,28 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 /// таймер перечитывания сессий (только пока окно открыто)
 const T_POLL: usize = 1;
 const POLL_MS: u32 = 1000;
+/// быстрый таймер: статус Surround для живых индикаторов (только пока секция видна)
+const T_SUR: usize = 2;
+const SUR_MS: u32 = 400;
+/// отложенная запись громкости колонки в speakers.ini (после последнего движения)
+const T_FLUSH: usize = 3;
+const FLUSH_MS: u32 = 250;
 
 // раскладка (логические пиксели)
 const MW: f32 = 320.0;
 const MASTER_TOP: f32 = 38.0;
 const ROW_H: f32 = 50.0;
-const APP_LABEL: f32 = MASTER_TOP + ROW_H + 8.0;
-const APP_TOP: f32 = APP_LABEL + 22.0;
+const APP_LABEL0: f32 = MASTER_TOP + ROW_H + 8.0;
 const MAX_ROWS: usize = 10;
+/// секция «Surround 5.1» между общей громкостью и приложениями: заголовок, статус, шесть колонок
+const SEC_H: f32 = 168.0;
+const SEC_TOP: f32 = APP_LABEL0;
+const TRIM_MIN: f32 = -20.0;
+const TRIM_MAX: f32 = 12.0;
+const N_CH: usize = 6;
+/// id каналов в status.json и короткие подписи под ползунками
+const CH_IDS: [&str; N_CH] = ["fl", "fr", "c", "lfe", "rl", "rr"];
+const CH_SHORT: [&str; N_CH] = ["Ф.Л", "Ф.П", "Центр", "Саб", "Т.Л", "Т.П"];
 /// значки приложений грузим такого размера (физические пиксели), рисуем в 28 логических
 const ICON_PX: u32 = 64;
 /// пока человек крутит или тянет, перечитанное значение не перебивает ползунок
@@ -64,9 +79,13 @@ enum Hit {
     Settings,
     Slider(usize),
     Mute(usize),
+    /// громкость колонки Surround (0..6)
+    Trim(usize),
+    /// кнопка «Панель Surround»
+    Panel,
 }
 
-const N_HIT: usize = 3 + 2 * MAX_ROWS;
+const N_HIT: usize = 3 + 2 * MAX_ROWS + N_CH + 1;
 
 impl Hit {
     fn idx(self) -> usize {
@@ -76,6 +95,8 @@ impl Hit {
             Hit::Settings => 2,
             Hit::Slider(i) => 3 + i.min(MAX_ROWS - 1),
             Hit::Mute(i) => 3 + MAX_ROWS + i.min(MAX_ROWS - 1),
+            Hit::Trim(i) => 3 + 2 * MAX_ROWS + i.min(N_CH - 1),
+            Hit::Panel => 3 + 2 * MAX_ROWS + N_CH,
         }
     }
 }
@@ -84,25 +105,55 @@ fn rows_shown(n: usize) -> usize {
     n.clamp(1, MAX_ROWS)
 }
 
-fn panel_size(n: usize) -> (f32, f32) {
-    (MW, footer_rect(n).bottom + 6.0)
+/// Высота секции Surround (0, если её нет).
+fn sec_h(sec: bool) -> f32 {
+    if sec {
+        SEC_H
+    } else {
+        0.0
+    }
+}
+
+fn app_label(sec: bool) -> f32 {
+    APP_LABEL0 + sec_h(sec)
+}
+
+fn app_top(sec: bool) -> f32 {
+    app_label(sec) + 22.0
+}
+
+fn panel_size(sec: bool, n: usize) -> (f32, f32) {
+    (MW, footer_rect(sec, n).bottom + 6.0)
+}
+
+fn work_area(hmon: HMONITOR, fallback: RECT) -> RECT {
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if unsafe { GetMonitorInfoW(hmon, &mut info) }.as_bool() { info.rcWork } else { fallback }
+}
+
+fn window_height(sec: bool, rows: usize, scale: f32) -> i32 {
+    (panel_size(sec, rows).1 * scale).round() as i32 + 2 * (MARGIN * scale).round() as i32
+}
+
+fn row_limit(sec: bool, height: i32, scale: f32) -> usize {
+    (1..=MAX_ROWS).rev().find(|&count| window_height(sec, count, scale) <= height).unwrap_or(1)
 }
 
 fn master_rect() -> D2D_RECT_F {
     rect(6.0, MASTER_TOP, MW - 6.0, MASTER_TOP + ROW_H)
 }
 
-fn row_rect(i: usize) -> D2D_RECT_F {
-    let y = APP_TOP + i as f32 * ROW_H;
+fn row_rect(sec: bool, i: usize) -> D2D_RECT_F {
+    let y = app_top(sec) + i as f32 * ROW_H;
     rect(6.0, y, MW - 6.0, y + ROW_H)
 }
 
-fn sep_y(n: usize) -> f32 {
-    APP_TOP + rows_shown(n) as f32 * ROW_H + 5.0
+fn sep_y(sec: bool, n: usize) -> f32 {
+    app_top(sec) + rows_shown(n) as f32 * ROW_H + 5.0
 }
 
-fn footer_rect(n: usize) -> D2D_RECT_F {
-    let y = sep_y(n) + 5.0;
+fn footer_rect(sec: bool, n: usize) -> D2D_RECT_F {
+    let y = sep_y(sec, n) + 5.0;
     rect(6.0, y, MW - 6.0, y + 32.0)
 }
 
@@ -120,35 +171,86 @@ fn row_icon(rc: D2D_RECT_F) -> D2D_RECT_F {
     rect(rc.left + 12.0, cy - 14.0, rc.left + 40.0, cy + 14.0)
 }
 
-fn zones(n: usize) -> Vec<(Hit, D2D_RECT_F)> {
+// ----- секция Surround -----
+
+/// Кнопка «Панель Surround» в заголовке секции.
+fn sec_panel_rect() -> D2D_RECT_F {
+    rect(MW - 12.0 - 124.0, SEC_TOP - 1.0, MW - 12.0, SEC_TOP + 21.0)
+}
+
+/// Столбец колонки целиком (значение, дорожка, подпись).
+fn trim_col(i: usize) -> D2D_RECT_F {
+    let cw = (MW - 12.0) / N_CH as f32;
+    let x = 6.0 + i as f32 * cw;
+    rect(x, SEC_TOP + 44.0, x + cw, SEC_TOP + 160.0)
+}
+
+/// Вертикальная дорожка колонки: (x центра, верх, низ).
+fn trim_track(i: usize) -> (f32, f32, f32) {
+    let c = trim_col(i);
+    ((c.left + c.right) / 2.0 - 3.0, SEC_TOP + 66.0, SEC_TOP + 138.0)
+}
+
+fn db_to_t(db: f32) -> f32 {
+    ((db - TRIM_MIN) / (TRIM_MAX - TRIM_MIN)).clamp(0.0, 1.0)
+}
+
+/// Положение мыши по высоте дорожки в целые дБ.
+fn y_to_db(i: usize, y: f32) -> f32 {
+    let (_, top, bot) = trim_track(i);
+    let t = ((bot - y) / (bot - top)).clamp(0.0, 1.0);
+    (TRIM_MIN + t * (TRIM_MAX - TRIM_MIN)).round().clamp(TRIM_MIN, TRIM_MAX)
+}
+
+fn zones(sec: bool, n: usize) -> Vec<(Hit, D2D_RECT_F)> {
     let mut z = Vec::new();
     let m = master_rect();
     z.push((Hit::MasterMute, circle_rect(row_mute(m), 15.0)));
     let (x0, x1, cy) = row_slider(m);
     z.push((Hit::MasterSlider, slider_zone(x0, x1, cy)));
+    if sec {
+        z.push((Hit::Panel, sec_panel_rect()));
+        for i in 0..N_CH {
+            let (cx, top, bot) = trim_track(i);
+            z.push((Hit::Trim(i), rect(cx - 12.0, top - 10.0, cx + 18.0, bot + 10.0)));
+        }
+    }
     for i in 0..n.min(MAX_ROWS) {
-        let rc = row_rect(i);
+        let rc = row_rect(sec, i);
         z.push((Hit::Mute(i), circle_rect(row_mute(rc), 15.0)));
         let (x0, x1, cy) = row_slider(rc);
         z.push((Hit::Slider(i), slider_zone(x0, x1, cy)));
     }
-    z.push((Hit::Settings, footer_rect(n)));
+    z.push((Hit::Settings, footer_rect(sec, n)));
     z
 }
 
-fn hit_test(n: usize, x: f32, y: f32) -> Option<Hit> {
-    zones(n).into_iter().find(|(_, rc)| inside(*rc, x, y)).map(|(h, _)| h)
+fn hit_test(sec: bool, n: usize, x: f32, y: f32) -> Option<Hit> {
+    zones(sec, n).into_iter().find(|(_, rc)| inside(*rc, x, y)).map(|(h, _)| h)
 }
 
-/// Над какой строкой колесо: None = общая громкость (шапка и её строка), Some(i) = приложение.
-fn wheel_target(n: usize, x: f32, y: f32) -> Option<Option<usize>> {
+/// Цель колеса мыши.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Wheel {
+    Master,
+    App(usize),
+    Trim(usize),
+}
+
+/// Над чем колесо: общая громкость (шапка, её строка, заголовок секции), колонка Surround или приложение.
+fn wheel_target(sec: bool, n: usize, x: f32, y: f32) -> Option<Wheel> {
     if x < 0.0 || x >= MW {
         return None;
     }
-    if y < APP_LABEL {
-        return Some(None);
+    if sec {
+        if let Some(i) = (0..N_CH).find(|&i| inside(trim_col(i), x, y)) {
+            return Some(Wheel::Trim(i));
+        }
     }
-    (0..n.min(MAX_ROWS)).find(|&i| inside(row_rect(i), x, y)).map(Some)
+    if y < app_label(sec) {
+        return Some(Wheel::Master);
+    }
+    (0..n.min(MAX_ROWS)).find(|&i| inside(row_rect(sec, i), x, y)).map(Wheel::App)
 }
 
 // ---------------- сессии звука ----------------
@@ -184,6 +286,35 @@ fn exe_path(pid: u32) -> String {
     }
 }
 
+/// Секция Surround нужна: плагин включён, колонки в микшере не отключены в настройках, движок работает.
+fn sec_wanted() -> bool {
+    crate::plugins::enabled("surround") && crate::plugins::show_mixer() && crate::surround::is_running()
+}
+
+fn process_parents() -> HashMap<u32, u32> {
+    let mut parents = HashMap::new();
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return parents };
+        let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut result = Process32FirstW(snapshot, &mut entry);
+        while result.is_ok() {
+            parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+            result = Process32NextW(snapshot, &mut entry);
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    parents
+}
+
+fn is_surround_own(path: &str, pid: u32, engine: u32, parents: &mut Option<HashMap<u32, u32>>) -> bool {
+    if engine == 0 || pid == 0 {
+        return false;
+    }
+    let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    (pid == engine && name.starts_with("surround51") && name.ends_with(".exe"))
+        || (name == "mpv.exe" && parents.get_or_insert_with(process_parents).get(&pid) == Some(&engine))
+}
+
 fn take_pwstr(p: PWSTR) -> String {
     unsafe {
         if p.0.is_null() {
@@ -203,6 +334,13 @@ fn read_groups(en: &IMMDeviceEnumerator) -> Result<Vec<Group>> {
         let list = mgr.GetSessionEnumerator()?;
         let n = list.GetCount()?;
         let me = GetCurrentProcessId();
+        // сессии самого Surround (движок и плеер mpv внутри него) в списке приложений не нужны
+        let engine = if crate::plugins::enabled("surround") && crate::surround::is_running() {
+            crate::surround::status().map(|status| status.pid).unwrap_or(0)
+        } else {
+            0
+        };
+        let mut parents = None;
         let mut out: Vec<Group> = Vec::new();
         for i in 0..n {
             let ctl = list.GetSession(i)?;
@@ -219,6 +357,9 @@ fn read_groups(en: &IMMDeviceEnumerator) -> Result<Vec<Group>> {
             let vol = sv.GetMasterVolume().unwrap_or(1.0).clamp(0.0, 1.0);
             let mute = sv.GetMute().map(|b| b.as_bool()).unwrap_or(false);
             let path = if system { String::new() } else { exe_path(pid) };
+            if !system && is_surround_own(&path, pid, engine, &mut parents) {
+                continue;
+            }
             let key = if system {
                 "#system".to_string()
             } else if path.is_empty() {
@@ -524,6 +665,7 @@ struct St {
     mon: RECT,
     win_w: i32,
     win_h: i32,
+    available: i32,
     anchor: (f32, f32),
     pw: f32,
     ph: f32,
@@ -538,6 +680,18 @@ struct St {
     master_t: Spring,
     master_mk: Spring,
     has_output: bool,
+    /// секция Surround 5.1 показана (плагин включён, движок работает)
+    sec: bool,
+    /// последний статус Surround
+    sur: Option<crate::surround::Status>,
+    /// громкость колонок (дБ) как её видит ползунок
+    trim: [f32; N_CH],
+    trim_hold: [Option<Instant>; N_CH],
+    trim_dirty: [bool; N_CH],
+    trim_retries: [u8; N_CH],
+    trim_wheel: [WheelAcc; N_CH],
+    /// живой уровень колонок 0..1 для индикаторов
+    lvl: [Spring; N_CH],
     rows: Vec<Row>,
     /// значки строк для текущего устройства D2D (по ключу группы)
     bitmaps: HashMap<String, ID2D1Bitmap1>,
@@ -555,7 +709,7 @@ struct St {
 thread_local! {
     static STATE: RefCell<Option<St>> = const { RefCell::new(None) };
     static CLASS_OK: Cell<bool> = const { Cell::new(false) };
-    /// сообщения, пришедшие, пока состояние было занято: 1 фон, 2 звук, 4 имена, 8 опрос
+    /// сообщения, пришедшие, пока состояние было занято: 1 фон, 2 звук, 4 имена, 8 опрос, 16 статус Surround, 32 запись громкости колонки
     static LOST: Cell<u8> = const { Cell::new(0) };
     static LAST_DEACT: Cell<Option<Instant>> = const { Cell::new(None) };
 }
@@ -593,8 +747,9 @@ fn make_bitmap(res: &Res, ic: &crate::icons::Icon) -> Option<ID2D1Bitmap1> {
 
 impl St {
     #[allow(clippy::too_many_arguments)]
-    fn new(hwnd: HWND, s: f32, hmon: HMONITOR, mon: RECT, win: (i32, i32), anchor_x: f32, visible: bool, bg: Bg, rows: Vec<Row>) -> Result<St> {
-        let (pw, ph) = panel_size(rows.len());
+    fn new(hwnd: HWND, s: f32, hmon: HMONITOR, mon: RECT, win: (i32, i32), anchor_x: f32, visible: bool, bg: Bg, rows: Vec<Row>, sec: bool) -> Result<St> {
+        let available = work_area(hmon, mon).bottom - window_rect(hwnd).top;
+        let (pw, ph) = panel_size(sec, rows.len().min(row_limit(sec, available, s)));
         let res = Res::new(hwnd, win.0, win.1, hmon, mon, bg, crate::settings::glass_style("mixer"))?;
         let master = cc::local_volume();
         let mut st = St {
@@ -605,6 +760,7 @@ impl St {
             mon,
             win_w: win.0,
             win_h: win.1,
+            available,
             anchor: (anchor_x, MARGIN * s),
             pw,
             ph,
@@ -619,6 +775,14 @@ impl St {
             master_t: Spring::unit(master.0, 0.16, 0.95),
             master_mk: Spring::unit(if master.1 { 1.0 } else { 0.0 }, 0.22, 0.9),
             has_output: cc::has_output(),
+            sec,
+            sur: None,
+            trim: [0.0; N_CH],
+            trim_hold: [None; N_CH],
+            trim_dirty: [false; N_CH],
+            trim_retries: [0; N_CH],
+            trim_wheel: std::array::from_fn(|_| WheelAcc::new()),
+            lvl: [Spring::unit(0.0, 0.20, 0.95); N_CH],
             rows,
             bitmaps: HashMap::new(),
             en: None,
@@ -633,6 +797,13 @@ impl St {
         };
         st.op.set(1.0);
         st.sc.set(1.0);
+        if sec {
+            st.read_sur();
+            for l in st.lvl.iter_mut() {
+                let t = l.target;
+                l.snap(t);
+            }
+        }
         st.sync_bitmaps();
         Ok(st)
     }
@@ -646,11 +817,12 @@ impl St {
             .into_iter()
             .chain(self.hov.iter())
             .chain(self.press.iter())
+            .chain(self.lvl.iter())
             .chain(self.rows.iter().flat_map(|r| [&r.t, &r.mk]))
     }
 
     fn step_springs(&mut self, dt: f32) {
-        for sp in [&mut self.op, &mut self.sc, &mut self.glass_hover, &mut self.master_t, &mut self.master_mk].into_iter().chain(self.hov.iter_mut()).chain(self.press.iter_mut()) {
+        for sp in [&mut self.op, &mut self.sc, &mut self.glass_hover, &mut self.master_t, &mut self.master_mk].into_iter().chain(self.hov.iter_mut()).chain(self.press.iter_mut()).chain(self.lvl.iter_mut()) {
             sp.step(dt);
         }
         for r in self.rows.iter_mut() {
@@ -674,9 +846,18 @@ impl St {
         }
     }
 
+    fn slots(&self) -> usize {
+        self.rows.len().min(row_limit(self.sec, self.available, self.s))
+    }
+
+    fn visible_apps(&self) -> usize {
+        let slots = self.slots();
+        if self.rows.len() > slots { slots - 1 } else { slots }
+    }
+
     /// Перечитать сессии. true: число строк поменялось, окно надо пересобрать.
-    fn poll(&mut self) -> bool {
-        if matches!(self.drag, Some(Hit::Slider(_))) {
+    fn poll(&mut self, post: &mut Post) -> bool {
+        if matches!(self.drag, Some(Hit::Slider(_) | Hit::Trim(_))) {
             return false;
         }
         let en = match self.en.clone() {
@@ -690,7 +871,8 @@ impl St {
             },
         };
         self.refresh_master();
-        let old_n = rows_shown(self.rows.len());
+        let old_n = rows_shown(self.slots());
+        self.available = work_area(self.hmon, self.mon).bottom - window_rect(self.hwnd).top;
         let changed = match read_groups(&en) {
             Ok(groups) => refresh_rows(&mut self.rows, groups),
             Err(_) if !self.has_output => refresh_rows(&mut self.rows, Vec::new()),
@@ -701,7 +883,19 @@ impl St {
         if changed {
             self.need_frame = true;
         }
-        rows_shown(self.rows.len()) != old_n
+        // секция Surround появляется и исчезает вместе с плагином и движком
+        let sec = sec_wanted();
+        let flip = sec != self.sec;
+        if flip {
+            if sec {
+                self.sec = true;
+                self.read_sur();
+                self.sync_sur_timer();
+            } else {
+                self.hide_sur(post);
+            }
+        }
+        rows_shown(self.slots()) != old_n || flip || self.win_h > self.available
     }
 
     fn refresh_master(&mut self) {
@@ -717,6 +911,146 @@ impl St {
         }
         self.master_mk.set(if m.1 { 1.0 } else { 0.0 });
         self.need_frame = true;
+    }
+
+    // ---------------- секция Surround ----------------
+
+    /// Перечитать статус Surround: уровни колонок и их громкость (если её сейчас не меняем мы).
+    fn read_sur(&mut self) {
+        let st = crate::surround::status();
+        if let Some(s) = &st {
+            for (i, id) in CH_IDS.iter().enumerate() {
+                let Some(c) = s.channels.iter().find(|c| c.id == *id) else { continue };
+                // пока ждём, что движок подхватит записанное, чужое старое значение не берём
+                let ours = self.trim_dirty[i]
+                    || self.drag == Some(Hit::Trim(i))
+                    || (self.trim_hold[i].is_some_and(|t| t.elapsed() < Duration::from_millis(2500)) && (c.trim_db - self.trim[i]).abs() > 0.05);
+                if !ours {
+                    self.trim[i] = c.trim_db;
+                }
+                let lv = c.level_db.map(|d| ((d + 60.0) / 60.0).clamp(0.0, 1.0)).unwrap_or(0.0);
+                self.lvl[i].set(lv);
+            }
+        }
+        self.sur = st;
+        self.need_frame = true;
+    }
+
+    /// Быстрый таймер статуса работает только при видимой секции.
+    fn sync_sur_timer(&self) {
+        unsafe {
+            if self.sec && !self.closing {
+                SetTimer(Some(self.hwnd), T_SUR, SUR_MS, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), T_SUR);
+            }
+        }
+    }
+
+    fn hide_sur(&mut self, post: &mut Post) {
+        self.sec = false;
+        self.sur = None;
+        self.sync_sur_timer();
+        self.set_hover(None);
+        if matches!(self.drag, Some(Hit::Trim(_))) || matches!(self.pressed, Some(Hit::Panel | Hit::Trim(_))) {
+            if let Some(hit) = self.drag.take() {
+                self.press[hit.idx()].snap(0.0);
+            }
+            if let Some(hit) = self.pressed.take() {
+                self.press[hit.idx()].snap(0.0);
+            }
+            post.capture = Some(false);
+        }
+    }
+
+    /// Тик быстрого таймера. true: Surround пропал, окно надо пересобрать без секции.
+    fn poll_sur(&mut self, post: &mut Post) -> bool {
+        if !self.sec {
+            return false;
+        }
+        if !sec_wanted() {
+            self.hide_sur(post);
+            return true;
+        }
+        self.read_sur();
+        false
+    }
+
+    /// Записать громкость колонки i (целые дБ): на ползунке сразу, в speakers.ini после паузы.
+    fn set_trim_db(&mut self, i: usize, db: f32) {
+        if i >= N_CH {
+            return;
+        }
+        let db = db.round().clamp(TRIM_MIN, TRIM_MAX);
+        if (db - self.trim[i]).abs() < 0.01 {
+            return;
+        }
+        self.trim[i] = db;
+        self.trim_hold[i] = Some(Instant::now());
+        self.trim_dirty[i] = true;
+        self.trim_retries[i] = 0;
+        unsafe {
+            SetTimer(Some(self.hwnd), T_FLUSH, FLUSH_MS, None);
+        }
+        self.need_frame = true;
+    }
+
+    /// Дописать накопленные громкости колонок в speakers.ini.
+    fn flush_trims(&mut self) {
+        let mut retry = false;
+        for i in 0..N_CH {
+            if !self.trim_dirty[i] || self.trim_retries[i] > 5 {
+                continue;
+            }
+            if crate::surround::set_trim(CH_IDS[i], self.trim[i]) {
+                self.trim_dirty[i] = false;
+                self.trim_hold[i] = Some(Instant::now());
+            } else {
+                self.trim_retries[i] += 1;
+                if self.trim_retries[i] <= 5 {
+                    retry = true;
+                } else {
+                    crate::log("микшер: громкость колонки Surround не записалась");
+                }
+            }
+        }
+        unsafe {
+            if retry {
+                SetTimer(Some(self.hwnd), T_FLUSH, FLUSH_MS, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), T_FLUSH);
+            }
+        }
+    }
+
+    /// Строка состояния под заголовком секции.
+    fn sur_status_text(&self) -> String {
+        let Some(s) = &self.sur else { return "Нет связи с Surround".to_string() };
+        let fmt = if s.output == "pcm" { "PCM 5.1" } else { "Dolby Digital 5.1" };
+        match s.state.as_str() {
+            "paused" => "Пауза: выбрано другое устройство".to_string(),
+            "waiting" => "Ждёт устройство вывода".to_string(),
+            "starting" => "Запускается".to_string(),
+            _ => {
+                let mode = match s.mode.as_str() {
+                    "upmix" => "размножение стерео",
+                    "native" => "игра даёт своё 5.1",
+                    "mixed" => "своё 5.1 и стерео",
+                    _ => "тишина",
+                };
+                format!("{fmt} · {mode}")
+            }
+        }
+    }
+
+    /// Даёт ли приложение строки настоящее 5.1 (по статусу Surround).
+    fn row_native51(&self, r: &Row) -> bool {
+        let Some(s) = &self.sur else { return false };
+        if r.g.system || r.g.path.is_empty() {
+            return false;
+        }
+        let exe = std::path::Path::new(&r.g.path).file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        s.apps.iter().any(|a| a.native51 && a.exe.to_lowercase() == exe)
     }
 
     fn close(&mut self, post: &mut Post) {
@@ -740,9 +1074,13 @@ impl St {
         if let Some(h) = self.pressed.take() {
             self.press[h.idx()].set(0.0);
         }
+        self.flush_trims();
         post.capture = Some(false);
         unsafe {
             let _ = KillTimer(Some(self.hwnd), T_POLL);
+        }
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), T_SUR);
         }
         self.need_frame = true;
     }
@@ -755,6 +1093,7 @@ impl St {
             unsafe {
                 SetTimer(Some(self.hwnd), T_POLL, POLL_MS, None);
             }
+            self.sync_sur_timer();
             self.need_frame = true;
         }
     }
@@ -768,10 +1107,10 @@ impl St {
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
-        let h = hit_test(self.rows.len(), x, y)?;
+        let h = hit_test(self.sec, self.slots(), x, y)?;
         match h {
             Hit::MasterSlider | Hit::MasterMute if !self.has_output => None,
-            Hit::Slider(i) | Hit::Mute(i) if i >= self.rows.len() => None,
+            Hit::Slider(i) | Hit::Mute(i) if i >= self.visible_apps() => None,
             _ => Some(h),
         }
     }
@@ -802,7 +1141,7 @@ impl St {
         self.need_frame = true;
     }
 
-    fn drag_to(&mut self, h: Hit, x: f32) {
+    fn drag_to(&mut self, h: Hit, x: f32, y: f32) {
         match h {
             Hit::MasterSlider => {
                 let (x0, x1, _) = row_slider(master_rect());
@@ -817,9 +1156,13 @@ impl St {
                 self.master_mk.set(if self.master.1 { 1.0 } else { 0.0 });
             }
             Hit::Slider(i) => {
-                let (x0, x1, _) = row_slider(row_rect(i));
+                let (x0, x1, _) = row_slider(row_rect(self.sec, i));
                 let t = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
                 self.set_row(i, t);
+            }
+            Hit::Trim(i) => {
+                let db = y_to_db(i, y);
+                self.set_trim_db(i, db);
             }
             _ => {}
         }
@@ -845,19 +1188,32 @@ impl St {
                 post.uri = Some(cc::SOUND_SETTINGS_URI);
                 self.close_quiet(post);
             }
-            Hit::MasterSlider | Hit::Slider(_) => {}
+            Hit::Panel => {
+                if !crate::surround::open_panel() {
+                    crate::log("микшер: панель Surround не запустилась");
+                }
+            }
+            Hit::MasterSlider | Hit::Slider(_) | Hit::Trim(_) => {}
         }
         self.need_frame = true;
     }
 
     /// Колесо: громкость 2% за щелчок, с Shift 1%.
     fn wheel(&mut self, delta: i32, fine: bool, lx: f32, ly: f32) {
-        match wheel_target(self.rows.len(), lx, ly) {
-            Some(None) if self.has_output => {
+        match wheel_target(self.sec, self.visible_apps(), lx, ly) {
+            Some(Wheel::Master) if self.has_output => {
                 cc::volume_wheel_ex(delta, fine);
                 self.refresh_master();
             }
-            Some(Some(i)) => {
+            Some(Wheel::Trim(i)) => {
+                // колонка Surround: 1 дБ за щелчок
+                let steps = self.trim_wheel[i].feed(delta, 1, Instant::now());
+                if steps != 0 {
+                    let v = self.trim[i].round() + steps as f32;
+                    self.set_trim_db(i, v);
+                }
+            }
+            Some(Wheel::App(i)) => {
                 let steps = self.rows[i].wheel.feed(delta, if fine { 1 } else { 2 }, Instant::now());
                 if steps != 0 {
                     let v = ((self.rows[i].g.vol * 100.0).round() + steps as f32) / 100.0;
@@ -873,6 +1229,9 @@ impl St {
             self.press[h.idx()].set(0.0);
             if h == Hit::MasterSlider {
                 crate::sound::volume_tick_hold(false);
+            }
+            if matches!(h, Hit::Trim(_)) {
+                self.flush_trims();
             }
             self.need_frame = true;
         }
@@ -934,6 +1293,68 @@ impl St {
         draw_mute_raw(res, row_mute(rc), mk, self.hv(mute), self.pr(mute), cc::volume_glyph(t, muted), &f.icon_s, lw, enabled);
     }
 
+    /// Секция Surround 5.1: заголовок с кнопкой панели, строка состояния и шесть вертикальных ползунков колонок.
+    fn draw_sec(&self, res: &Res, lw: f32) {
+        let f = &res.f;
+        self.separator(res, SEC_TOP - 4.0, lw);
+        // источник 7.1: «Surround 7.1 → 5.1» (кнопка панели начинается с x = 184)
+        let title = if self.sur.as_ref().is_some_and(|s| s.source_71()) { "Surround 7.1 → 5.1" } else { "Surround 5.1" };
+        res.text(title, &f.label, rect(16.0, SEC_TOP, 180.0, SEC_TOP + 20.0), white(0.55));
+        // кнопка «Панель Surround»
+        let pr = sec_panel_rect();
+        let (hv, p) = (self.hv(Hit::Panel), self.pr(Hit::Panel));
+        res.glass_tile(pr, 11.0, hv, lw);
+        res.highlight_rr(pr, 11.0, 0.0, p.min(1.0), lw);
+        res.text("Панель Surround", &f.wd, pr, white(0.92));
+        res.text(&self.sur_status_text(), &f.small, rect(16.0, SEC_TOP + 22.0, MW - 16.0, SEC_TOP + 40.0), white(0.62));
+        for i in 0..N_CH {
+            let col = trim_col(i);
+            let h = Hit::Trim(i);
+            let (hv, p) = (self.hv(h), self.pr(h));
+            res.highlight_rr(inflate(col, -1.0, 0.0), 8.0, hv, p.min(1.0), lw);
+            let db = self.trim[i];
+            let txt = if db.abs() < 0.5 { "0".to_string() } else { format!("{db:+.0}") };
+            res.text(&txt, &f.wd, rect(col.left, col.top + 1.0, col.right, col.top + 17.0), white(if db.abs() < 0.5 { 0.6 } else { 0.9 }));
+            let (tx, top, bot) = trim_track(i);
+            let track = rect(tx - 2.0, top, tx + 2.0, bot);
+            res.fill_rr(track, 2.0, white(0.18 + 0.05 * hv));
+            // заливка от нуля до ручки, ноль отмечен чёрточкой
+            let y0 = bot - db_to_t(0.0) * (bot - top);
+            let ky = bot - db_to_t(db) * (bot - top);
+            let (a, b) = if ky < y0 { (ky, y0) } else { (y0, ky) };
+            if b - a > 0.5 {
+                res.fill_rr(rect(tx - 2.0, a, tx + 2.0, b), 2.0, rgb(cc::BLUE, 1.0));
+            }
+            res.line(tx - 8.0, y0, tx + 8.0, y0, white(0.32), lw);
+            // живой уровень колонки
+            let mx = tx + 12.0;
+            res.fill_rr(rect(mx, top, mx + 3.0, bot), 1.5, white(0.10));
+            let lv = self.lvl[i].value.clamp(0.0, 1.0);
+            if lv > 0.01 {
+                let c = if lv > 0.95 { (1.0, 0.62, 0.22) } else { (0.55, 0.80, 1.0) };
+                res.fill_rr(rect(mx, bot - lv * (bot - top), mx + 3.0, bot), 1.5, rgb(c, 0.92));
+            }
+            // ручка
+            let kw = 20.0 + 6.0 * p.min(1.0);
+            let kh = 14.0 + 3.0 * p.min(1.0);
+            let knob = rect(tx - kw / 2.0, ky - kh / 2.0, tx + kw / 2.0, ky + kh / 2.0);
+            let r = kh / 2.0;
+            res.fill_rr(rect(knob.left - 0.5, knob.top + 0.4, knob.right + 0.5, knob.bottom + 1.6), r + 0.5, color(0.0, 0.0, 0.0, 0.20));
+            let pa = p.min(1.0);
+            res.fill_rr(knob, r, white(lerp(0.81, 0.30, pa)));
+            res.sheen_rr(knob, r, 0.26 + 0.20 * hv + 0.52 * pa);
+            res.rim_rr(knob, r, 0.48 + 0.22 * hv + 0.30 * pa, lw);
+            res.text(CH_SHORT[i], &f.wd, rect(col.left, SEC_TOP + 142.0, col.right, SEC_TOP + 158.0), white(0.62 + 0.28 * hv));
+        }
+    }
+
+    /// Маленькая метка «5.1» на значке приложения, которое даёт настоящее 5.1.
+    fn draw_badge51(&self, res: &Res, rc: D2D_RECT_F) {
+        let ir = row_icon(rc);
+        let b = rect(ir.right - 14.0, ir.bottom - 10.0, ir.right + 10.0, ir.bottom + 5.0);
+        cc::draw_badge51(res, b);
+    }
+
     fn draw(&self, res: &Res, lw: f32) {
         let f = &res.f;
         res.text("Громкость приложений", &f.title, rect(16.0, 10.0, MW - 16.0, 32.0), white(0.95));
@@ -942,13 +1363,18 @@ impl St {
         let mk = self.master_mk.value.clamp(0.0, 1.0);
         self.draw_row(res, master_rect(), "Общая громкость", RowIcon::Glyph(G_SPEAKER), self.master_t.value, mk, mm, Hit::MasterSlider, Hit::MasterMute, self.has_output, lw);
         let _ = mv;
-        self.separator(res, APP_LABEL - 4.0, lw);
-        res.text("Приложения", &f.label, rect(16.0, APP_LABEL, MW - 16.0, APP_LABEL + 20.0), white(0.55));
+        if self.sec {
+            self.draw_sec(res, lw);
+        }
+        let al = app_label(self.sec);
+        self.separator(res, al - 4.0, lw);
+        res.text("Приложения", &f.label, rect(16.0, al, MW - 16.0, al + 20.0), white(0.55));
         if self.rows.is_empty() {
-            let rc = row_rect(0);
+            let rc = row_rect(self.sec, 0);
             res.text("Сейчас ни одно приложение не выводит звук", &f.text, inflate(rc, -12.0, 0.0), white(0.5));
         }
-        for (i, r) in self.rows.iter().enumerate().take(MAX_ROWS) {
+        let shown = self.visible_apps();
+        for (i, r) in self.rows.iter().enumerate().take(shown) {
             let icon = if r.g.system {
                 RowIcon::Glyph(G_SPEAKER)
             } else if let Some(b) = self.bitmaps.get(&r.g.key) {
@@ -956,11 +1382,18 @@ impl St {
             } else {
                 RowIcon::Letter(r.name.chars().next().map(|c| c.to_uppercase().next().unwrap_or(c)).unwrap_or('?'))
             };
-            self.draw_row(res, row_rect(i), &r.name, icon, r.t.value, r.mk.value.clamp(0.0, 1.0), r.g.mute, Hit::Slider(i), Hit::Mute(i), true, lw);
+            self.draw_row(res, row_rect(self.sec, i), &r.name, icon, r.t.value, r.mk.value.clamp(0.0, 1.0), r.g.mute, Hit::Slider(i), Hit::Mute(i), true, lw);
+            if self.sec && self.row_native51(r) {
+                self.draw_badge51(res, row_rect(self.sec, i));
+            }
         }
-        let n = self.rows.len();
-        self.separator(res, sep_y(n), lw);
-        let fr = footer_rect(n);
+        if shown < self.rows.len() {
+            let more = format!("ещё {}", self.rows.len() - shown);
+            res.text(&more, &f.text, inflate(row_rect(self.sec, shown), -12.0, 0.0), white(0.55));
+        }
+        let n = self.slots();
+        self.separator(res, sep_y(self.sec, n), lw);
+        let fr = footer_rect(self.sec, n);
         let h = Hit::Settings;
         let hv = self.hv(h);
         res.highlight_rr(inflate(fr, 0.0, -1.0), 8.0, hv, self.pr(h).min(1.0), lw);
@@ -985,7 +1418,7 @@ impl St {
                 }
                 self.glass_hover.set(if self.inside_panel(lx, ly) { 1.0 } else { 0.0 });
                 if let Some(h) = self.drag {
-                    self.drag_to(h, lx);
+                    self.drag_to(h, lx, ly);
                 } else {
                     let h = self.hit(lx, ly);
                     self.set_hover(h);
@@ -1015,9 +1448,9 @@ impl St {
                 self.pressed = h;
                 if let Some(h) = h {
                     self.press[h.idx()].set(1.0);
-                    if matches!(h, Hit::MasterSlider | Hit::Slider(_)) {
+                    if matches!(h, Hit::MasterSlider | Hit::Slider(_) | Hit::Trim(_)) {
                         self.drag = Some(h);
-                        self.drag_to(h, lx);
+                        self.drag_to(h, lx, ly);
                     }
                 }
                 post.capture = Some(true);
@@ -1080,9 +1513,19 @@ impl St {
                 Some(LRESULT(0))
             }
             WM_TIMER if wp.0 == T_POLL => {
-                if !self.closing && self.poll() {
+                if !self.closing && self.poll(post) {
                     post.rebuild = true;
                 }
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wp.0 == T_SUR => {
+                if !self.closing && self.poll_sur(post) {
+                    post.rebuild = true;
+                }
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wp.0 == T_FLUSH => {
+                self.flush_trims();
                 Some(LRESULT(0))
             }
             WM_ACTIVATE => {
@@ -1118,7 +1561,7 @@ impl St {
             }
             WM_SETCURSOR => {
                 if (lp.0 & 0xFFFF) as u32 == HTCLIENT {
-                    let link = matches!(self.hover, Some(Hit::Settings | Hit::Mute(_) | Hit::MasterMute));
+                    let link = matches!(self.hover, Some(Hit::Settings | Hit::Mute(_) | Hit::MasterMute | Hit::Panel));
                     unsafe {
                         if let Ok(c) = LoadCursorW(None, if link { IDC_HAND } else { IDC_ARROW }) {
                             let _ = SetCursor(Some(c));
@@ -1254,14 +1697,20 @@ fn open_inner(anchor_right_x: i32, top_y: i32, mut prev_fg: HWND) -> Result<()> 
         request_meta(&groups);
         let mut rows: Vec<Row> = groups.into_iter().map(Row::new).collect();
         sort_rows(&mut rows);
-        let (pw, ph) = panel_size(rows.len());
-        let (wx, wy, ww, wh, ax) = place(anchor_right_x, top_y, mon, s, pw, ph);
+        let sec = sec_wanted();
+        let work = work_area(hmon, mon);
+        let height = (work.bottom - work.top).max(1);
+        let s = s.min((height - 2).max(1) as f32 / (panel_size(true, 1).1 + 2.0 * MARGIN));
+        let (wx, top, ww, _, ax) = place(anchor_right_x, top_y, work, s, MW, 0.0);
+        let wy = top.min(work.bottom - window_height(sec, 1, s)).max(work.top);
+        let slots = rows.len().min(row_limit(sec, work.bottom - wy, s));
+        let wh = window_height(sec, slots, s);
         let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP, CLASS, w!("Микшер AquaShell"), WS_POPUP, wx, wy, ww, wh, None, None, Some(hinst), None)?;
         let pref = DWMWCP_DONOTROUND;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as *const _, std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32);
         let visible = cc::visible_mode();
         let bg = if visible { Bg::Wallpaper } else { Bg::Screen };
-        let st = match St::new(hwnd, s, hmon, mon, (ww, wh), ax, visible, bg, rows) {
+        let st = match St::new(hwnd, s, hmon, mon, (ww, wh), ax, visible, bg, rows, sec) {
             Ok(mut st) => {
                 st.prev_fg = prev_fg;
                 st.en = en;
@@ -1284,6 +1733,9 @@ fn open_inner(anchor_right_x: i32, top_y: i32, mut prev_fg: HWND) -> Result<()> 
         });
         MIXER_HWND.store(hwnd.0 as isize, Ordering::Release);
         SetTimer(Some(hwnd), T_POLL, POLL_MS, None);
+        if sec {
+            SetTimer(Some(hwnd), T_SUR, SUR_MS, None);
+        }
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(hwnd));
@@ -1337,8 +1789,14 @@ pub fn frame() {
             if lost & 4 != 0 {
                 st.sync_bitmaps();
             }
-            if lost & 8 != 0 && !st.closing && st.poll() {
+            if lost & 8 != 0 && !st.closing && st.poll(&mut post) {
                 post.rebuild = true;
+            }
+            if lost & 16 != 0 && !st.closing && st.poll_sur(&mut post) {
+                post.rebuild = true;
+            }
+            if lost & 32 != 0 {
+                st.flush_trims();
             }
             if st.wants_frames() {
                 st.frame(&mut post);
@@ -1402,12 +1860,15 @@ fn forget(st: &St) {
     }
     unsafe {
         let _ = KillTimer(Some(st.hwnd), T_POLL);
+        let _ = KillTimer(Some(st.hwnd), T_SUR);
+        let _ = KillTimer(Some(st.hwnd), T_FLUSH);
     }
 }
 
 fn kill_now() {
     let st = STATE.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take()));
-    if let Some(st) = st {
+    if let Some(mut st) = st {
+        st.flush_trims();
         forget(&st);
         let h = st.hwnd;
         drop(st);
@@ -1427,14 +1888,17 @@ fn rebuild(hwnd: HWND) {
     };
     st.res = None;
     st.bitmaps.clear();
-    let (pw, ph) = panel_size(st.rows.len());
     let s = st.s;
     let wr = window_rect(hwnd);
+    let work = work_area(st.hmon, st.mon);
+    let top = wr.top.min(work.bottom - window_height(st.sec, 1, s)).max(work.top);
+    st.available = work.bottom - top;
+    let (pw, ph) = panel_size(st.sec, st.slots());
     let m = (MARGIN * s).round() as i32;
     let ww = (pw * s).round() as i32 + 2 * m;
     let wh = (ph * s).round() as i32 + 2 * m;
     unsafe {
-        let _ = SetWindowPos(hwnd, None, wr.right - ww, wr.top, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = SetWindowPos(hwnd, None, wr.right - ww, top, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
     }
     let bg = if st.visible_mode { Bg::Wallpaper } else { Bg::Live };
     match Res::new(hwnd, ww, wh, st.hmon, st.mon, bg, crate::settings::glass_style("mixer")) {
@@ -1490,8 +1954,9 @@ fn apply(hwnd: HWND, post: Post) {
             rebuild(hwnd);
         }
         if post.destroy {
-            let st = STATE.with(|c| c.try_borrow_mut().ok().and_then(|mut g| if g.as_ref().map(|s| s.hwnd == hwnd).unwrap_or(false) { g.take() } else { None }));
-            if let Some(s) = &st {
+            let mut st = STATE.with(|c| c.try_borrow_mut().ok().and_then(|mut g| if g.as_ref().map(|s| s.hwnd == hwnd).unwrap_or(false) { g.take() } else { None }));
+            if let Some(s) = &mut st {
+                s.flush_trims();
                 forget(s);
             }
             if GetCapture() == hwnd {
@@ -1521,6 +1986,8 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 WM_MX_AUDIO => 2,
                 WM_MX_META => 4,
                 WM_TIMER if wp.0 == T_POLL => 8,
+                WM_TIMER if wp.0 == T_SUR => 16,
+                WM_TIMER if wp.0 == T_FLUSH => 32,
                 _ => 0,
             };
             if bit != 0 {
@@ -1560,37 +2027,78 @@ mod tests {
 
     #[test]
     fn mixer_layout() {
-        // попадания: общая громкость, строки приложений, ссылка внизу
-        let m = master_rect();
-        let (x0, _, cy) = row_slider(m);
-        assert_eq!(hit_test(3, x0 + 10.0, cy), Some(Hit::MasterSlider));
-        assert_eq!(hit_test(3, row_mute(m).0, row_mute(m).1), Some(Hit::MasterMute));
-        let r2 = row_rect(2);
-        let (x0, x1, cy) = row_slider(r2);
-        assert_eq!(hit_test(3, (x0 + x1) / 2.0, cy), Some(Hit::Slider(2)));
-        assert_eq!(hit_test(3, row_mute(r2).0, row_mute(r2).1), Some(Hit::Mute(2)));
-        let fr = footer_rect(3);
-        assert_eq!(hit_test(3, 100.0, (fr.top + fr.bottom) / 2.0), Some(Hit::Settings));
-        // колесо: над шапкой и общей строкой общая громкость, над строкой её приложение
-        assert_eq!(wheel_target(3, 100.0, 10.0), Some(None));
-        assert_eq!(wheel_target(3, 100.0, (m.top + m.bottom) / 2.0), Some(None));
-        assert_eq!(wheel_target(3, 30.0, (r2.top + r2.bottom) / 2.0), Some(Some(2)));
-        assert_eq!(wheel_target(3, 30.0, fr.top + 3.0), None);
-        // высота: пустой список как одна строка, не больше MAX_ROWS
-        assert_eq!(panel_size(0), panel_size(1));
-        assert_eq!(panel_size(MAX_ROWS + 5), panel_size(MAX_ROWS));
-        assert_eq!(panel_size(3).1 - panel_size(2).1, ROW_H);
-        for n in [0usize, 1, 4, MAX_ROWS] {
-            let (pw, ph) = panel_size(n);
-            for (_, rc) in zones(n) {
-                assert!(rc.right <= pw && rc.bottom <= ph, "зона за краем панели при {n} строках");
+        for sec in [false, true] {
+            // попадания: общая громкость, строки приложений, ссылка внизу
+            let m = master_rect();
+            let (x0, _, cy) = row_slider(m);
+            assert_eq!(hit_test(sec, 3, x0 + 10.0, cy), Some(Hit::MasterSlider));
+            assert_eq!(hit_test(sec, 3, row_mute(m).0, row_mute(m).1), Some(Hit::MasterMute));
+            let r2 = row_rect(sec, 2);
+            let (x0, x1, cy) = row_slider(r2);
+            assert_eq!(hit_test(sec, 3, (x0 + x1) / 2.0, cy), Some(Hit::Slider(2)));
+            assert_eq!(hit_test(sec, 3, row_mute(r2).0, row_mute(r2).1), Some(Hit::Mute(2)));
+            let fr = footer_rect(sec, 3);
+            assert_eq!(hit_test(sec, 3, 100.0, (fr.top + fr.bottom) / 2.0), Some(Hit::Settings));
+            // колесо: над шапкой и общей строкой общая громкость, над строкой её приложение
+            assert_eq!(wheel_target(sec, 3, 100.0, 10.0), Some(Wheel::Master));
+            assert_eq!(wheel_target(sec, 3, 100.0, (m.top + m.bottom) / 2.0), Some(Wheel::Master));
+            assert_eq!(wheel_target(sec, 3, 30.0, (r2.top + r2.bottom) / 2.0), Some(Wheel::App(2)));
+            assert_eq!(wheel_target(sec, 3, 30.0, fr.top + 3.0), None);
+            // высота: пустой список как одна строка, не больше MAX_ROWS
+            assert_eq!(panel_size(sec, 0), panel_size(sec, 1));
+            assert_eq!(panel_size(sec, MAX_ROWS + 5), panel_size(sec, MAX_ROWS));
+            assert_eq!(panel_size(sec, 3).1 - panel_size(sec, 2).1, ROW_H);
+            for n in [0usize, 1, 4, MAX_ROWS] {
+                let (pw, ph) = panel_size(sec, n);
+                for (_, rc) in zones(sec, n) {
+                    assert!(rc.right <= pw && rc.bottom <= ph, "зона за краем панели при {n} строках");
+                }
             }
         }
+        // секция Surround сдвигает приложения ровно на свою высоту
+        assert_eq!(panel_size(true, 3).1 - panel_size(false, 3).1, SEC_H);
+        assert_eq!(row_rect(true, 1).top - row_rect(false, 1).top, SEC_H);
+        // колонки Surround и кнопка панели
+        for i in 0..N_CH {
+            let (cx, top, bot) = trim_track(i);
+            assert_eq!(hit_test(true, 3, cx, (top + bot) / 2.0), Some(Hit::Trim(i)));
+            assert_eq!(wheel_target(true, 3, cx, (top + bot) / 2.0), Some(Wheel::Trim(i)));
+            assert!(trim_col(i).bottom + 4.0 <= app_label(true));
+        }
+        let pr = sec_panel_rect();
+        assert_eq!(hit_test(true, 3, (pr.left + pr.right) / 2.0, (pr.top + pr.bottom) / 2.0), Some(Hit::Panel));
+        // дБ по высоте дорожки: низ -20, верх +12, середина в диапазоне, ноль на своей высоте
+        let (_, top, bot) = trim_track(0);
+        assert_eq!(y_to_db(0, bot + 50.0), TRIM_MIN);
+        assert_eq!(y_to_db(0, top - 50.0), TRIM_MAX);
+        let y0 = bot - db_to_t(0.0) * (bot - top);
+        assert_eq!(y_to_db(0, y0), 0.0);
         // индексы попаданий не пересекаются
         let mut seen = std::collections::HashSet::new();
-        for h in [Hit::MasterSlider, Hit::MasterMute, Hit::Settings].into_iter().chain((0..MAX_ROWS).map(Hit::Slider)).chain((0..MAX_ROWS).map(Hit::Mute)) {
+        for h in [Hit::MasterSlider, Hit::MasterMute, Hit::Settings, Hit::Panel].into_iter().chain((0..MAX_ROWS).map(Hit::Slider)).chain((0..MAX_ROWS).map(Hit::Mute)).chain((0..N_CH).map(Hit::Trim)) {
             assert!(h.idx() < N_HIT && seen.insert(h.idx()));
         }
+    }
+
+    #[test]
+    fn mixer_work_area() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let available = window_height(true, 3, scale);
+            assert_eq!(row_limit(true, available, scale), 3);
+            assert_eq!(row_limit(true, available - 1, scale), 2);
+            assert!(row_limit(false, available, scale) > 3);
+        }
+    }
+
+    #[test]
+    fn surround_own_sessions_hidden() {
+        let mut parents = Some(HashMap::from([(12, 10), (13, 11)]));
+        assert!(is_surround_own("C:\\Tools\\Surround51\\surround51.exe", 10, 10, &mut parents));
+        assert!(!is_surround_own("surround51-panel.exe", 11, 10, &mut parents));
+        assert!(is_surround_own("D:\\x\\MPV.EXE", 12, 10, &mut parents));
+        assert!(!is_surround_own("mpv.exe", 13, 10, &mut parents));
+        assert!(!is_surround_own("mpv.exe", 12, 0, &mut parents));
+        assert!(!is_surround_own("game.exe", 10, 10, &mut parents));
     }
 
     fn fake_group(key: &str, path: &str, vol: f32, mute: bool, system: bool) -> Group {
@@ -1709,11 +2217,11 @@ mod tests {
             }
             rows.push(Row::new(fake_group("#system", "", 1.0, false, true)));
             sort_rows(&mut rows);
-            let (pw, ph) = panel_size(rows.len());
+            let (pw, ph) = panel_size(false, rows.len());
             let (wx, wy, ww, wh, ax) = place(mon.left + 1100, mon.top + 32, mon, s, pw, ph);
             let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP, CLASS, w!("AquaShell Mixer Test"), WS_POPUP, wx, wy, ww, wh, None, None, Some(hinst), None).expect("окно");
             assert!(!IsWindowVisible(hwnd).as_bool());
-            let mut st = St::new(hwnd, s, hmon, mon, (ww, wh), ax, true, Bg::Wallpaper, rows).expect("состояние");
+            let mut st = St::new(hwnd, s, hmon, mon, (ww, wh), ax, true, Bg::Wallpaper, rows, false).expect("состояние");
             assert_eq!(st.rows.len(), 5);
             assert!(st.bitmaps.len() >= 2, "значки не загрузились: {}", st.bitmaps.len());
             assert_eq!(st.rows[4].name, "Системные звуки");
@@ -1741,7 +2249,7 @@ mod tests {
             assert!(!st.wants_frames(), "микшер в покое просит кадры");
             // колесо над строкой копит дельту (без настоящих сессий громкость меняется только у нас)
             let i = 0;
-            let rc = row_rect(i);
+            let rc = row_rect(false, i);
             let before = st.rows[i].g.vol;
             st.wheel(60, false, 30.0, (rc.top + rc.bottom) / 2.0);
             st.wheel(60, false, 30.0, (rc.top + rc.bottom) / 2.0);

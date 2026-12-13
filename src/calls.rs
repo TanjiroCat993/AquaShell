@@ -126,6 +126,8 @@ pub enum Cmd {
     ToggleOut(Instant),
     Discord(String, Instant, DiscordAction, Option<Hotkey>),
     Enable(bool),
+    /// Discord RPC сообщил об изменении: пересчитать сразу
+    Refresh,
     Quit,
 }
 
@@ -167,6 +169,11 @@ pub fn toggle_discord_out(call: &CallInfo) -> bool {
     true
 }
 
+/// Пересчитать звонки сейчас (зовёт discordrpc.rs при изменениях).
+pub fn refresh() {
+    command(Cmd::Refresh);
+}
+
 pub fn command(c: Cmd) {
     if let Ok(g) = TX.lock() {
         if let Some(tx) = g.as_ref() {
@@ -186,6 +193,8 @@ pub fn start(notify: HWND, enabled: bool) {
     if let Ok(mut g) = TX.lock() {
         *g = Some(tx);
     }
+    // Discord RPC: главный источник звонков Discord, если задан ID приложения
+    crate::discordrpc::start();
     let r = std::thread::Builder::new().name("calls".into()).spawn(move || {
         let com_initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
         let mut w = Watch::new(enabled);
@@ -209,6 +218,7 @@ pub fn start(notify: HWND, enabled: bool) {
                 Ok(Cmd::ToggleMic(since)) => w.toggle_session(since, true),
                 Ok(Cmd::ToggleOut(since)) => w.toggle_session(since, false),
                 Ok(Cmd::Discord(exe, since, action, hotkey)) => w.discord_action(&exe, since, action, hotkey),
+                Ok(Cmd::Refresh) => {}
                 Ok(Cmd::Enable(on)) => {
                     w.enabled = on;
                     if !on {
@@ -244,6 +254,7 @@ pub fn shutdown() {
         return;
     }
     command(Cmd::Quit);
+    crate::discordrpc::shutdown();
     let t = Instant::now();
     // ждём выхода потока: звонка может уже не быть, а выключенный нами звук ещё не возвращён
     while t.elapsed() < Duration::from_millis(300) && !DONE.load(Ordering::Acquire) {
@@ -782,6 +793,13 @@ impl Watch {
                 discord_windows.entry(exe).or_insert_with(|| (path, Vec::new())).1.push(hwnd);
             }
         }
+        // Discord RPC подключён и авторизован: звонки Discord только из него (без догадок по микрофону и UIA)
+        let rpc = crate::discordrpc::snapshot();
+        let rpc_ready = rpc.link == crate::discordrpc::Link::Ready;
+        if rpc_ready {
+            self.discord.clear();
+        }
+        let rpc_exe = if is_discord_exe(&rpc.exe) { rpc.exe.as_str() } else { "discord.exe" };
         let mut best: Option<CallInfo> = None;
         for (exe, label) in CALL_APPS {
             let mine: Vec<&Sess> = ss.iter().filter(|s| s.exe == exe).collect();
@@ -789,7 +807,16 @@ impl Watch {
             let cap_exists = mine.iter().any(|s| s.capture);
             let ren_active = mine.iter().any(|s| !s.capture && s.active);
             let (window_path, windows) = discord_windows.remove(exe).unwrap_or_default();
-            let (t, discord, discord_mic) = if is_discord_exe(exe) {
+            let (t, discord, discord_mic) = if is_discord_exe(exe) && rpc_ready {
+                match rpc.call.as_ref().filter(|_| exe == rpc_exe) {
+                    Some(c) => (
+                        Track { on: true, since: Some(c.since), last_capture: None },
+                        DiscordStatus { deafened: c.self_deaf, can_toggle_mic: true, can_toggle_out: true, can_leave: true },
+                        Some(c.self_mute),
+                    ),
+                    None => (Track::default(), DiscordStatus::default(), None),
+                }
+            } else if is_discord_exe(exe) {
                 let mut call = self.discord.remove(exe).unwrap_or_default();
                 let has_window = !windows.is_empty();
                 let reading = if has_window || call.track.on || cap_active {
@@ -825,6 +852,7 @@ impl Watch {
                 exe: exe.to_string(),
                 path: mine.first().map(|s| s.path.clone())
                     .or_else(|| (!window_path.is_empty()).then_some(window_path))
+                    .or_else(|| (rpc_ready && exe == rpc_exe && !rpc.path.is_empty()).then(|| rpc.path.clone()))
                     .or_else(|| self.cur.as_ref().filter(|c| c.exe == exe).map(|c| c.path.clone()))
                     .unwrap_or_default(),
                 since: t.since.unwrap_or(now),
@@ -909,6 +937,19 @@ impl Watch {
     fn discord_action(&mut self, exe: &str, since: Instant, action: DiscordAction, hotkey: Option<Hotkey>) {
         let current = self.cur.as_ref().filter(|c| c.exe == exe && c.since == since && c.can_use_discord(action, hotkey));
         let Some(cur) = current else { return };
+        if crate::discordrpc::ready() {
+            // команды идут в Discord напрямую; звук, отдельно заглушённый в Windows, возвращаем как раньше
+            match action {
+                DiscordAction::Mic => crate::discordrpc::toggle_mute(),
+                DiscordAction::Out if cur.out_muted && !cur.discord.deafened => {
+                    let since = cur.since;
+                    self.toggle_session(since, false);
+                }
+                DiscordAction::Out => crate::discordrpc::toggle_deaf(),
+                DiscordAction::Leave => crate::discordrpc::leave(),
+            }
+            return;
+        }
         if action == DiscordAction::Out {
             self.discord_output(cur.clone(), hotkey);
             return;

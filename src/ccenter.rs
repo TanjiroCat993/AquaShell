@@ -86,6 +86,10 @@ pub(crate) const TOGGLE_GUARD: Duration = Duration::from_millis(350);
 pub(crate) const SOUND_SETTINGS_URI: &str = "ms-settings:sound";
 const T_DEACTIVATE: usize = 1;
 const T_MIXER_POLL: usize = 2;
+const T_SURROUND: usize = 3;
+/// отложенная запись громкости колонки Surround в speakers.ini (после последнего движения)
+const T_SPK_FLUSH: usize = 4;
+const SPK_FLUSH_MS: u32 = 250;
 
 pub(crate) const BLUE: (f32, f32, f32) = (0.039, 0.518, 1.0);
 
@@ -102,6 +106,25 @@ const V_DEV_H: f32 = 34.0;
 const MAX_DEV: usize = 12;
 const MIX_ROW_H: f32 = 46.0;
 const MIX_ROWS: usize = 5;
+/// Меню «Колонки Surround» над громкостью программ (пока движок Surround работает): строка со
+/// стрелкой, по клику под ней раскрывается список колонок, как микшер.
+const N_SPK: usize = 6;
+/// id каналов в status.json и speakers.ini
+const SPK_IDS: [&str; N_SPK] = ["fl", "fr", "c", "lfe", "rl", "rr"];
+const SPK_NAMES: [&str; N_SPK] = ["Фронт левый", "Фронт правый", "Центр", "Саб", "Тыл левый", "Тыл правый"];
+const SPK_ROW_H: f32 = 30.0;
+/// строка-ссылка «Колонки Surround»
+const V_SPK_ROW: f32 = 32.0;
+/// высота раскрытого списка колонок
+const V_SPK_LIST: f32 = N_SPK as f32 * SPK_ROW_H + 4.0;
+/// ключ settings.txt: список колонок раскрыт (1) или свёрнут (0, по умолчанию)
+const SPK_OPEN_KEY: &str = "ccenter_speakers_open";
+const SPK_SL_X0: f32 = 122.0;
+const SPK_SL_X1: f32 = VW - 70.0;
+const SPK_MIN: f32 = -20.0;
+const SPK_MAX: f32 = 12.0;
+/// после нашей записи столько ждём, пока движок перечитает speakers.ini, и его старое значение не берём
+const SPK_HOLD: Duration = Duration::from_millis(2500);
 
 // Центр управления: раскладка зависит от того, есть ли Wi-Fi и Bluetooth и сколько дисплеев (см. ctrl_layout)
 const CW: f32 = 300.0;
@@ -170,9 +193,13 @@ enum Hit {
     /// ползунок яркости дисплея i (по порядку в списке)
     Bright(usize),
     Device(usize),
+    /// ползунок громкости колонки Surround i (окно «Звук»)
+    Speaker(usize),
+    /// Строка «Колонки Surround»: раскрывает список колонок.
+    SpkMenu,
 }
 
-const N_HIT: usize = 14 + MAX_DISP + MAX_DEV + MIX_ROWS + K_DAYS;
+const N_HIT: usize = 15 + MAX_DISP + MAX_DEV + MIX_ROWS + K_DAYS + N_SPK;
 
 impl Hit {
     fn idx(self) -> usize {
@@ -195,21 +222,26 @@ impl Hit {
             Hit::Device(i) => 14 + MAX_DISP + i.min(MAX_DEV - 1),
             Hit::AppVolume(i) => 14 + MAX_DISP + MAX_DEV + i,
             Hit::Day(i) => 14 + MAX_DISP + MAX_DEV + MIX_ROWS + i,
+            Hit::Speaker(i) => 14 + MAX_DISP + MAX_DEV + MIX_ROWS + K_DAYS + i.min(N_SPK - 1),
+            Hit::SpkMenu => N_HIT - 1,
         }
     }
 
     fn is_slider(self) -> bool {
-        matches!(self, Hit::VolSlider | Hit::Bright(_) | Hit::AppVolume(_))
+        matches!(self, Hit::VolSlider | Hit::Bright(_) | Hit::AppVolume(_) | Hit::Speaker(_))
     }
 }
 
 thread_local! {
     static STATE: RefCell<Option<St>> = const { RefCell::new(None) };
     static CLASS_OK: Cell<bool> = const { Cell::new(false) };
-    /// сообщения, пришедшие, пока состояние было занято: 1 фон, 2 звук, 4 фоновые проверки, 8 медиа
+    /// сообщения, пришедшие, пока состояние было занято: 1 фон, 2 звук, 4 фоновые проверки, 8 медиа,
+    /// 16 запись громкости колонки Surround
     static LOST: Cell<u8> = const { Cell::new(0) };
     /// режим «видно на скриншотах» (dock_visible=1): фон из обоев
     static VISIBLE: Cell<Option<bool>> = const { Cell::new(None) };
+    /// раскрыт ли список «Колонки Surround» (из settings.txt, читаем один раз)
+    static SPK_OPEN: Cell<Option<bool>> = const { Cell::new(None) };
     static AUDIO: RefCell<Option<AudioCtl>> = const { RefCell::new(None) };
     static AUDIO_FAIL: Cell<Option<Instant>> = const { Cell::new(None) };
 }
@@ -1426,11 +1458,13 @@ fn ctrl_layout_for(radios: (u32, u32), ndisp: usize) -> CtrlLayout {
     ctrl_layout(radio_present(radios.0), radio_present(radios.1), ndisp)
 }
 
-fn panel_size(kind: Kind, ndev: usize, lay: &CtrlLayout) -> (f32, f32) {
+/// spk: в окне «Звук» есть строка «Колонки Surround» (панель выше на V_SPK_ROW; раскрытый список
+/// колонок, как и микшер, добавляется к высоте окна сверху, см. St::extra).
+fn panel_size(kind: Kind, ndev: usize, lay: &CtrlLayout, spk: bool) -> (f32, f32) {
     match kind {
         Kind::Volume => {
             let rows = ndev.clamp(1, MAX_DEV) as f32;
-            (VW, V_DEV_TOP + rows * V_DEV_H + 10.0 + 32.0 + 32.0 + 6.0)
+            (VW, V_DEV_TOP + rows * V_DEV_H + 10.0 + 32.0 + 32.0 + 6.0 + v_spk_h(spk))
         }
         Kind::Control => (CW, lay.h),
         Kind::Calendar => (KW, KH),
@@ -1454,6 +1488,87 @@ fn v_mixer_rect(ndev: usize) -> D2D_RECT_F {
 fn v_settings_rect(ndev: usize) -> D2D_RECT_F {
     let y = v_sep2(ndev) + 5.0 + 32.0;
     rect(6.0, y, VW - 6.0, y + 32.0)
+}
+
+// Строка «Колонки Surround» стоит под разделителем v_sep2, на месте, где без неё «Громкость программ»;
+// под строкой раскрывается список колонок. Всё ниже (микшер со списком, «Настройки звука») сдвинуто
+// на V_SPK_ROW и на текущую высоту списка колонок (v_spk_shift).
+
+fn v_spk_h(spk: bool) -> f32 {
+    if spk { V_SPK_ROW } else { 0.0 }
+}
+
+/// Сколько места под раскрытый список колонок держать в буфере окна.
+fn v_spk_list_h(spk: bool) -> f32 {
+    if spk { V_SPK_LIST } else { 0.0 }
+}
+
+fn v_spk_header(ndev: usize) -> D2D_RECT_F {
+    v_mixer_rect(ndev)
+}
+
+/// Строка колонки i в раскрытом списке (сам список от низа строки-ссылки, она не двигается).
+fn v_spk_row(ndev: usize, i: usize) -> D2D_RECT_F {
+    let y = v_spk_header(ndev).bottom + 2.0 + i as f32 * SPK_ROW_H;
+    rect(6.0, y, VW - 6.0, y + SPK_ROW_H)
+}
+
+/// Сдвиг всего ниже строки «Колонки Surround»: сама строка и раскрытая часть списка (spk_ex).
+fn v_spk_shift(spk: bool, spk_ex: f32) -> f32 {
+    if spk { V_SPK_ROW + spk_ex } else { 0.0 }
+}
+
+/// y окна «Звук» (строка колонок, раскрытые списки) в y раскладки hit_test, где их нет. Точки на строке
+/// колонок и внутри раскрытых списков сюда не доходят: их St::hit разбирает раньше.
+fn v_unshift(ndev: usize, spk: bool, spk_ex: f32, mix_ex: f32, y: f32) -> f32 {
+    let shift = v_spk_shift(spk, spk_ex);
+    // низ строки «Громкость программ» на экране: с него начинается список программ
+    let mix_list_top = v_mixer_rect(ndev).bottom + shift;
+    let y = if y >= mix_list_top + mix_ex { y - mix_ex } else { y };
+    if spk && y >= v_spk_header(ndev).bottom + spk_ex { y - shift } else { y }
+}
+
+/// Раскрыт ли список колонок (запоминается между открытиями окна и перезапусками).
+fn spk_open_pref() -> bool {
+    SPK_OPEN.with(|c| {
+        if let Some(b) = c.get() {
+            return b;
+        }
+        let b = crate::setting(SPK_OPEN_KEY).as_deref() == Some("1");
+        c.set(Some(b));
+        b
+    })
+}
+
+fn set_spk_open_pref(open: bool) {
+    SPK_OPEN.with(|c| c.set(Some(open)));
+    crate::set_setting(SPK_OPEN_KEY, if open { "1" } else { "0" });
+}
+
+/// (x0, x1, cy) дорожки ползунка колонки в строке row.
+fn spk_track(row: D2D_RECT_F) -> (f32, f32, f32) {
+    (SPK_SL_X0, SPK_SL_X1, (row.top + row.bottom) / 2.0)
+}
+
+fn spk_to_t(db: f32) -> f32 {
+    ((db - SPK_MIN) / (SPK_MAX - SPK_MIN)).clamp(0.0, 1.0)
+}
+
+/// Положение на дорожке (0..1) в целые дБ.
+fn t_to_spk(t: f32) -> f32 {
+    (SPK_MIN + t.clamp(0.0, 1.0) * (SPK_MAX - SPK_MIN)).round().clamp(SPK_MIN, SPK_MAX)
+}
+
+/// «+4 дБ», «0 дБ», «-3 дБ».
+fn spk_text(db: f32) -> String {
+    if db.abs() < 0.5 { "0 дБ".to_string() } else { format!("{db:+.0} дБ") }
+}
+
+/// Показывать ли меню колонок: только окно «Звук», плагин включён, колонки в микшере не отключены
+/// и движок работает. Как секция в mixer.rs: громкость колонок можно менять и на паузе, а меню
+/// не мигает вместе с высотой окна, когда трек кончился или встал на паузу.
+fn speakers_wanted(kind: Kind) -> bool {
+    kind == Kind::Volume && crate::plugins::enabled("surround") && crate::plugins::show_mixer() && crate::surround::is_running()
 }
 
 fn shift_y(rc: D2D_RECT_F, dy: f32) -> D2D_RECT_F {
@@ -1841,6 +1956,33 @@ pub(crate) fn panel_frame_dt(last: Option<Instant>, now: Instant) -> f32 {
     now.saturating_duration_since(last.unwrap_or(now)).as_secs_f32().min(0.033)
 }
 
+/// Подпись метки, пока Surround играет (плагин включён, движок отдаёт звук): «5.1» или «7.1 → 5.1».
+/// None: Surround не играет.
+fn surround_badge() -> Option<&'static str> {
+    if !(crate::plugins::enabled("surround") && crate::surround::is_running()) {
+        return None;
+    }
+    crate::surround::status().filter(|status| status.playing()).map(|status| status.mode_label())
+}
+
+/// Ширина метки Surround: под «5.1» прежние 24 px, под «7.1 → 5.1» шире.
+fn badge_w(label: &str) -> f32 {
+    if label.len() > 3 { 62.0 } else { 24.0 }
+}
+
+/// Синяя метка «5.1» в рамке b (у значков и подписей, когда звук идёт через Surround).
+pub(crate) fn draw_badge51(res: &Res, b: D2D_RECT_F) {
+    draw_badge(res, b, "5.1");
+}
+
+/// Синяя метка с подписью label в рамке b.
+fn draw_badge(res: &Res, b: D2D_RECT_F, label: &str) {
+    let r = (b.bottom - b.top) / 2.0;
+    res.fill_rr(b, r, rgb(BLUE, 0.95));
+    res.rim_rr(b, r, 0.5, 1.0);
+    res.text(label, &res.f.wd, b, white(0.98));
+}
+
 pub(crate) fn pct(v: f32) -> String {
     format!("{}%", (v.clamp(0.0, 1.0) * 100.0).round() as i32)
 }
@@ -2064,6 +2206,8 @@ struct St {
     /// Где открыли: правый край и низ строки меню.
     open_at: (i32, i32),
     mix: InlineMixer,
+    /// подпись метки Surround («5.1» или «7.1 → 5.1»), None: Surround не играет
+    surround_badge: Option<&'static str>,
     mix_open: bool,
     mix_height: Spring,
     mix_capacity: usize,
@@ -2071,17 +2215,40 @@ struct St {
     mix_wheel: WheelAcc,
     /// колесо над яркостью и календарём (общая громкость копит своё)
     wheel: WheelAcc,
+    /// строка «Колонки Surround» показана (только Kind::Volume)
+    spk: bool,
+    /// список колонок раскрыт (как mix_open)
+    spk_open: bool,
+    /// высота раскрытой части списка колонок, 0..V_SPK_LIST
+    spk_height: Spring,
+    /// громкость колонок (целые дБ) как её видит ползунок
+    spk_db: [f32; N_SPK],
+    spk_t: [Spring; N_SPK],
+    /// когда меняли сами: старое значение из статуса движка ползунок не перебивает
+    spk_hold: [Option<Instant>; N_SPK],
+    /// ещё не записано в speakers.ini
+    spk_dirty: [bool; N_SPK],
+    spk_retries: [u8; N_SPK],
+    spk_wheel: [WheelAcc; N_SPK],
+    /// взяли ручку колонки не по центру: на сколько px сдвинуть курсор, чтобы значение не прыгнуло
+    spk_grab: f32,
 }
 
 impl St {
     #[allow(clippy::too_many_arguments)]
-    fn new(hwnd: HWND, kind: Kind, s: f32, hmon: HMONITOR, mon: RECT, win: (i32, i32), anchor_x: f32, visible: bool, bg: Bg, devices: Vec<Device>, radios: (u32, u32), br: (u32, Vec<Disp>)) -> Result<St> {
+    /// spk: показать строку колонок Surround (та же, что учтена в размере окна win; если список
+    /// колонок запомнен раскрытым, win уже с ним, см. open).
+    fn new(hwnd: HWND, kind: Kind, s: f32, hmon: HMONITOR, mon: RECT, win: (i32, i32), anchor_x: f32, visible: bool, bg: Bg, devices: Vec<Device>, radios: (u32, u32), br: (u32, Vec<Disp>), spk: bool) -> Result<St> {
+        let spk = spk && kind == Kind::Volume;
         let lay = ctrl_layout_for(radios, br.1.len());
-        let (pw, ph) = panel_size(kind, devices.len(), &lay);
-        let mix_capacity = mixer_capacity(kind, mon, s, window_rect(hwnd).top, win.1);
-        // Размер буфера постоянный. В анимации меняются только высота окна и видимая область списка.
-        let reserve = (mix_capacity as f32 * MIX_ROW_H * s).ceil() as i32;
-        let res = Res::new(hwnd, win.0, win.1 + reserve, hmon, mon, bg, kind.glass_style())?;
+        let (pw, ph) = panel_size(kind, devices.len(), &lay, spk);
+        // высота окна без раскрытых списков (win.1 может уже включать раскрытый список колонок)
+        let base_h = (ph * s).round() as i32 + 2 * (MARGIN * s).round() as i32;
+        let spk_px = (v_spk_list_h(spk) * s).ceil() as i32;
+        let mix_capacity = mixer_capacity(kind, mon, s, window_rect(hwnd).top, base_h + spk_px);
+        // Размер буфера постоянный. В анимации меняются только высота окна и видимая область списков.
+        let reserve = (mix_capacity as f32 * MIX_ROW_H * s).ceil() as i32 + spk_px;
+        let res = Res::new(hwnd, win.0, base_h + reserve, hmon, mon, bg, kind.glass_style())?;
         let vol = local_volume();
         let night = if kind == Kind::Control { night_state() } else { None };
         let focus = FOCUS.load(Ordering::Acquire);
@@ -2136,15 +2303,29 @@ impl St {
             lay,
             open_at: (0, 0),
             mix: InlineMixer::default(),
+            surround_badge: if kind != Kind::Calendar { surround_badge() } else { None },
             mix_open: false,
             mix_height: Spring::apple(0.0, 0.25, 1.0),
             mix_capacity,
             mix_scroll: 0,
             mix_wheel: WheelAcc::new(),
             wheel: WheelAcc::new(),
+            spk,
+            spk_open: false,
+            spk_height: Spring::apple(0.0, 0.25, 1.0),
+            spk_db: [0.0; N_SPK],
+            spk_t: [Spring::unit(spk_to_t(0.0), 0.16, 0.95); N_SPK],
+            spk_hold: [None; N_SPK],
+            spk_dirty: [false; N_SPK],
+            spk_retries: [0; N_SPK],
+            spk_wheel: [WheelAcc::new(); N_SPK],
+            spk_grab: 0.0,
         };
         st.op.set(1.0);
         st.sc.set(1.0);
+        if st.spk {
+            st.show_spk();
+        }
         if kind == Kind::Control {
             st.media = crate::media::snapshot();
             st.sync_cover();
@@ -2164,9 +2345,149 @@ impl St {
         self.mix.len().min(self.mix_capacity)
     }
 
+    /// Видимая высота списка колонок (0, пока он свёрнут или строки колонок нет).
+    fn spk_extra(&self) -> f32 {
+        if self.spk { self.spk_height.value.clamp(0.0, V_SPK_LIST) } else { 0.0 }
+    }
+
+    /// Насколько панель сейчас выше ph: раскрытые части обоих списков.
+    fn extra(&self) -> f32 {
+        self.spk_extra() + self.mix_extra()
+    }
+
+    fn spk_header(&self) -> D2D_RECT_F {
+        v_spk_header(self.ndev())
+    }
+
+    /// Видимая часть списка колонок под строкой-ссылкой.
+    fn spk_clip(&self) -> D2D_RECT_F {
+        let header = self.spk_header();
+        rect(header.left, header.bottom, header.right, header.bottom + self.spk_extra())
+    }
+
+    fn spk_row(&self, i: usize) -> D2D_RECT_F {
+        v_spk_row(self.ndev(), i)
+    }
+
+    /// Строка колонки под точкой (только в видимой части раскрытого списка).
+    fn spk_row_at(&self, x: f32, y: f32) -> Option<usize> {
+        if !self.spk || !self.spk_open || !inside(self.spk_clip(), x, y) {
+            return None;
+        }
+        (0..N_SPK).find(|&i| inside(self.spk_row(i), x, y))
+    }
+
+    /// Строка колонок появилась: громкость из статуса и запомненное раскрытие (без анимации,
+    /// окно под него пересобирается сразу).
+    fn show_spk(&mut self) {
+        self.read_spk(true);
+        self.spk_open = spk_open_pref();
+        self.spk_height.snap(if self.spk_open { V_SPK_LIST } else { 0.0 });
+    }
+
+    /// Перечитать громкость колонок из статуса движка. Колонку, которую сейчас тянут или только что
+    /// записали, не трогаем: движок подхватывает speakers.ini с задержкой. snap: без анимации (открытие).
+    fn read_spk(&mut self, snap: bool) {
+        let Some(status) = crate::surround::status() else { return };
+        for (i, id) in SPK_IDS.iter().enumerate() {
+            let Some(c) = status.channels.iter().find(|c| c.id == *id) else { continue };
+            let db = if c.trim_db.is_finite() { c.trim_db.round().clamp(SPK_MIN, SPK_MAX) } else { 0.0 };
+            let ours = self.spk_dirty[i]
+                || self.drag == Some(Hit::Speaker(i))
+                || (self.spk_hold[i].is_some_and(|t| t.elapsed() < SPK_HOLD) && (db - self.spk_db[i]).abs() > 0.05);
+            if ours {
+                continue;
+            }
+            if snap {
+                self.spk_db[i] = db;
+                self.spk_t[i].snap(spk_to_t(db));
+            } else if (db - self.spk_db[i]).abs() > 0.01 {
+                self.spk_db[i] = db;
+                self.spk_t[i].set(spk_to_t(db));
+                self.need_frame = true;
+            }
+        }
+    }
+
+    /// Громкость колонки i (целые дБ): на ползунке сразу, в speakers.ini через SPK_FLUSH_MS после
+    /// последнего движения (таймер перезапускается на каждом шаге).
+    fn set_spk_db(&mut self, i: usize, db: f32) {
+        if i >= N_SPK {
+            return;
+        }
+        let db = db.round().clamp(SPK_MIN, SPK_MAX);
+        if (db - self.spk_db[i]).abs() < 0.01 {
+            return;
+        }
+        self.spk_db[i] = db;
+        self.spk_t[i].set(spk_to_t(db));
+        self.spk_hold[i] = Some(Instant::now());
+        self.spk_dirty[i] = true;
+        self.spk_retries[i] = 0;
+        unsafe {
+            SetTimer(Some(self.hwnd), T_SPK_FLUSH, SPK_FLUSH_MS, None);
+        }
+        self.need_frame = true;
+    }
+
+    /// Дописать накопленные громкости колонок в speakers.ini; не вышло: повтор (до 5 раз).
+    fn flush_spk(&mut self) {
+        let mut retry = false;
+        for i in 0..N_SPK {
+            if !self.spk_dirty[i] {
+                continue;
+            }
+            if crate::surround::set_trim(SPK_IDS[i], self.spk_db[i]) {
+                self.spk_dirty[i] = false;
+                self.spk_hold[i] = Some(Instant::now());
+            } else {
+                self.spk_retries[i] += 1;
+                if self.spk_retries[i] <= 5 {
+                    retry = true;
+                } else {
+                    // сдаёмся: ползунок снова покажет то, что на самом деле у движка
+                    self.spk_dirty[i] = false;
+                    self.spk_hold[i] = None;
+                    crate::log("ccenter: громкость колонки Surround не записалась");
+                }
+            }
+        }
+        unsafe {
+            if retry {
+                SetTimer(Some(self.hwnd), T_SPK_FLUSH, SPK_FLUSH_MS, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), T_SPK_FLUSH);
+            }
+        }
+    }
+
+    /// Тик T_SURROUND: показать или спрятать меню колонок и перечитать их громкость.
+    /// true: строка появилась или пропала, окно надо пересобрать под новую высоту.
+    fn sync_spk(&mut self) -> bool {
+        if self.kind != Kind::Volume || self.closing {
+            return false;
+        }
+        let want = speakers_wanted(self.kind);
+        // пока колонку тянут или запись ещё не ушла, меню не прячем (Surround мог мигнуть паузой)
+        let busy = matches!(self.drag, Some(Hit::Speaker(_))) || self.spk_dirty.iter().any(|d| *d);
+        if want == self.spk || (!want && busy) {
+            if self.spk {
+                self.read_spk(false);
+            }
+            return false;
+        }
+        self.spk = want;
+        if want {
+            self.show_spk();
+        }
+        self.set_hover(None);
+        self.need_frame = true;
+        true
+    }
+
     fn mix_header(&self) -> D2D_RECT_F {
         match self.kind {
-            Kind::Volume => v_mixer_rect(self.ndev()),
+            Kind::Volume => shift_y(v_mixer_rect(self.ndev()), v_spk_shift(self.spk, self.spk_extra())),
             Kind::Control => self.lay.mixer,
             Kind::Calendar => D2D_RECT_F::default(),
         }
@@ -2251,17 +2572,19 @@ impl St {
     }
 
     fn springs(&self) -> impl Iterator<Item = &Spring> {
-        [&self.op, &self.sc, &self.vol_t, &self.mute_k, &self.glass_hover, &self.focus_k, &self.night_k, &self.mix_height]
+        [&self.op, &self.sc, &self.vol_t, &self.mute_k, &self.glass_hover, &self.focus_k, &self.night_k, &self.mix_height, &self.spk_height]
             .into_iter()
             .chain(self.bright_t.iter())
+            .chain(self.spk_t.iter())
             .chain(self.hov.iter())
             .chain(self.press.iter())
     }
 
     fn springs_mut(&mut self) -> impl Iterator<Item = &mut Spring> {
-        [&mut self.op, &mut self.sc, &mut self.vol_t, &mut self.mute_k, &mut self.glass_hover, &mut self.focus_k, &mut self.night_k, &mut self.mix_height]
+        [&mut self.op, &mut self.sc, &mut self.vol_t, &mut self.mute_k, &mut self.glass_hover, &mut self.focus_k, &mut self.night_k, &mut self.mix_height, &mut self.spk_height]
             .into_iter()
             .chain(self.bright_t.iter_mut())
+            .chain(self.spk_t.iter_mut())
             .chain(self.hov.iter_mut())
             .chain(self.press.iter_mut())
     }
@@ -2280,10 +2603,26 @@ impl St {
     }
 
     fn inside_panel(&self, x: f32, y: f32) -> bool {
-        x >= 0.0 && y >= 0.0 && x < self.pw && y < self.ph + self.mix_extra()
+        x >= 0.0 && y >= 0.0 && x < self.pw && y < self.ph + self.extra()
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        if self.spk {
+            if inside(self.spk_header(), x, y) {
+                return Some(Hit::SpkMenu);
+            }
+            // список колонок: только ползунки (по подписи и значению клик ничего не делает)
+            if inside(self.spk_clip(), x, y) {
+                return if self.spk_open {
+                    (0..N_SPK).find_map(|i| {
+                        let (x0, x1, cy) = spk_track(self.spk_row(i));
+                        inside(slider_zone(x0, x1, cy), x, y).then_some(Hit::Speaker(i))
+                    })
+                } else {
+                    None
+                };
+            }
+        }
         let list = self.mix_clip();
         if inside(list, x, y) {
             return if self.mix_open {
@@ -2295,7 +2634,8 @@ impl St {
                 None
             };
         }
-        let y = if y >= list.bottom { y - self.mix_extra() } else { y };
+        // ниже строки колонок и раскрытых списков зоны те же, что без них, только сдвинуты
+        let y = if self.kind == Kind::Volume { v_unshift(self.ndev(), self.spk, self.spk_extra(), self.mix_extra(), y) } else if y >= list.bottom { y - self.mix_extra() } else { y };
         let h = hit_test(self.kind, self.ndev(), &self.lay, x, y)?;
         // без устройства вывода и без поддержки яркости ползунки неактивны
         match h {
@@ -2329,8 +2669,10 @@ impl St {
     fn drag_to(&mut self, h: Hit, x: f32) {
         let (x0, x1, _) = match h {
             Hit::AppVolume(i) => self.mix_track(i),
+            Hit::Speaker(i) => spk_track(self.spk_row(i)),
             _ => slider_track(self.kind, &self.lay, h),
         };
+        let x = if matches!(h, Hit::Speaker(_)) { x + self.spk_grab } else { x };
         let t = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
         match h {
             Hit::VolSlider => {
@@ -2355,6 +2697,7 @@ impl St {
                 }
             }
             Hit::AppVolume(i) => self.mix.set_volume(self.mix_scroll + i, t),
+            Hit::Speaker(i) => self.set_spk_db(i, t_to_spk(t)),
             _ => {}
         }
         self.need_frame = true;
@@ -2392,6 +2735,15 @@ impl St {
                     }
                     self.mix_height.set(0.0);
                 }
+            }
+            Hit::SpkMenu => {
+                self.spk_open = !self.spk_open;
+                set_spk_open_pref(self.spk_open);
+                if !self.spk_open && matches!(self.drag, Some(Hit::Speaker(_))) {
+                    self.end_drag();
+                    post.capture = Some(false);
+                }
+                self.spk_height.set(if self.spk_open { V_SPK_LIST } else { 0.0 });
             }
             Hit::Device(i) => {
                 if let Some(d) = self.devices.get(i) {
@@ -2447,7 +2799,7 @@ impl St {
                 self.cal = (y, m);
                 self.wheel = WheelAcc::new();
             }
-            Hit::VolSlider | Hit::Bright(_) | Hit::AppVolume(_) | Hit::Day(_) => {}
+            Hit::VolSlider | Hit::Bright(_) | Hit::AppVolume(_) | Hit::Speaker(_) | Hit::Day(_) => {}
         }
         self.need_frame = true;
     }
@@ -2457,6 +2809,10 @@ impl St {
             self.press[h.idx()].set(0.0);
             if h == Hit::VolSlider {
                 crate::sound::volume_tick_hold(false);
+            }
+            // отпустили колонку: пишем сразу, не дожидаясь таймера
+            if matches!(h, Hit::Speaker(_)) {
+                self.flush_spk();
             }
             self.need_frame = true;
         }
@@ -2543,17 +2899,17 @@ impl St {
         let redraw = std::mem::take(&mut self.need_frame) || self.animating();
         let dt = panel_frame_dt(self.last_frame, now);
         let old_scale = self.sc.value;
-        let old_extra = self.mix_extra();
+        let old_extra = self.extra();
         for sp in self.springs_mut() {
             sp.step(dt);
         }
         self.mix.step(dt);
-        let height = ((self.ph + self.mix_extra()) * self.s).round() as i32 + 2 * (MARGIN * self.s).round() as i32;
+        let height = ((self.ph + self.extra()) * self.s).round() as i32 + 2 * (MARGIN * self.s).round() as i32;
         if self.win_h != height {
             self.win_h = height;
             post.resize_height = Some(height);
         }
-        if old_scale != self.sc.value || old_extra != self.mix_extra() {
+        if old_scale != self.sc.value || old_extra != self.extra() {
             self.refresh_hover();
         }
         self.last_frame = self.animating().then_some(now);
@@ -2581,7 +2937,7 @@ impl St {
     }
 
     fn view(&self) -> PanelView {
-        PanelView { s: self.s, k: self.sc.value, op: self.op.value, anchor: self.anchor, pw: self.pw, ph: self.ph + self.mix_extra(), hover: self.glass_hover.value }
+        PanelView { s: self.s, k: self.sc.value, op: self.op.value, anchor: self.anchor, pw: self.pw, ph: self.ph + self.extra(), hover: self.glass_hover.value }
     }
 
     fn hv(&self, h: Hit) -> f32 {
@@ -2644,6 +3000,9 @@ impl St {
     fn draw_volume(&self, res: &Res, lw: f32) {
         let f = &res.f;
         res.text("Звук", &f.title, rect(16.0, 10.0, VW - 16.0, 32.0), white(0.95));
+        if let Some(label) = self.surround_badge {
+            draw_badge(res, rect(54.0, 14.0, 54.0 + badge_w(label), 29.0), label);
+        }
         let (v, muted) = self.vol;
         if self.has_output {
             let note = if muted { "Без звука".to_string() } else { pct(self.vol_t.value) };
@@ -2669,12 +3028,48 @@ impl St {
             let tc = if dv.default { white(0.96) } else { white(0.82) };
             res.text(&dv.name, &f.text, rect(rc.left + 44.0, rc.top, rc.right - 10.0, rc.bottom), tc);
         }
-        let y2 = v_sep2(self.ndev());
-        self.separator(res, y2, lw);
+        self.separator(res, v_sep2(self.ndev()), lw);
+        if self.spk {
+            self.draw_speakers(res, lw);
+        }
+        let dy = v_spk_shift(self.spk, self.spk_extra());
         let arrow = if self.mix_open { 0xE70E } else { 0xE70D };
         self.link_row(res, self.mix_header(), Hit::Mixer, "Громкость программ", arrow, lw);
         self.draw_mix_rows(res, lw);
-        self.link_row(res, shift_y(v_settings_rect(self.ndev()), self.mix_extra()), Hit::SoundSettings, "Настройки звука", G_SETTINGS, lw);
+        self.link_row(res, shift_y(v_settings_rect(self.ndev()), self.mix_extra() + dy), Hit::SoundSettings, "Настройки звука", G_SETTINGS, lw);
+    }
+
+    /// Меню «Колонки Surround»: строка со стрелкой и под ней раскрывающийся список, по строке на
+    /// колонку (подпись, ползунок -20..+12 дБ, значение).
+    fn draw_speakers(&self, res: &Res, lw: f32) {
+        let f = &res.f;
+        let arrow = if self.spk_open { 0xE70E } else { 0xE70D };
+        self.link_row(res, self.spk_header(), Hit::SpkMenu, "Колонки Surround", arrow, lw);
+        let clip = self.spk_clip();
+        if clip.bottom <= clip.top + 0.1 {
+            return;
+        }
+        unsafe {
+            res.g.d2d.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        for i in 0..N_SPK {
+            let row = self.spk_row(i);
+            let h = Hit::Speaker(i);
+            let hv = self.hv(h);
+            res.highlight_rr(inflate(row, 0.0, -1.0), 8.0, hv, self.pr(h).min(1.0), lw);
+            res.text(SPK_NAMES[i], &f.text, rect(row.left + 10.0, row.top, SPK_SL_X0 - 12.0, row.bottom), white(0.88));
+            let (x0, x1, cy) = spk_track(row);
+            // чёрточка на 0 дБ (под ручкой, когда колонка не подстроена)
+            let xz = lerp(x0, x1, spk_to_t(0.0));
+            res.line(xz, cy - 6.0, xz, cy + 6.0, white(0.30), lw);
+            self.draw_slider(res, x0, x1, cy, self.spk_t[i].value, h, true, lw);
+            let db = self.spk_db[i];
+            let a = if db.abs() < 0.5 { 0.5 } else { 0.85 };
+            res.text(&spk_text(db), &f.small_r, rect(x1 + 12.0, row.top, row.right - 10.0, row.bottom), white(a));
+        }
+        unsafe {
+            res.g.d2d.PopAxisAlignedClip();
+        }
     }
 
     fn draw_mix_rows(&self, res: &Res, lw: f32) {
@@ -2782,6 +3177,9 @@ impl St {
         let snd = lay.snd;
         self.tile(res, snd, None, lw);
         res.text("Звук", &f.label, rect(snd.left + 14.0, snd.top + 6.0, snd.right - 14.0, snd.top + 26.0), white(0.92));
+        if let Some(label) = self.surround_badge {
+            draw_badge(res, rect(snd.left + 50.0, snd.top + 9.0, snd.left + 50.0 + badge_w(label), snd.top + 24.0), label);
+        }
         let (v, muted) = self.vol;
         if self.has_output {
             let note = if muted { "Без звука".to_string() } else { pct(self.vol_t.value) };
@@ -2948,6 +3346,14 @@ impl St {
                 if msg == WM_RBUTTONDOWN {
                     return Some(LRESULT(0));
                 }
+                // двойной клик по строке колонки: сброс в 0 дБ (первый клик уже отработал как обычный)
+                if msg == WM_LBUTTONDBLCLK && self.drag.is_none() {
+                    if let Some(i) = self.spk_row_at(lx, ly) {
+                        self.set_spk_db(i, 0.0);
+                        self.flush_spk();
+                        return Some(LRESULT(0));
+                    }
+                }
                 let h = self.hit(lx, ly);
                 if matches!(h, Some(Hit::Day(_))) {
                     return Some(LRESULT(0));
@@ -2956,6 +3362,13 @@ impl St {
                 if let Some(h) = h {
                     self.press[h.idx()].set(1.0);
                     if h.is_slider() {
+                        if let Hit::Speaker(i) = h {
+                            // 1 дБ это около 3 px: взяли за ручку, значит тянем от неё, а не ставим под курсор
+                            // (иначе простое нажатие на ручку сдвигает громкость и пишет её в файл)
+                            let (x0, x1, _) = spk_track(self.spk_row(i));
+                            let kx = lerp(x0, x1, spk_to_t(self.spk_db[i]));
+                            self.spk_grab = if (lx - kx).abs() <= 11.0 { kx - lx } else { 0.0 };
+                        }
                         self.drag = Some(h);
                         self.drag_to(h, lx);
                     }
@@ -3007,6 +3420,18 @@ impl St {
                 let (lx, ly) = self.to_logical(pt.x, pt.y);
                 let now = Instant::now();
                 let fine = wp.0 & 0x0004 != 0; // MK_SHIFT
+                if self.spk && inside(self.spk_clip(), lx, ly) {
+                    // над строкой колонки: её громкость, 1 дБ за щелчок; общую громкость список не крутит
+                    let row = if self.drag.is_none() { self.spk_row_at(lx, ly) } else { None };
+                    if let Some(i) = row {
+                        let steps = self.spk_wheel[i].feed(delta, 1, now);
+                        if steps != 0 {
+                            let v = self.spk_db[i].round() + steps as f32;
+                            self.set_spk_db(i, v);
+                        }
+                    }
+                    return Some(LRESULT(0));
+                }
                 if inside(self.mix_clip(), lx, ly) {
                     if self.mix_open && self.drag.is_none() {
                         // над ползунком и правой частью строки: громкость программы (2%, Shift 1%);
@@ -3108,6 +3533,23 @@ impl St {
                 self.poll_mix();
                 Some(LRESULT(0))
             }
+            WM_TIMER if wp.0 == T_SURROUND => {
+                if !self.closing {
+                    let badge = surround_badge();
+                    if self.surround_badge != badge {
+                        self.surround_badge = badge;
+                        self.need_frame = true;
+                    }
+                    if self.sync_spk() {
+                        post.rebuild = true;
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wp.0 == T_SPK_FLUSH => {
+                self.flush_spk();
+                Some(LRESULT(0))
+            }
             WM_CANCELMODE => {
                 self.close_quiet(post);
                 None
@@ -3142,7 +3584,7 @@ impl St {
             }
             WM_SETCURSOR => {
                 if (lp.0 & 0xFFFF) as u32 == HTCLIENT {
-                    let link = matches!(self.hover, Some(Hit::SoundSettings | Hit::Mixer | Hit::Device(_) | Hit::Wifi | Hit::Bluetooth | Hit::Focus | Hit::Night | Hit::Today | Hit::MonthPrev | Hit::MonthNext));
+                    let link = matches!(self.hover, Some(Hit::SoundSettings | Hit::Mixer | Hit::SpkMenu | Hit::Device(_) | Hit::Wifi | Hit::Bluetooth | Hit::Focus | Hit::Night | Hit::Today | Hit::MonthPrev | Hit::MonthNext));
                     unsafe {
                         if let Ok(c) = LoadCursorW(None, if link { IDC_HAND } else { IDC_ARROW }) {
                             let _ = SetCursor(Some(c));
@@ -3300,8 +3742,12 @@ fn open_inner(kind: Kind, anchor_right_x: i32, top_y: i32) -> Result<()> {
         let radios = radios();
         let br = bright();
         let lay = ctrl_layout_for(radios, br.1.len());
-        let (pw, ph) = panel_size(kind, devices.len(), &lay);
-        let (wx, wy, ww, wh, ax) = place(anchor_right_x, top_y, mon, s, pw, ph);
+        // меню колонок решаем один раз здесь: от него зависит высота окна, St::new получает тот же ответ
+        let spk = speakers_wanted(kind);
+        let (pw, ph) = panel_size(kind, devices.len(), &lay, spk);
+        // запомненный раскрытым список колонок открывается сразу раскрытым (St::new делает то же)
+        let spk_ex = if spk && spk_open_pref() { V_SPK_LIST } else { 0.0 };
+        let (wx, wy, ww, wh, ax) = place(anchor_right_x, top_y, mon, s, pw, ph + spk_ex);
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
             CLASS,
@@ -3320,7 +3766,7 @@ fn open_inner(kind: Kind, anchor_right_x: i32, top_y: i32) -> Result<()> {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as *const _, std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32);
         let visible = visible_mode();
         let bg = if visible { Bg::Wallpaper } else { Bg::Screen };
-        let st = match St::new(hwnd, kind, s, hmon, mon, (ww, wh), ax, visible, bg, devices, radios, br) {
+        let st = match St::new(hwnd, kind, s, hmon, mon, (ww, wh), ax, visible, bg, devices, radios, br, spk) {
             Ok(mut st) => {
                 st.prev_fg = prev_fg;
                 st.open_at = (anchor_right_x, top_y);
@@ -3343,6 +3789,9 @@ fn open_inner(kind: Kind, anchor_right_x: i32, top_y: i32) -> Result<()> {
             }
         });
         PANEL_HWND.store(hwnd.0 as isize, Ordering::Release);
+        if kind != Kind::Calendar {
+            SetTimer(Some(hwnd), T_SURROUND, 1000, None);
+        }
         if kind == Kind::Control {
             crate::media::set_listener(Some(hwnd));
             start_radio_probe();
@@ -3424,6 +3873,9 @@ pub fn frame() {
             if lost & 8 != 0 {
                 st.refresh_media();
             }
+            if lost & 16 != 0 {
+                st.flush_spk();
+            }
             if st.wants_frames() {
                 st.frame(&mut post);
             }
@@ -3492,7 +3944,9 @@ fn forget(st: &St) {
 
 /// Закрыть сразу, без анимации.
 fn kill_now() {
-    if let Some(st) = take_state() {
+    if let Some(mut st) = take_state() {
+        // недописанная громкость колонок не должна пропасть вместе с панелью
+        st.flush_spk();
         forget(&st);
         let h = st.hwnd;
         drop(st);
@@ -3511,17 +3965,19 @@ fn rebuild(hwnd: HWND) {
         return;
     };
     st.res = None;
-    let (pw, ph) = panel_size(st.kind, st.ndev(), &st.lay);
+    let (pw, ph) = panel_size(st.kind, st.ndev(), &st.lay, st.spk);
     let s = st.s;
     let wr = window_rect(hwnd);
     let m = (MARGIN * s).round() as i32;
     let ww = (pw * s).round() as i32 + 2 * m;
     let base_h = (ph * s).round() as i32 + 2 * m;
-    st.mix_capacity = mixer_capacity(st.kind, st.mon, s, wr.top, base_h);
+    // место под раскрытый список колонок держим всегда, пока есть их строка
+    let spk_px = (v_spk_list_h(st.spk) * s).ceil() as i32;
+    st.mix_capacity = mixer_capacity(st.kind, st.mon, s, wr.top, base_h + spk_px);
     st.update_mix_height();
     st.mix.reset_bitmaps();
-    let wh = ((ph + st.mix_extra()) * s).round() as i32 + 2 * m;
-    let backing_h = base_h + (st.mix_capacity as f32 * MIX_ROW_H * s).ceil() as i32;
+    let wh = ((ph + st.extra()) * s).round() as i32 + 2 * m;
+    let backing_h = base_h + spk_px + (st.mix_capacity as f32 * MIX_ROW_H * s).ceil() as i32;
     unsafe {
         // правый верхний угол остаётся на месте
         let _ = SetWindowPos(hwnd, None, wr.right - ww, wr.top, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -3548,6 +4004,7 @@ fn rebuild(hwnd: HWND) {
         }
         Err(e) => {
             crate::log(&format!("ccenter: пересборка панели не удалась: {e}"));
+            st.flush_spk();
             forget(&st);
             drop(st);
             unsafe {
@@ -3591,8 +4048,9 @@ fn apply(hwnd: HWND, post: Post) {
             let _ = SetWindowPos(hwnd, None, 0, 0, wr.right - wr.left, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
         if post.destroy {
-            let st = STATE.with(|c| c.try_borrow_mut().ok().and_then(|mut g| if g.as_ref().map(|s| s.hwnd == hwnd).unwrap_or(false) { g.take() } else { None }));
-            if let Some(s) = &st {
+            let mut st = STATE.with(|c| c.try_borrow_mut().ok().and_then(|mut g| if g.as_ref().map(|s| s.hwnd == hwnd).unwrap_or(false) { g.take() } else { None }));
+            if let Some(s) = &mut st {
+                s.flush_spk();
                 forget(s);
             }
             if GetCapture() == hwnd {
@@ -3606,8 +4064,9 @@ fn apply(hwnd: HWND, post: Post) {
 
 fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     if msg == WM_DESTROY {
-        let st = STATE.with(|c| c.try_borrow_mut().ok().and_then(|mut g| if g.as_ref().map(|s| s.hwnd == hwnd).unwrap_or(false) { g.take() } else { None }));
-        if let Some(s) = &st {
+        let mut st = STATE.with(|c| c.try_borrow_mut().ok().and_then(|mut g| if g.as_ref().map(|s| s.hwnd == hwnd).unwrap_or(false) { g.take() } else { None }));
+        if let Some(s) = &mut st {
+            s.flush_spk();
             forget(s);
         }
         drop(st);
@@ -3622,6 +4081,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 WM_CC_AUDIO => 2,
                 WM_CC_REFRESH => 4,
                 WM_APP_MEDIA => 8,
+                WM_TIMER if wp.0 == T_SPK_FLUSH => 16,
                 _ => 0,
             };
             if bit != 0 {
@@ -3696,10 +4156,38 @@ mod tests {
         assert_eq!(hit_test(Kind::Volume, 4, &full, x, y), Some(Hit::Mixer));
         assert_eq!(hit_test(Kind::Volume, 4, &full, V_MUTE.0, V_MUTE.1), Some(Hit::Mute));
         assert_eq!(hit_test(Kind::Volume, 4, &full, V_SL_X0 + 5.0, V_SL_Y + 8.0), Some(Hit::VolSlider));
-        let (_, h4) = panel_size(Kind::Volume, 4, &full);
+        let (_, h4) = panel_size(Kind::Volume, 4, &full, false);
         assert!(v_settings_rect(4).bottom < h4);
         // пустой список: высота как у одного устройства
-        assert_eq!(panel_size(Kind::Volume, 0, &full), panel_size(Kind::Volume, 1, &full));
+        assert_eq!(panel_size(Kind::Volume, 0, &full, false), panel_size(Kind::Volume, 1, &full, false));
+        // меню колонок Surround: окно выше ровно на строку-ссылку (раскрытый список сверх ph, как микшер),
+        // строка на месте «Громкости программ», раскрытый список целиком под ней
+        assert_eq!(panel_size(Kind::Volume, 4, &full, true).1, h4 + V_SPK_ROW);
+        assert_eq!(v_spk_header(4), v_mixer_rect(4));
+        assert!(v_spk_row(4, 0).top >= v_spk_header(4).bottom);
+        assert!(v_spk_row(4, N_SPK - 1).bottom <= v_spk_header(4).bottom + V_SPK_LIST);
+        // при любом раскрытии обоих списков (и посреди анимации) нарисованные строки попадают в свои зоны
+        for (spk, spk_ex) in [(false, 0.0), (true, 0.0), (true, V_SPK_LIST * 0.4), (true, V_SPK_LIST)] {
+            for mix_ex in [0.0, MIX_ROW_H * 1.5, MIX_ROW_H * MIX_ROWS as f32] {
+                let un = |y: f32| v_unshift(4, spk, spk_ex, mix_ex, y);
+                let shift = v_spk_shift(spk, spk_ex);
+                let (x, y) = center(v_dev_rect(3));
+                assert_eq!(hit_test(Kind::Volume, 4, &full, x, un(y)), Some(Hit::Device(3)));
+                let (x, y) = center(shift_y(v_mixer_rect(4), shift));
+                assert_eq!(hit_test(Kind::Volume, 4, &full, x, un(y)), Some(Hit::Mixer), "spk {spk} {spk_ex} mix {mix_ex}");
+                let settings = shift_y(v_settings_rect(4), shift + mix_ex);
+                let (x, y) = center(settings);
+                assert_eq!(hit_test(Kind::Volume, 4, &full, x, un(y)), Some(Hit::SoundSettings), "spk {spk} {spk_ex} mix {mix_ex}");
+                // «Настройки звука» внутри панели нужной высоты, список колонок не залезает на микшер
+                let (_, ph) = panel_size(Kind::Volume, 4, &full, spk);
+                assert!(settings.bottom < ph + spk_ex + mix_ex);
+                if spk {
+                    assert!(v_spk_header(4).bottom + spk_ex <= shift_y(v_mixer_rect(4), shift).top);
+                }
+            }
+        }
+        assert_eq!((t_to_spk(0.0), t_to_spk(1.0), t_to_spk(spk_to_t(4.0))), (SPK_MIN, SPK_MAX, 4.0));
+        assert_eq!((spk_text(4.0), spk_text(0.0), spk_text(-3.0)), ("+4 дБ".to_string(), "0 дБ".to_string(), "-3 дБ".to_string()));
         // Центр управления с обоими адаптерами: прежняя раскладка
         assert_eq!(full.h, 340.0 + 42.0, "высота с микшером");
         assert_eq!(hit_test(Kind::Control, 0, &full, 40.0, 30.0), Some(Hit::Wifi));
@@ -3754,9 +4242,9 @@ mod tests {
         assert!(KH > K_GRID_Y + 6.0 * K_CELL_H);
         // индексы попаданий не пересекаются
         let mut seen = std::collections::HashSet::new();
-        let all = [Hit::Mute, Hit::VolSlider, Hit::SoundSettings, Hit::Wifi, Hit::Bluetooth, Hit::Focus, Hit::Night, Hit::Prev, Hit::Toggle, Hit::Next, Hit::MonthPrev, Hit::MonthNext, Hit::Today, Hit::Mixer];
+        let all = [Hit::Mute, Hit::VolSlider, Hit::SoundSettings, Hit::Wifi, Hit::Bluetooth, Hit::Focus, Hit::Night, Hit::Prev, Hit::Toggle, Hit::Next, Hit::MonthPrev, Hit::MonthNext, Hit::Today, Hit::Mixer, Hit::SpkMenu];
         for h in all.into_iter().chain((0..MAX_DISP).map(Hit::Bright)).chain((0..MAX_DEV).map(Hit::Device))
-            .chain((0..MIX_ROWS).map(Hit::AppVolume)).chain((0..K_DAYS).map(Hit::Day))
+            .chain((0..MIX_ROWS).map(Hit::AppVolume)).chain((0..K_DAYS).map(Hit::Day)).chain((0..N_SPK).map(Hit::Speaker))
         {
             assert!(h.idx() < N_HIT && seen.insert(h.idx()), "индекс {h:?}");
         }
@@ -4018,11 +4506,11 @@ mod tests {
                 }
                 let devs = if kind == Kind::Volume { devices.clone() } else { Vec::new() };
                 let lay = ctrl_layout_for(radios(), bright().1.len());
-                let (pw, ph) = panel_size(kind, devs.len(), &lay);
+                let (pw, ph) = panel_size(kind, devs.len(), &lay, false);
                 let (wx, wy, ww, wh, ax) = place(mon.right - 200, mon.top + 30, mon, s, pw, ph);
                 let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP, CLASS, w!("AquaShell CC Test"), WS_POPUP, wx, wy, ww, wh, None, None, Some(hinst), None).expect("окно");
                 assert!(!IsWindowVisible(hwnd).as_bool());
-                let mut st = St::new(hwnd, kind, s, hmon, mon, (ww, wh), ax, true, Bg::Wallpaper, devs, radios(), bright()).expect("состояние");
+                let mut st = St::new(hwnd, kind, s, hmon, mon, (ww, wh), ax, true, Bg::Wallpaper, devs, radios(), bright(), false).expect("состояние");
                 assert_eq!((st.pw, st.ph), (pw, ph));
                 st.op.snap(1.0);
                 st.sc.snap(1.0);

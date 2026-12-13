@@ -380,6 +380,8 @@ struct Shared {
     wins: Vec<AppWindow>,
     fg: isize,
     icons: HashMap<IconKey, Option<icons::Icon>>,
+    /// поколение набора иконок, под которое набран кэш icons (iconthemes::generation)
+    theme_gen: u64,
     names: HashMap<String, String>,
     /// мониторы по порядку номеров (основной первый)
     monitors: Vec<isize>,
@@ -1177,10 +1179,26 @@ impl Shared {
         } else {
             icons::override_for(&ik.app).or_else(|| icons::override_for(path)).and_then(|spec| icons::from_spec(&spec, px))
         };
+        // потом иконка из выбранного набора (Настройки, Иконки): по имени exe, цели ярлыка или AUMID
+        let themed = if custom.is_some() {
+            None
+        } else if ik.app.starts_with("trash:") {
+            crate::iconthemes::trash_icon(ik.app == "trash:full", px)
+        } else {
+            let exe = win.map(|w| w.exe.as_str()).unwrap_or("");
+            let aumid = match &ik.source {
+                IconSource::Package(a) => format!("shell:AppsFolder\\{a}"),
+                _ => String::new(),
+            };
+            let names = crate::iconthemes::names_for(&[path, &ik.app, exe, &aumid]);
+            crate::iconthemes::app_icon(&names, px)
+        };
         let icon = if custom.is_some() {
             #[cfg(debug_assertions)]
             crate::log("значок дока: пользовательская картинка");
             custom
+        } else if themed.is_some() {
+            themed
         } else if ik.app == "trash:full" {
             mdf("icons\\mac-icon\\app\\Trash_Full.png").or_else(|| icons::for_path(TRASH, px))
         } else if ik.app == "trash:empty" {
@@ -1278,6 +1296,7 @@ pub fn start(hinst: HINSTANCE) {
         wins: winlist::list_current_desktop(),
         fg: winlist::foreground(),
         icons: HashMap::new(),
+        theme_gen: crate::iconthemes::generation(),
         names: HashMap::new(),
         monitors: mons.iter().map(|m| m.0).collect(),
         size: 42.0,
@@ -1485,6 +1504,20 @@ pub fn reload_settings() {
         let old_size = (d.sh.size, d.sh.reserve_px);
         let old_preview = (d.sh.preview_on, d.sh.preview_delay);
         load_cfg(&mut d.sh);
+        // другой набор иконок: кэш значков устарел, значки берём заново
+        let theme_gen = crate::iconthemes::generation();
+        let theme_changed = d.sh.theme_gen != theme_gen;
+        if theme_changed {
+            d.sh.theme_gen = theme_gen;
+            d.sh.icons.clear();
+            for k in d.docks.iter_mut() {
+                for t in k.items.iter_mut() {
+                    t.bmp = None;
+                    t.bmp_key = None;
+                }
+                k.need_frame = true;
+            }
+        }
         if d.sh.visible_mode != old_visible {
             // другой источник фона стекла: проще перезапуститься
             return true;
@@ -5179,6 +5212,7 @@ mod tests {
             wins: Vec::new(),
             fg: 0,
             icons: HashMap::new(),
+            theme_gen: 0,
             names: HashMap::new(),
             monitors: Vec::new(),
             size: 48.0,

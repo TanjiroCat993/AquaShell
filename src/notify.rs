@@ -918,6 +918,17 @@ pub fn start(_hinst: HINSTANCE) {
     spawn_listener();
 }
 
+/// Показать собственный баннер AquaShell (например «Найден Surround 5.1»). Если уведомления выключены, молчим.
+pub fn post_banner(title: &str, body: &str) {
+    if !ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+    if let Ok(mut q) = QUEUE.lock() {
+        q.push_back(Incoming { aumid: String::new(), app: "AquaShell".into(), title: title.into(), body: body.into() });
+    }
+    wake_main();
+}
+
 pub fn reload_settings() {
     reload_dialog_glass();
     sync_banners(setting_hide_toasts());
@@ -1016,11 +1027,101 @@ fn client_point(hwnd: HWND, lp: LPARAM) -> (i32, i32) {
     (lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32)
 }
 
-/// Действие по клику: найти и поднять окно программы (вне заимствования состояния).
+/// Системные уведомления с «непакетными» AUMID (Windows.Defender.SecurityCenter и т.п.): запустить такой
+/// AUMID нельзя, зато у них есть протокол или страница параметров. Публичного API «нажать» на чужое
+/// уведомление в Windows нет, а атрибут launch в UserNotification не отдаётся, поэтому это практичный путь.
+fn system_target(aumid: &str) -> Option<&'static str> {
+    let a = aumid.to_lowercase();
+    Some(match a.as_str() {
+        "windows.defender.securitycenter" | "windows.systemtoast.securitycenter" | "windows.systemtoast.securityandmaintenance" => "windowsdefender:",
+        "windows.systemtoast.autoplay" => "ms-settings:autoplay",
+        "windows.systemtoast.startupapp" => "ms-settings:startupapps",
+        "windows.systemtoast.bthquickpair" => "ms-settings:bluetooth",
+        "windows.systemtoast.windowsupdate" | "windows.systemtoast.updatesessionorchestrator" => "ms-settings:windowsupdate",
+        _ => {
+            if a.contains("sechealthui") || a.contains("windowsdefender") {
+                "windowsdefender:"
+            } else {
+                return None;
+            }
+        }
+    })
+}
+
+/// Запуск вне главного потока (ShellExecute и COM могут ждать): протокол, AUMID пакета или shell:AppsFolder.
+fn launch_async(aumid: String, protocol: Option<&'static str>) {
+    let _ = std::thread::Builder::new().name("notify-open".into()).spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        if let Some(uri) = protocol {
+            let f: Vec<u16> = uri.encode_utf16().chain(std::iter::once(0)).collect();
+            let r = windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), PCWSTR(f.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+            let code = r.0 as isize;
+            crate::log(&format!("уведомления: клик, AUMID {aumid}: способ протокол {uri}, код {code}{}", if code <= 32 { " (не удалось)" } else { "" }));
+        } else if aumid.contains('!') {
+            // пакетное приложение (UWP, MSIX): IApplicationActivationManager, как делает сама Windows
+            let a: Vec<u16> = aumid.encode_utf16().chain(std::iter::once(0)).collect();
+            let r = CoCreateInstance::<_, windows::Win32::UI::Shell::IApplicationActivationManager>(&windows::Win32::UI::Shell::ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)
+                .and_then(|m| m.ActivateApplication(PCWSTR(a.as_ptr()), PCWSTR::null(), windows::Win32::UI::Shell::AO_NONE));
+            match r {
+                Ok(pid) => crate::log(&format!("уведомления: клик, AUMID {aumid}: способ ActivateApplication, процесс {pid}")),
+                Err(e) => {
+                    crate::log(&format!("уведомления: клик, AUMID {aumid}: ActivateApplication не удался ({e}), пробую shell:AppsFolder"));
+                    open_apps_folder(&aumid);
+                }
+            }
+        } else if aumid.to_lowercase().ends_with(".exe") && aumid.contains('\\') {
+            crate::log(&format!("уведомления: клик, AUMID {aumid}: способ запуск exe"));
+            crate::winlist::launch(&aumid, "");
+        } else {
+            open_apps_folder(&aumid);
+        }
+        CoUninitialize();
+    });
+}
+
+/// Настольные программы с AUMID из ярлыка меню «Пуск»: explorer.exe shell:AppsFolder\<AUMID>.
+unsafe fn open_apps_folder(aumid: &str) {
+    let f: Vec<u16> = "explorer.exe".encode_utf16().chain(std::iter::once(0)).collect();
+    let p: Vec<u16> = format!("shell:AppsFolder\\{aumid}").encode_utf16().chain(std::iter::once(0)).collect();
+    let r = windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), PCWSTR(f.as_ptr()), PCWSTR(p.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL);
+    let code = r.0 as isize;
+    crate::log(&format!("уведомления: клик, AUMID {aumid}: способ explorer shell:AppsFolder, код {code}{}", if code <= 32 { " (не удалось)" } else { "" }));
+}
+
+/// Действие по клику (главный поток, вне заимствования состояния). Порядок: известная системная цель
+/// (протокол), иначе существующее окно приложения (поднять), иначе запуск по AUMID. Для пакетных
+/// приложений AUMID активируется и при наличии окна (достаёт из трея и из свёрнутого состояния).
 fn open_app(aumid: &str, app: &str) {
-    if let Some(w) = find_window(aumid, app) {
-        crate::winlist::activate(w.hwnd);
+    if let Some(uri) = system_target(aumid) {
+        // окно Защитника Windows уже может быть открыто: поднимаем его, а протокол всё равно отправляем
+        if let Some(w) = find_window(aumid, app) {
+            crate::log(&format!("уведомления: клик, AUMID {aumid}: поднимаю существующее окно «{}»", w.title));
+            crate::winlist::activate(w.hwnd);
+        }
+        launch_async(aumid.to_string(), Some(uri));
+        return;
     }
+    let win = find_window(aumid, app);
+    let packaged = aumid.contains('!');
+    if let Some(w) = &win {
+        crate::log(&format!("уведомления: клик, AUMID {aumid}: способ поднять окно «{}»", w.title));
+        crate::winlist::activate(w.hwnd);
+        if !packaged {
+            return;
+        }
+    }
+    if aumid.is_empty() {
+        if win.is_none() {
+            crate::log(&format!("уведомления: клик по «{app}»: нет ни AUMID, ни окна, открывать нечего"));
+        }
+        return;
+    }
+    if aumid.starts_with("NotifyIconGeneratedAumid_") && win.is_none() {
+        crate::log(&format!("уведомления: клик по «{app}» ({aumid}): значок в трее без окна, запускать нечем"));
+        return;
+    }
+    launch_async(aumid.to_string(), None);
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {

@@ -270,6 +270,35 @@ fn monitor_rect_of(h: HWND) -> Option<RECT> {
 }
 
 /// Окно закрывает весь свой монитор (полный экран, в том числе у игры с остатками рамки).
+/// «процесс.exe (класс окна)» для журнала.
+pub(crate) fn describe(h: HWND) -> String {
+    if h.0.is_null() {
+        return "нет окна".into();
+    }
+    let exe = exe_path(pid_of(h));
+    let name = exe.rsplit('\\').next().filter(|s| !s.is_empty()).unwrap_or("?").to_owned();
+    format!("{name} ({})", class_name(h))
+}
+
+/// Есть ли на экране развёрнутая игра на весь монитор (видимая, не свёрнутая).
+/// Пока она есть, AquaShell не рисует поверх анимаций: окно поверх игры выбивает её из полного экрана,
+/// и игра (например Genshin на Unity) сама сворачивается.
+pub(crate) fn fullscreen_game_visible() -> bool {
+    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
+        let found = &mut *(lp.0 as *mut bool);
+        if IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() && is_game_window(h) && covers_whole_monitor(h) {
+            *found = true;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut found = false;
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut found as *mut bool as isize));
+    }
+    found
+}
+
 pub(crate) fn covers_whole_monitor(h: HWND) -> bool {
     let (Some(f), Some(m)) = (frame_rect(h), monitor_rect_of(h)) else { return false };
     f.left <= m.left && f.top <= m.top && f.right >= m.right && f.bottom >= m.bottom
@@ -399,6 +428,21 @@ unsafe extern "system" fn find_dock_window(h: HWND, arg: LPARAM) -> BOOL {
     // Плавающие окна поверх приложений, в том числе браузерные мини-плееры.
     if (topmost && !fullscreen && !zoomed) || !is_on_current_desktop(h) {
         return BOOL(1);
+    }
+    if fullscreen && h != GetForegroundWindow() {
+        // Полноэкранное окно лежит позади активного (например, видео в F11 за редактором):
+        // это не полный экран, док нужен. Решает активное окно: заходит на место дока или нет.
+        let fg = GetForegroundWindow();
+        let mut fb = RECT::default();
+        let fg_here = !fg.0.is_null() && !IsIconic(fg).as_bool() && pid_of(fg) != search.own_pid
+            && MonitorFromWindow(fg, MONITOR_DEFAULTTONULL) == search.monitor && eligible(fg, search.own_pid)
+            && (DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut fb as *mut RECT).cast(), std::mem::size_of::<RECT>() as u32).is_ok()
+                || GetWindowRect(fg, &mut fb).is_ok());
+        if fg_here {
+            let over = !(fb.right <= dock.left || fb.left >= dock.right || fb.bottom <= dock.top || fb.top >= dock.bottom);
+            search.coverage = if over { DockCoverage::Window } else { DockCoverage::Uncovered };
+            return BOOL(0);
+        }
     }
     search.coverage = if fullscreen { DockCoverage::Fullscreen } else { DockCoverage::Window };
     BOOL(0)

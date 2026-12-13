@@ -3,8 +3,11 @@
 #![windows_subsystem = "windows"]
 
 mod anim;
+mod atomic_file;
 mod audio;
 mod calls;
+mod claudeact;
+mod discordrpc;
 mod capture;
 mod gfx;
 mod glass;
@@ -24,6 +27,7 @@ mod menubar;
 mod ccenter;
 mod mixer;
 mod iconpick;
+mod iconthemes;
 mod genie;
 mod genie_capture;
 mod genie_draw;
@@ -37,6 +41,8 @@ mod wallguard;
 mod tray;
 mod cursorfind;
 mod shotguard;
+mod plugins;
+mod surround;
 
 use std::io::Write;
 
@@ -73,6 +79,7 @@ pub fn request_exit() {
 
 fn apply_settings_if_changed() {
     if SETTINGS_DIRTY.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        iconthemes::reload();
         dock::reload_settings();
         genie::reload_settings();
         preview::reload_settings();
@@ -134,18 +141,53 @@ fn settings_path() -> String {
 /// Настройка из settings.txt (строки «ключ=значение»).
 pub fn setting(key: &str) -> Option<String> {
     let text = std::fs::read_to_string(settings_path()).ok()?;
-    text.lines().find_map(|l| {
+    setting_in(&text, key).map(str::to_string)
+}
+
+fn setting_in<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.trim_start_matches('\u{feff}').lines().find_map(|l| {
         let (k, v) = l.split_once('=')?;
-        (k.trim() == key).then(|| v.trim().to_string())
+        (k.trim() == key).then(|| v.trim())
     })
 }
 
 /// Записать настройку, сохранив остальные.
 pub fn set_setting(key: &str, value: &str) {
-    let text = std::fs::read_to_string(settings_path()).unwrap_or_default();
-    let mut lines: Vec<String> = text.lines().filter(|l| l.split_once('=').map(|(k, _)| k.trim() != key).unwrap_or(!l.trim().is_empty())).map(|l| l.to_string()).collect();
-    lines.push(format!("{key}={value}"));
-    let _ = std::fs::write(settings_path(), lines.join("\n") + "\n");
+    let _ = update_setting(key, value, |_| true);
+}
+
+fn update_setting(key: &str, value: &str, should_write: impl FnOnce(&str) -> bool) -> std::io::Result<bool> {
+    let path = std::path::PathBuf::from(settings_path());
+    update_setting_at(&path, key, value, should_write, plugins::cache_settings)
+}
+
+fn update_setting_at(path: &std::path::Path, key: &str, value: &str, should_write: impl FnOnce(&str) -> bool, saved: impl FnOnce(&str)) -> std::io::Result<bool> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err),
+    };
+    if !should_write(&text) {
+        return Ok(false);
+    }
+    let mut out = String::with_capacity(text.len() + key.len() + value.len() + 2);
+    let body = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    out.push_str(&text[..text.len() - body.len()]);
+    for line in body.split_inclusive('\n') {
+        if !line.split_once('=').is_some_and(|(name, _)| name.trim() == key) {
+            out.push_str(line);
+        }
+    }
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    if out.len() > text.len() - body.len() && !out.ends_with('\n') {
+        out.push_str(eol);
+    }
+    out.push_str(&format!("{key}={value}{eol}"));
+    atomic_file::replace(path, out.as_bytes())?;
+    saved(&out);
+    Ok(true)
 }
 
 /// Размер чёлки относительно макбучного (1.0).
@@ -158,6 +200,14 @@ pub fn set_ui_size(v: f32) {
 }
 
 fn main() -> Result<()> {
+    // хук Claude Code (claudeact.rs): до мьютекса и любых окон, ничего в stdout, всегда код 0
+    {
+        let mut it = std::env::args().skip(1);
+        if it.next().as_deref() == Some("--claude-hook") {
+            claudeact::hook_main(it.next().as_deref());
+            std::process::exit(0);
+        }
+    }
     std::panic::set_hook(Box::new(|info| log(&format!("PANIC: {info}"))));
     // сторож панели задач: ждёт конца основного процесса и возвращает панель, если тот упал (dock.rs)
     let args: Vec<String> = std::env::args().collect();
@@ -166,6 +216,11 @@ fn main() -> Result<()> {
             dock::taskbar_guard(pid);
         }
         return Ok(());
+    }
+    // системные иконки набора в реестр (запуск с правами администратора из настроек): без мьютекса, без окон
+    if let Some(i) = args.iter().position(|a| a == "--apply-icons") {
+        let code = iconthemes::apply_cli(&args[i + 1..]);
+        std::process::exit(code);
     }
     if std::env::args().any(|a| a == "--tray-probe") {
         // служебное: значки трея в лог
@@ -246,6 +301,7 @@ fn main() -> Result<()> {
         wallguard::start();
         cursorfind::start();
         shotguard::start();
+        plugins::start();
         ccenter::prewarm();
 
         let mut msg = MSG::default();

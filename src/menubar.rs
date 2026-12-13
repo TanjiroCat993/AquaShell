@@ -48,6 +48,8 @@ const WM_MOUSELEAVE_: u32 = 0x02A3;
 
 const T_CLOCK: usize = 1;
 const T_SLOW: usize = 2;
+/// подпись Surround у громкости перечитываем не чаще раза в 3 с (из T_SLOW)
+const SUR51_MS: u128 = 3000;
 const T_TRACK: usize = 3;
 const T_UIA: usize = 4;
 const T_BACKDROP: usize = 5;
@@ -233,6 +235,10 @@ struct Shared {
     lang: String,
     hkl: isize,
     vol: (f32, bool),
+    /// подпись Surround у значка громкости: "5.1" или "7.1" (источник), пусто: Surround не играет
+    sur51: String,
+    /// когда последний раз читали статус Surround (не чаще раза в SUR51_MS)
+    sur51_at: Option<Instant>,
     reserve: bool,
     app_menus: bool,
     visible_mode: bool,
@@ -249,6 +255,8 @@ impl Shared {
             lang: String::new(),
             hkl: 0,
             vol: (0.5, false),
+            sur51: String::new(),
+            sur51_at: None,
             reserve: true,
             app_menus: true,
             visible_mode: false,
@@ -1793,6 +1801,27 @@ impl Bars {
         }
     }
 
+    /// Подпись Surround у громкости: «5.1» или «7.1», пока движок играет. Статус читает файл, поэтому раз в 3 с.
+    fn update_surround(&mut self) {
+        if self.sh.sur51_at.is_some_and(|t| t.elapsed().as_millis() < SUR51_MS) {
+            return;
+        }
+        self.sh.sur51_at = Some(Instant::now());
+        let label = if crate::plugins::enabled("surround") && crate::surround::is_running() {
+            match crate::surround::status().filter(|st| st.playing()) {
+                Some(st) if st.source_71() => "7.1",
+                Some(_) => "5.1",
+                None => "",
+            }
+        } else {
+            ""
+        };
+        if label != self.sh.sur51 {
+            self.sh.sur51 = label.to_string();
+            self.relayout();
+        }
+    }
+
     fn update_clock(&mut self) {
         let now = unsafe { GetLocalTime() };
         let t = clock_text(&now);
@@ -2569,12 +2598,17 @@ impl Bars {
                 Some(LRESULT(0))
             }
             crate::audio::WM_APP_VOLUME => {
-                if let Some(a) = &self.audio {
+                if let Some(a) = &mut self.audio {
+                    if wp.0 == 1 {
+                        // устройство вывода по умолчанию сменилось: подписка на громкость нового
+                        a.reconnect();
+                    }
                     let v = a.volume();
                     if v != self.sh.vol {
                         let changed_icon = vol_glyph(v) != vol_glyph(self.sh.vol);
                         self.sh.vol = v;
                         if changed_icon {
+                            // relayout отмечает кадр у полос всех мониторов
                             self.relayout();
                         }
                     }
@@ -2620,6 +2654,7 @@ impl Bars {
                         self.update_fullscreen();
                         if self.bars.iter().any(|b| !b.hidden) {
                             self.update_lang();
+                            self.update_surround();
                         }
                         // страховка к хукам: окно строки пропало или ушло с монитора (три дешёвых вызова на полосу)
                         if self.bars.iter().any(|b| !b.app.desktop && !on_monitor(b.app.fg, b.hmon)) {
@@ -2715,18 +2750,17 @@ fn read_menu_pos(hm: HMENU, text: &str) -> Option<u32> {
     None
 }
 
+/// Как в macOS: mute, 0 (динамик без волн), 1..33, 34..66, 67..100 процентов (1, 2, 3 волны).
 fn vol_glyph(v: (f32, bool)) -> char {
     let (lvl, mute) = v;
-    if mute || lvl <= 0.005 {
-        G_MUTE
-    } else if lvl < 0.05 {
-        G_VOL0
-    } else if lvl < 0.34 {
-        G_VOL1
-    } else if lvl < 0.67 {
-        G_VOL2
-    } else {
-        G_VOL3
+    if mute {
+        return G_MUTE;
+    }
+    match (lvl.clamp(0.0, 1.0) * 100.0).round() as u32 {
+        0 => G_VOL0,
+        1..=33 => G_VOL1,
+        34..=66 => G_VOL2,
+        _ => G_VOL3,
     }
 }
 
@@ -2964,7 +2998,9 @@ impl Bar {
         };
         push_r(Kind::Clock, clock_w, &mut x);
         push_r(Kind::Control, 32.0 * s, &mut x);
-        push_r(Kind::Volume, 32.0 * s, &mut x);
+        // с подписью Surround элемент шире: значок, затем «5.1»
+        let vol_w = if sh.sur51.is_empty() { 32.0 * s } else { 34.0 * s + self.measure(&sh.sur51, &self.fonts.lang) };
+        push_r(Kind::Volume, vol_w, &mut x);
         if !sh.lang.is_empty() {
             let lw = (self.measure(&sh.lang, &self.fonts.lang) + 8.0 * s).max(18.0 * s) + 14.0 * s;
             push_r(Kind::Lang, lw, &mut x);
@@ -3184,6 +3220,11 @@ impl Bar {
                     Kind::Tray => {
                         let g = if open == Some(Kind::Tray) { G_CHEV_DOWN } else { G_CHEV_UP };
                         self.draw_text(&g.to_string(), &self.fonts.icon, rect(l, 0.0, r, h), white)
+                    }
+                    Kind::Volume if !sh.sur51.is_empty() => {
+                        // значок слева (как в обычном элементе 32 px), подпись Surround сразу за ним
+                        self.draw_text(&vol_glyph(sh.vol).to_string(), &self.fonts.icon, rect(l, 0.0, l + 28.0 * s, h), white);
+                        self.draw_text(&sh.sur51, &self.fonts.lang, rect(l + 25.0 * s, 0.0, r - 7.0 * s, h), white);
                     }
                     Kind::Volume => self.draw_text(&vol_glyph(sh.vol).to_string(), &self.fonts.icon, rect(l, 0.0, r, h), white),
                     Kind::Control => self.draw_control(mid, cy),
