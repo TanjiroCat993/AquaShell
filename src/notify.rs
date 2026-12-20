@@ -875,7 +875,7 @@ fn create_window() -> Result<St> {
         let (lw, lh) = window_logical();
         let (ww, wh) = ((lw * s).round() as i32, (lh * s).round() as i32);
         let wx = mon.right - ww;
-        let wy = mon.top + ((crate::menubar::BAR_H + TOP_GAP) * s).round() as i32 - (M * s).round() as i32;
+        let wy = mon.top + crate::menubar::overlay_inset(s) + (TOP_GAP * s).round() as i32 - (M * s).round() as i32;
         let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP;
         let hwnd = CreateWindowExW(ex, CLASS, w!("Уведомления AquaShell"), WS_POPUP, wx, wy, ww, wh, None, None, Some(hinst), None)?;
         let pref = DWMWCP_DONOTROUND;

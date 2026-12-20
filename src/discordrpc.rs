@@ -422,11 +422,15 @@ impl Conn {
             let mut pid = 0u32;
             let path = if unsafe { GetNamedPipeServerProcessId(h.0, &mut pid) } != 0 { crate::calls::exe_path(pid) } else { String::new() };
             let exe = path.rsplit('\\').next().unwrap_or("").to_lowercase();
-            // Discord держит канал сам; чужие программы (мосты Vesktop и т. п.) тоже подходят
+            // Unknown/brokered IPC is not evidence of a Discord desktop call.
+            if !crate::calls::is_discord_exe(&exe) {
+                let _ = unsafe { CloseHandle(h) };
+                continue;
+            }
             return Some(Conn {
                 h,
                 alive: true,
-                exe: if exe.is_empty() { "discord.exe".into() } else { exe },
+                exe,
                 path,
                 self_mute: false,
                 self_deaf: false,

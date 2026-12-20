@@ -231,7 +231,9 @@ enum Id {
     Autostart,
     Menubar,
     MenubarAppMenus,
+    MenubarDiscovery,
     MenubarReserve,
+    MenubarHeight,
     DockSize,
     MagOn,
     DockMag,
@@ -304,7 +306,7 @@ const N_ID: usize = Id::BannerRestart as usize + 1;
 const ALL: [Id; N_ID] = {
     use Id::*;
     [
-        NotchSize, NotchHover, NotchVolume, NotchVolumeMs, NotchWings, NotchAllScreens, NotchClick, NotchStyle, NotchWidth, NotchCalls, NotchMic, NotchOut, NotchLeave, NotchClaude, DiscordId, DiscordConnect, Autostart, Menubar, MenubarAppMenus, MenubarReserve, DockSize, MagOn, DockMag,
+        NotchSize, NotchHover, NotchVolume, NotchVolumeMs, NotchWings, NotchAllScreens, NotchClick, NotchStyle, NotchWidth, NotchCalls, NotchMic, NotchOut, NotchLeave, NotchClaude, DiscordId, DiscordConnect, Autostart, Menubar, MenubarAppMenus, MenubarDiscovery, MenubarReserve, MenubarHeight, DockSize, MagOn, DockMag,
         DockMode, DockSpacing, DockMargin, DockHideMode, DockHideAnim, DockHideDelay, DockMinAnim, DockMinAnimMs, DockLabels, DockBounce, DockDots, DockRunning, DockLock, DockPreview, DockPreviewSize, DockPreviewDelay,
         DockReserve, DockReservePx, DockHideTaskbar, DockVisible, DockLiquid, Accent, GlassMode, GlassWindowsVisible,
         GlassMenus, GlassPreview, GlassSettings, GlassAbout, GlassCalendar, GlassSound, GlassCcenter, GlassMixer, GlassNotify, GlassDialog,
@@ -454,7 +456,9 @@ fn spec(id: Id) -> Spec {
         Autostart => tg("", false),
         Menubar => Spec { restart: true, ..tg("menubar", true) },
         MenubarAppMenus => tg("menubar_app_menus", true),
+        MenubarDiscovery => tg(crate::menubar::DISCOVERY_PREF, false),
         MenubarReserve => tg("menubar_reserve", true),
+        MenubarHeight => sl(crate::menubar::HEIGHT_KEY, crate::menubar::MIN_HEIGHT, crate::menubar::MAX_HEIGHT, 1.0, crate::menubar::DEFAULT_HEIGHT, Unit::Px),
         DockSize => sl("dock_size", crate::dock::MIN_ICON_SIZE, 80.0, 2.0, 42.0, Unit::Px),
         MagOn => tg("dock_mag_on", true),
         // нижняя граница и умолчание зависят от размера значков (см. Values)
@@ -623,7 +627,8 @@ impl Values {
             PluginOpenSurround => crate::surround::is_installed(),
             PluginMixer => crate::plugins::enabled(crate::plugins::ID_SURROUND),
             TrafficLightsAll => self.on(TrafficLights),
-            MenubarAppMenus | MenubarReserve => self.on(Menubar),
+            MenubarDiscovery => self.on(Menubar) && self.on(MenubarAppMenus),
+            MenubarAppMenus | MenubarReserve | MenubarHeight => self.on(Menubar),
             DockMode => true,
             DockMag => dock_on && self.on(MagOn),
             DockHideAnim | DockHideDelay => dock_on && self.choice(DockHideMode) != 0,
@@ -1097,7 +1102,7 @@ fn layout(section: usize) -> Lay {
             b.row("Звук при изменении громкости", Some("Короткий «тук» с новой громкостью"), Ctl::Toggle(VolumeTick));
             b.row("Музыка в свёрнутой чёлке", Some("Обложка и полоски по бокам"), Ctl::Toggle(NotchWings));
             b.row("Показывать работу Claude в чёлке", Some("Таймер ответа и что Claude сейчас делает"), Ctl::Toggle(NotchClaude));
-            b.row("Звонки Discord и Telegram", Some("Кружок сбоку, микрофон и звук в один клик"), Ctl::Toggle(NotchCalls));
+            b.row("Звонки Discord", Some("Запись голосового сообщения в другом приложении не считается звонком"), Ctl::Toggle(NotchCalls));
             b.row("Сочетание Discord: микрофон", Some("Не задано"), Ctl::Hotkey(NotchMic));
             b.row("Сочетание Discord: не слышать", Some("Не задано"), Ctl::Hotkey(NotchOut));
             b.row("Сочетание Discord: покинуть звонок", Some("Не задано"), Ctl::Hotkey(NotchLeave));
@@ -1174,9 +1179,12 @@ fn layout(section: usize) -> Lay {
         SECTION_MENUBAR => {
             b.card(None);
             b.row("Строка меню", Some("Полоса сверху экрана, как в macOS"), Ctl::Toggle(Menubar));
+            b.row("Высота строки", Some("Размер по вертикали. Ширина остаётся по экрану."), Ctl::Slider(MenubarHeight));
             b.row("Меню программ в строке", Some("Пункты меню активной программы"), Ctl::Toggle(MenubarAppMenus));
             b.row("Окна не заходят под строку", None, Ctl::Toggle(MenubarReserve));
+            b.row("Изучать меню программ", Some("Только для программ без готового профиля"), Ctl::Toggle(MenubarDiscovery));
             b.end();
+            b.note("Экспериментальная функция: не все приложения предоставляют команды, горячие клавиши и язык.");
         }
         SECTION_CCENTER => {
             b.card(Some("Вид окон"));
@@ -2643,7 +2651,9 @@ impl St {
         let rc = ctl_rect(row, &bw);
         let t = (x - rc.left) / (rc.right - rc.left).max(1.0);
         if self.vals.set_slider_t(id, t) {
-            persist(id, &self.vals);
+            // The bar owns a GPU surface per monitor. Preview its value while dragging,
+            // and replace the surface once when released rather than at pointer frequency.
+            if id != Id::MenubarHeight { persist(id, &self.vals); }
             self.sync(false);
         }
         self.need_frame = true;
@@ -2816,6 +2826,9 @@ impl St {
 
     fn end_drag(&mut self) {
         if let Some(id) = self.drag.take() {
+            if id == Id::MenubarHeight && store_get(spec(id).key).as_deref() != Some(&self.vals.slider_store(id)) {
+                persist(id, &self.vals);
+            }
             self.press[id.idx()].set(0.0);
             self.need_frame = true;
         }
@@ -4477,6 +4490,21 @@ mod tests {
     }
 
     #[test]
+    fn settings_menubar_height_persists() {
+        let path = temp_store("menubar_height");
+        let mut v = Values::load(&store_get, false);
+        assert_eq!(v.slider(Id::MenubarHeight), 28.0);
+        for (t, expected) in [(0.0, 24.0), (0.5, 36.0), (1.0, 48.0)] {
+            v.set_slider_t(Id::MenubarHeight, t);
+            assert!(persist(Id::MenubarHeight, &v));
+            assert_eq!(Values::load(&store_get, false).slider(Id::MenubarHeight), expected);
+        }
+        v.set_toggle(Id::Menubar, false);
+        assert!(!v.enabled(Id::MenubarHeight));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn settings_values_defaults() {
         let _path = temp_store("defaults");
         let v = Values::load(&store_get, autostart_get_test());
@@ -4488,6 +4516,7 @@ mod tests {
         assert!(v.on(NotchVolume) && v.on(NotchWings) && v.on(NotchAllScreens) && v.on(NotchClick) && !v.on(Autostart));
         // строка меню
         assert!(v.on(Menubar) && v.on(MenubarAppMenus) && v.on(MenubarReserve));
+        assert!(!v.on(MenubarDiscovery));
         // док
         assert_eq!(v.get(DockSize), 42.0);
         assert!(v.on(MagOn) && !v.mag_set);
@@ -4530,7 +4559,13 @@ mod tests {
         keys.sort();
         keys.dedup();
         assert_eq!(keys.len(), n, "ключи повторяются");
-        assert_eq!(n, 64);
+        assert!(keys.contains(&crate::menubar::HEIGHT_KEY));
+        assert!(keys.contains(&crate::menubar::DISCOVERY_PREF));
+        for id in ALL {
+            if !matches!(spec(id).kind, Kind::Action) && !matches!(id, Id::Autostart | Id::PluginClaude) {
+                assert!(!spec(id).key.is_empty(), "storage key for {id:?}");
+            }
+        }
     }
 
     #[test]
@@ -4636,7 +4671,7 @@ mod tests {
         v2.set_toggle(Autostart, true);
         persist(Autostart, &v2);
         // каждая запись в файл сообщила модулям (автозапуск живёт в реестре: без сообщения)
-        assert_eq!(notified() - n0, 22);
+        assert_eq!(notified() - n0, 23); // 14 записей значений и 9 переключателей
 
         // перечитываем файл: всё сохранилось
         let r = Values::load(&store_get, autostart_get_test());
@@ -4822,7 +4857,8 @@ mod tests {
         assert!(!is_caption(400.0, HEADER + 2.0));
         assert_eq!(hit_test(&lay, LIGHT_X0, LIGHT_Y, 0.0, &bw, None, false), Some(Hit::Light(0)));
         assert_eq!(hit_test(&lay, LIGHT_X0 + 2.0 * LIGHT_GAP, LIGHT_Y, 0.0, &bw, None, false), Some(Hit::Light(2)));
-        let (x, y) = center(side_item(2));
+        let menu_row = SIDEBAR.iter().position(|&id| id == SECTION_MENUBAR).expect("menubar section");
+        let (x, y) = center(side_item(menu_row));
         assert_eq!(hit_test(&lay, x, y, 0.0, &bw, None, false), Some(Hit::Side(SECTION_MENUBAR)));
         let (x, y) = center(search_rect());
         assert_eq!(hit_test(&lay, x, y, 0.0, &bw, None, false), Some(Hit::Search));
@@ -4852,13 +4888,13 @@ mod tests {
             assert_eq!(seg_index(rc, cx, ACCENTS.len()), i);
         }
 
-        // раздел «Об AquaShell»: кнопки; «Строка меню»: три переключателя
+        // раздел «Об AquaShell»: кнопки; «Строка меню»: четыре переключателя
         let lay2 = layout(SECTION_ABOUT);
         let r = lay2.rows.iter().find(|r| r.ctl.id() == Some(Id::Exit)).expect("выход");
         let (x, y) = center(ctl_rect(r, &bw));
         assert_eq!(hit_test(&lay2, x, y, 0.0, &bw, None, false), Some(Hit::Ctl(Id::Exit)));
         let lm = layout(SECTION_MENUBAR);
-        assert_eq!(lm.rows.iter().filter(|r| matches!(r.ctl, Ctl::Toggle(_))).count(), 3);
+        assert_eq!(lm.rows.iter().filter(|r| matches!(r.ctl, Ctl::Toggle(_))).count(), 4);
         // все разделы: слева от контролов остаётся место под подпись
         for sec in 0..N_SEC {
             for r in &layout(sec).rows {

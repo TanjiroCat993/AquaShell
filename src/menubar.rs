@@ -1,7 +1,7 @@
 //! Строка меню сверху каждого монитора, как в macOS и MyFinder (MyDockFinder).
 //! Слева: логотип (меню системы), жирное имя активной программы и её меню (классическое меню Win32,
 //! меню через UI Automation или общее меню в духе macOS). Справа: раскладка, громкость, центр управления, дата и время.
-//! Высота ровно как у закрытой чёлки (28 логических px * размер интерфейса * DPI), центр под чёлкой пустой.
+//! Высота настраивается отдельно от ширины, по умолчанию как у закрытой чёлки; центр под чёлкой пустой.
 //! Резерв места как у панели задач (AppBar сверху). Стекло DockGlass (матовое) над фоном Backdrop.
 //! В покое кадров нет: рисуем только при вводе, пружинах, новом фоне или смене содержимого.
 
@@ -36,9 +36,36 @@ use crate::appactions::{self, AppAction};
 use crate::menu::{self, MenuItem, WM_APP_MENU};
 use crate::winlist::{self, WM_APP_DESKTOP_SWITCH};
 
+#[path = "menumeta.rs"]
+mod discovery;
+pub(crate) const DISCOVERY_PREF: &str = discovery::PREF;
+
 const CLASS: PCWSTR = w!("AquaShellMenuBar");
-/// высота полосы в логических пикселях: как закрытая чёлка (island.rs: 28 * s)
-pub const BAR_H: f32 = 28.0;
+pub const HEIGHT_KEY: &str = "menubar_height";
+pub const MIN_HEIGHT: f32 = 24.0;
+pub const DEFAULT_HEIGHT: f32 = 28.0;
+pub const MAX_HEIGHT: f32 = 48.0;
+
+fn height_setting(raw: Option<&str>) -> f32 {
+    raw.and_then(|s| s.trim().parse::<f32>().ok()).filter(|n| n.is_finite())
+        .unwrap_or(DEFAULT_HEIGHT).round().clamp(MIN_HEIGHT, MAX_HEIGHT)
+}
+
+fn configured_height() -> f32 {
+    #[cfg(test)]
+    { DEFAULT_HEIGHT }
+    #[cfg(not(test))]
+    { height_setting(crate::setting(HEIGHT_KEY).as_deref()) }
+}
+
+fn height_px(logical: f32, scale: f32) -> u32 {
+    (logical * scale).round().max(8.0) as u32
+}
+
+/// Верхний отступ для окон, которые размещаются независимо от AppBar.
+pub(crate) fn overlay_inset(dpi: f32) -> i32 {
+    if flag("menubar", true) { height_px(configured_height(), dpi * crate::ui_size()) as i32 } else { 0 }
+}
 const WM_APP_FG: u32 = 0x8000 + 40;
 const WM_APP_UIA: u32 = 0x8000 + 41;
 const WM_APPBAR_CB: u32 = 0x8000 + 42;
@@ -175,6 +202,7 @@ enum Action {
     Back,
     /// открыть пункт меню программы (из «ещё»)
     Top(usize),
+    Discovered(discovery::Owner, discovery::Item, Option<discovery::Item>),
     Layout(isize),
     /// значок трея (индекс в Bars::tray_icons)
     Tray(usize),
@@ -211,13 +239,16 @@ struct AppState {
     source: Source,
     tops: Vec<String>,
     win32: Vec<Entry>,
+    discovered: Vec<discovery::Group>,
+    scan_gen: u64,
+    scan_at: Option<Instant>,
     /// действия программы без родного меню (браузеры, Discord...), см. appactions.rs
     actions: &'static [AppAction],
 }
 
 impl AppState {
     fn new() -> AppState {
-        AppState { fg: 0, pid: 0, exe: String::new(), path: String::new(), app: "Finder".into(), desktop: true, source: Source::Generic, tops: Vec::new(), win32: Vec::new(), actions: &[] }
+        AppState { fg: 0, pid: 0, exe: String::new(), path: String::new(), app: "Finder".into(), desktop: true, source: Source::Generic, tops: Vec::new(), win32: Vec::new(), discovered: Vec::new(), scan_gen: 0, scan_at: None, actions: &[] }
     }
 }
 
@@ -243,7 +274,7 @@ struct Shared {
     app_menus: bool,
     visible_mode: bool,
     names: HashMap<String, String>,
-    uia_cache: HashMap<isize, Vec<String>>,
+    discover: bool,
     uia_gen: u64,
 }
 
@@ -261,7 +292,7 @@ impl Shared {
             app_menus: true,
             visible_mode: false,
             names: HashMap::new(),
-            uia_cache: HashMap::new(),
+            discover: false,
             uia_gen: 0,
         }
     }
@@ -1083,24 +1114,28 @@ unsafe extern "system" fn on_fg_event(_hook: HWINEVENTHOOK, event: u32, h: HWND,
 // ---------------------------------------------------------------- UI Automation в отдельном потоке
 
 enum UReq {
-    Query { hwnd: isize, gen: u64 },
-    Invoke { hwnd: isize, idx: usize },
+    Query { owner: discovery::Owner, gen: u64 },
+    Invoke { owner: discovery::Owner, group: discovery::Item, leaf: Option<discovery::Item> },
+    Clear,
     Quit,
 }
 
 struct Uia {
     tx: Sender<UReq>,
-    results: Arc<Mutex<Vec<(u64, isize, Vec<String>)>>>,
+    results: Arc<Mutex<Answers>>,
+    enabled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Uia {
-    fn start(notify: HWND) -> Option<Uia> {
+    fn start(notify: HWND, active:bool) -> Option<Uia> {
         let (tx, rx) = channel();
-        let results: Arc<Mutex<Vec<(u64, isize, Vec<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let results: Arc<Mutex<Answers>> = Arc::new(Mutex::new(Vec::new()));
+        let enabled=Arc::new(std::sync::atomic::AtomicBool::new(active));
+        let gate=enabled.clone();
         let r2 = results.clone();
         let n = notify.0 as isize;
         let spawned = std::thread::Builder::new().name("menubar-uia".into()).spawn(move || {
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| uia_thread(rx, r2, n)));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| uia_thread(rx, r2, n, gate)));
             if r.is_err() {
                 crate::log("строка меню: паника в потоке UI Automation");
             }
@@ -1109,7 +1144,7 @@ impl Uia {
             crate::log("строка меню: поток UI Automation не создан");
             return None;
         }
-        Some(Uia { tx, results })
+        Some(Uia { tx, results, enabled })
     }
 }
 
@@ -1118,13 +1153,37 @@ const CT_MENUITEM: i32 = 50011;
 /// в эти элементы заходим при поиске полосы меню (окно, панель, группа, своё, панель инструментов)
 const CT_DESCEND: [i32; 5] = [50032, 50033, 50026, 50025, 50021];
 
+struct MenuFilters { headers: IUIAutomationCondition, commands: IUIAutomationCondition }
+impl MenuFilters {
+    unsafe fn new(auto:&IUIAutomation) -> Result<Self> {
+        use windows::Win32::System::Variant::*;
+        let filter=|words:&[&str],suffixes:&[&str]|->Result<IUIAutomationCondition>{
+            let mut list=Vec::new();
+            for w in words { for suffix in suffixes {
+                let b=windows::core::BSTR::from(format!("{w}{suffix}").as_str());
+                let mut v=VARIANT{Anonymous:VARIANT_0{Anonymous:std::mem::ManuallyDrop::new(VARIANT_0_0{vt:VT_BSTR,Anonymous:VARIANT_0_0_0{bstrVal:std::mem::ManuallyDrop::new(b)},..Default::default()})}};
+                let c=auto.CreatePropertyConditionEx(UIA_NamePropertyId,&v,PropertyConditionFlags_IgnoreCase);
+                let _=VariantClear(&mut v);
+                list.push(Some(c?));
+            }}
+            auto.CreateOrConditionFromNativeArray(&list)
+        };
+        Ok(Self{headers:filter(discovery::HEADERS,&[""] )?,commands:filter(discovery::COMMANDS,&["","…","..."])?})
+    }
+}
+#[cfg(test)]
 fn uia_menubar(auto: &IUIAutomation, hwnd: isize) -> Result<Vec<(String, IUIAutomationElement)>> {
+    unsafe { let f=MenuFilters::new(auto)?; filtered_menubar(auto,hwnd,&f,&std::sync::atomic::AtomicBool::new(true)) }
+}
+fn filtered_menubar(auto: &IUIAutomation, hwnd: isize, filters:&MenuFilters, gate:&std::sync::atomic::AtomicBool) -> Result<Vec<(String, IUIAutomationElement)>> {
     unsafe {
         let root = auto.ElementFromHandle(HWND(hwnd as *mut _))?;
         let cache = auto.CreateCacheRequest()?;
+        let pid=pid_of(HWND(hwnd as *mut _)) as i32;
+        if pid==0 {return Ok(Vec::new())}
         cache.AddProperty(UIA_ControlTypePropertyId)?;
-        cache.AddProperty(UIA_NamePropertyId)?;
-        cache.AddProperty(UIA_AutomationIdPropertyId)?;
+        cache.AddProperty(UIA_ProcessIdPropertyId)?;
+        // Container traversal needs only control type; do not prefetch labels of window/document content.
         let all = auto.CreateTrueCondition()?;
         let mut queue: std::collections::VecDeque<(IUIAutomationElement, u32)> = std::collections::VecDeque::new();
         queue.push_back((root, 0));
@@ -1132,30 +1191,31 @@ fn uia_menubar(auto: &IUIAutomation, hwnd: isize) -> Result<Vec<(String, IUIAuto
         let t0 = Instant::now();
         while let Some((el, depth)) = queue.pop_front() {
             visited += 1;
-            if visited > 300 || t0.elapsed() > Duration::from_millis(1500) {
+            if !gate.load(std::sync::atomic::Ordering::Acquire) || visited > 300 || t0.elapsed() > Duration::from_millis(1500) {
                 break;
             }
             let Ok(kids) = el.FindAllBuildCache(TreeScope_Children, &all, &cache) else { continue };
             let n = kids.Length().unwrap_or(0).min(400);
             for i in 0..n {
                 let Ok(k) = kids.GetElement(i) else { continue };
+                if k.CachedProcessId().ok()!=Some(pid){continue}
                 let ct = k.CachedControlType().map(|c| c.0).unwrap_or(0);
                 if ct == CT_MENUBAR {
-                    let aid = k.CachedAutomationId().map(|b| b.display().to_string()).unwrap_or_default();
+                    let aid = k.CurrentAutomationId().map(|b| b.display().to_string()).unwrap_or_default();
                     if aid == "SystemMenuBar" {
                         continue;
                     }
                     let mut items = Vec::new();
-                    if let Ok(arr) = k.FindAllBuildCache(TreeScope_Children, &all, &cache) {
+                    if let Ok(arr) = k.FindAllBuildCache(TreeScope_Children, &filters.headers, &cache) {
                         for j in 0..arr.Length().unwrap_or(0).min(60) {
                             let Ok(it) = arr.GetElement(j) else { continue };
+                            if it.CachedProcessId().ok()!=Some(pid){continue}
                             if it.CachedControlType().map(|c| c.0).unwrap_or(0) != CT_MENUITEM {
                                 continue;
                             }
-                            let name = split_menu_text(&it.CachedName().map(|b| b.display().to_string()).unwrap_or_default()).0;
-                            if !name.is_empty() {
-                                items.push((name, it));
-                            }
+                            if !it.CurrentIsEnabled().is_ok_and(|v|v.as_bool()) || !it.CurrentIsOffscreen().is_ok_and(|v|!v.as_bool()){ continue; }
+                            let label=it.CurrentName().map(|b| b.display().to_string()).unwrap_or_default();
+                            if let Some(name)=discovery::clean_text(&split_menu_text(&label).0,96).filter(|v|discovery::allowed(v,discovery::HEADERS)) { items.push((name,it)); }
                         }
                     }
                     let sys_only = items.len() == 1 && matches!(items[0].0.as_str(), "Система" | "System");
@@ -1173,18 +1233,77 @@ fn uia_menubar(auto: &IUIAutomation, hwnd: isize) -> Result<Vec<(String, IUIAuto
     }
 }
 
-fn uia_thread(rx: Receiver<UReq>, results: Arc<Mutex<Vec<(u64, isize, Vec<String>)>>>, notify: isize) {
+// Read descriptive metadata only after the control type is known. Search/cache
+// requests for arbitrary containers deliberately do not request Name or Value.
+unsafe fn menu_item_fact(el: &IUIAutomationElement, label: String) -> discovery::Item {
+    let val = |v: Result<windows::core::BSTR>| v.ok().and_then(|b| discovery::clean_text(&b.display().to_string(), 40)).unwrap_or_default();
+    discovery::Item {
+        label,
+        accelerator: val(el.CurrentAcceleratorKey()),
+        access: val(el.CurrentAccessKey()),
+        culture: el.CurrentCulture().ok().and_then(discovery::culture),
+        can_activate: el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).is_ok(),
+    }
+}
+type LiveMenu = Vec<(discovery::Group, IUIAutomationElement, Vec<IUIAutomationElement>)>;
+unsafe fn exposed_menu(auto: &IUIAutomation, owner: &discovery::Owner, gate:&std::sync::atomic::AtomicBool, filters:&MenuFilters) -> LiveMenu {
+    let deadline = Instant::now()+Duration::from_millis(1700);
+    let mut groups=Vec::new();
+    if !gate.load(std::sync::atomic::Ordering::Acquire) || !owner_valid(owner) { return groups; }
+    let Ok(items)=filtered_menubar(auto,owner.hwnd,filters,gate) else {return groups};
+    let Ok(types)=auto.CreateCacheRequest() else {return groups};
+    if types.AddProperty(UIA_ControlTypePropertyId).is_err() || types.AddProperty(UIA_ProcessIdPropertyId).is_err(){return groups}
+
+    let mut total=0;
+    for (name,el) in items.into_iter().take(discovery::MAX_GROUPS) {
+        if !gate.load(std::sync::atomic::Ordering::Acquire) || Instant::now()>deadline {break}
+        if el.CurrentIsEnabled().map(|b| !b.as_bool()).unwrap_or(true){continue}
+        let mut group=discovery::Group{item:menu_item_fact(&el,name),children:Vec::new()};
+        if !discovery::safe_hints(&group.item){group.item.access.clear();group.item.accelerator.clear();}
+        group.item.can_activate |= el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId).is_ok();
+        let mut links=Vec::new();
+        // Only direct, provider-filtered MenuItem children of safe top-level categories.
+        // Never traverse Window, MRU or nested folders. Unknown groups stay native.
+        if discovery::read_children(&group.item.label) && gate.load(std::sync::atomic::Ordering::Acquire) {
+            if let Ok(a)=el.FindAllBuildCache(TreeScope_Children,&filters.commands,&types) {
+                for j in 0..a.Length().unwrap_or(0).min(discovery::MAX_ROWS as i32) {
+                    if Instant::now()>deadline || total>=120 || !gate.load(std::sync::atomic::Ordering::Acquire){break}
+                    let Ok(c)=a.GetElement(j) else {continue};
+                    if c.CachedProcessId().ok()!=Some(owner.pid as i32) || c.CachedControlType().map(|t|t.0).ok()!=Some(CT_MENUITEM){continue}
+                    if !c.CurrentIsEnabled().is_ok_and(|b|b.as_bool()) || !c.CurrentIsOffscreen().is_ok_and(|b|!b.as_bool()){continue}
+                    let Some(label)=c.CurrentName().ok().and_then(|b| discovery::clean_text(&split_menu_text(&b.display().to_string()).0,96)) else {continue};
+                    if !discovery::allowed(&label,discovery::COMMANDS){continue}
+                    let row=menu_item_fact(&c,label);
+                    if row.accelerator.is_empty() && row.access.is_empty(){continue}
+                    if !discovery::safe_hints(&row){continue}
+                    group.children.push(row);links.push(c);total+=1;
+                }
+            }
+        }
+        groups.push((group,el,links));
+    }
+    groups
+}
+fn owner_valid(o:&discovery::Owner)->bool {
+    o.pid!=0 && !o.path.is_empty() && pid_of(HWND(o.hwnd as *mut _))==o.pid && exe_path(o.pid).eq_ignore_ascii_case(&o.path)
+}
+fn result_current(on:bool, active_gen:u64,gen:u64, current:&discovery::Owner, reply:&discovery::Owner)->bool{
+    on && active_gen!=0 && active_gen==gen && current==reply
+}
+type Answers = Vec<(u64,discovery::Owner,Vec<discovery::Group>)>;
+
+fn uia_thread(rx: Receiver<UReq>, results: Arc<Mutex<Answers>>, notify: isize, enabled: Arc<std::sync::atomic::AtomicBool>) {
     unsafe {
         let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
         // все COM-объекты живут внутри uia_loop и освобождаются до CoUninitialize
-        uia_loop(rx, results, notify);
+        uia_loop(rx, results, notify, enabled);
         if hr.is_ok() {
             CoUninitialize();
         }
     }
 }
 
-fn uia_loop(rx: Receiver<UReq>, results: Arc<Mutex<Vec<(u64, isize, Vec<String>)>>>, notify: isize) {
+fn uia_loop(rx: Receiver<UReq>, results: Arc<Mutex<Answers>>, notify: isize, enabled: Arc<std::sync::atomic::AtomicBool>) {
     unsafe {
         let auto: IUIAutomation = match CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)) {
             Ok(a) => a,
@@ -1197,7 +1316,8 @@ fn uia_loop(rx: Receiver<UReq>, results: Arc<Mutex<Vec<(u64, isize, Vec<String>)
             let _ = a2.SetConnectionTimeout(800);
             let _ = a2.SetTransactionTimeout(800);
         }
-        let mut cache: Option<(isize, Vec<IUIAutomationElement>)> = None;
+        let Ok(filters)=MenuFilters::new(&auto) else{return};
+        let mut memo=discovery::Memo::default();
         while let Ok(first) = rx.recv() {
             // из очереди берём только последний запрос меню для каждого окна (у каждого монитора своё),
             // нажатия все по порядку
@@ -1206,39 +1326,56 @@ fn uia_loop(rx: Receiver<UReq>, results: Arc<Mutex<Vec<(u64, isize, Vec<String>)
                 batch.push(r);
             }
             let later_q: Vec<bool> = (0..batch.len())
-                .map(|i| match batch[i] {
-                    UReq::Query { hwnd, .. } => batch[i + 1..].iter().any(|r| matches!(r, UReq::Query { hwnd: h2, .. } if *h2 == hwnd)),
+                .map(|i| match &batch[i] {
+                    UReq::Query { owner, .. } => batch[i + 1..].iter().any(|r| matches!(r,UReq::Query{owner:o,..} if o.hwnd==owner.hwnd) || matches!(r,UReq::Clear)),
                     _ => false,
                 })
                 .collect();
             for (i, req) in batch.into_iter().enumerate() {
                 match req {
                     UReq::Quit => return,
-                    UReq::Query { hwnd, gen } => {
-                        if later_q[i] {
-                            continue;
-                        }
-                        let items = uia_menubar(&auto, hwnd).unwrap_or_default();
-                        let names: Vec<String> = items.iter().map(|x| x.0.clone()).collect();
-                        cache = Some((hwnd, items.into_iter().map(|x| x.1).collect()));
-                        if let Ok(mut r) = results.lock() {
-                            r.push((gen, hwnd, names));
-                        }
-                        let _ = PostMessageW(Some(HWND(notify as *mut _)), WM_APP_UIA, WPARAM(0), LPARAM(0));
+                    UReq::Clear => { memo=discovery::Memo::default(); }
+                    UReq::Query { owner, gen } => {
+                        if later_q[i] || !enabled.load(std::sync::atomic::Ordering::Acquire) || !owner_valid(&owner) {continue}
+                        let culture=auto.ElementFromHandle(HWND(owner.hwnd as *mut _)).ok()
+                            .and_then(|e|e.CurrentCulture().ok()).and_then(discovery::culture);
+                        let version=discovery::revision(&owner.path,culture);
+                        let now=Instant::now();
+                        let cached=version.as_ref().and_then(|v|memo.get(&owner,v,now));
+                        let groups=match cached {
+                            Some(groups)=>groups,
+                            None=>{
+                                let groups=exposed_menu(&auto,&owner,&enabled,&filters).into_iter().map(|x|x.0).collect::<Vec<_>>();
+                                if !enabled.load(std::sync::atomic::Ordering::Acquire) || !owner_valid(&owner){continue}
+                                if let Some(v)=version{memo.put(owner.clone(),v,now,&groups);}
+                                groups
+                            }
+                        };
+                        if let Ok(mut r)=results.lock(){r.retain(|(_,o,_)|o.hwnd!=owner.hwnd);if r.len()>=32 {r.remove(0);}r.push((gen,owner.clone(),groups));}
+                        let _=PostMessageW(Some(HWND(notify as *mut _)),WM_APP_UIA,WPARAM(0),LPARAM(0));
                     }
-                    UReq::Invoke { hwnd, idx } => {
-                        if cache.as_ref().map(|c| c.0) != Some(hwnd) {
-                            let items = uia_menubar(&auto, hwnd).unwrap_or_default();
-                            cache = Some((hwnd, items.into_iter().map(|x| x.1).collect()));
-                        }
-                        let Some(el) = cache.as_ref().and_then(|c| c.1.get(idx)).cloned() else { continue };
-                        let done = el
-                            .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
-                            .and_then(|p| p.Expand())
-                            .is_ok()
-                            || el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).and_then(|p| p.Invoke()).is_ok();
-                        if !done {
-                            crate::log("строка меню: пункт меню программы не открылся через UI Automation");
+                    UReq::Invoke { owner, group, leaf } => {
+                        if !enabled.load(std::sync::atomic::Ordering::Acquire) || !owner_valid(&owner) {continue}
+                        // A click is the only activation path. Verify fresh provider identity and
+                        // labels; never invoke by a stale cached index or send a guessed key.
+                        if !group.can_activate && leaf.is_none(){continue}
+                        if leaf.as_ref().is_some_and(|l| !l.can_activate){continue}
+                        let live=exposed_menu(&auto,&owner,&enabled,&filters);
+                        let mut matching=live.iter().filter(|(g,_,_)|g.item==group);
+                        let Some((g,header,links))=matching.next() else {continue};
+                        if matching.next().is_some() || !owner_valid(&owner) || !enabled.load(std::sync::atomic::Ordering::Acquire) {continue}
+                        if let Some(want)=&leaf {
+                            let mut matches=g.children.iter().enumerate().filter(|(_,r)|*r==want);
+                            let Some((idx,_))=matches.next() else {continue};
+                            if matches.next().is_some(){continue}
+                            if let Some(el)=links.get(idx) {
+                                if el.CurrentIsEnabled().is_ok_and(|v|v.as_bool()) {
+                                    let _=el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).and_then(|p|p.Invoke());
+                                }
+                            }
+                        } else {
+                            let _=header.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+                                .and_then(|p|p.Expand()).or_else(|_|header.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).and_then(|p|p.Invoke()));
                         }
                     }
                 }
@@ -1324,6 +1461,7 @@ pub fn start(hinst: HINSTANCE) {
     let mut sh = Shared::new();
     sh.reserve = flag("menubar_reserve", true);
     sh.app_menus = flag("menubar_app_menus", true);
+    sh.discover = flag(DISCOVERY_PREF, false);
     sh.visible_mode = std::env::args().any(|a| a == "--visible") || crate::setting("dock_visible").as_deref() == Some("1");
     let ui = crate::ui_size();
     let mut bars = Vec::new();
@@ -1372,7 +1510,7 @@ pub fn start(hinst: HINSTANCE) {
     }
     let audio = crate::audio::Audio::new(notify);
     sh.vol = audio.volume();
-    let uia = Uia::start(notify);
+    let uia = if sh.discover && sh.app_menus { Uia::start(notify, true) } else { None };
     let tc = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     TASKBAR_MSG.with(|c| c.set(tc));
     let mut all = Bars { bars, sh, hook, move_hooks, audio: Some(audio), uia, open: None, tray_icons: Vec::new(), popup_click: None, taskbar_created: tc };
@@ -1451,6 +1589,7 @@ pub fn shutdown() {
             }
         }
         if let Some(u) = &all.uia {
+            u.enabled.store(false, std::sync::atomic::Ordering::Release);
             let _ = u.tx.send(UReq::Quit);
         }
         for b in all.bars {
@@ -1493,6 +1632,35 @@ fn reload_now() {
     with_bars(|all| {
         let reserve = flag("menubar_reserve", true);
         let menus = flag("menubar_app_menus", true);
+        let logical = configured_height();
+        let mut resized = false;
+        for b in &mut all.bars {
+            let h = height_px(logical, b.s);
+            if h == b.g.h { continue; }
+            let mut rc = b.mon;
+            unsafe { let _ = GetWindowRect(b.hwnd, &mut rc); }
+            if let Err(e) = b.g.resize_height(h) {
+                crate::log(&format!("строка меню: не удалось изменить высоту: {e}"));
+                continue;
+            }
+            rc.right = rc.left + b.g.w as i32;
+            rc.bottom = rc.top + h as i32;
+            b.want_pos = Some(rc);
+            b.last_appbar = None;
+            b.set_appbar_pos(reserve);
+            if let Some(pos) = b.want_pos.take() {
+                if b.backdrop.is_none() {
+                    if let Some(gl) = &b.glass { gl.backdrop_from_wallpaper(&b.g, b.mon, pos); }
+                }
+                defer(Deferred::Pos(b.hwnd, pos));
+            }
+            b.need_frame = true;
+            resized = true;
+        }
+        if resized {
+            all.relayout();
+            defer(Deferred::RaiseIslands);
+        }
         if reserve != all.sh.reserve {
             all.sh.reserve = reserve;
             for b in all.bars.iter_mut() {
@@ -1510,8 +1678,18 @@ fn reload_now() {
             }
             defer(Deferred::RaiseIslands);
         }
-        if menus != all.sh.app_menus {
+        let discover=flag(DISCOVERY_PREF,false);
+        if menus != all.sh.app_menus || discover != all.sh.discover {
             all.sh.app_menus = menus;
+            all.sh.discover = discover;
+            if discover && menus {
+                if all.uia.is_none(){ all.uia=Uia::start(all.bars[0].hwnd,true); }
+            } else if let Some(u)=all.uia.take() {
+                u.enabled.store(false,std::sync::atomic::Ordering::Release);
+                let _=u.tx.send(UReq::Clear);
+                let _=u.tx.send(UReq::Quit);
+                if let Ok(mut r)=u.results.lock(){r.clear();}
+            }
             for i in 0..all.bars.len() {
                 all.invalidate(i);
             }
@@ -1733,31 +1911,21 @@ impl Bars {
         a.source = Source::Generic;
         if !self.sh.app_menus {
             a.source = Source::Off;
-        } else if !a.desktop {
+        } else if !a.desktop && a.actions.is_empty() {
             let hm = unsafe { GetMenu(root) };
             let entries = read_menu(hm);
             if entries.iter().any(|e| !e.sep) {
                 a.source = Source::Win32(hm.0 as isize);
                 a.tops = entries.iter().filter(|e| !e.sep).map(|e| e.text.clone()).collect();
                 a.win32 = entries.into_iter().filter(|e| !e.sep).collect();
-            } else if !UIA_SKIP.contains(&file.as_str()) && self.uia.is_some() {
-                self.sh.uia_gen += 1;
-                let gen = self.sh.uia_gen;
-                if let Some(c) = self.sh.uia_cache.get(&key).cloned() {
-                    // уже знаем: показываем сразу, а в фоне проверяем
-                    if !c.is_empty() {
-                        a.source = Source::Uia;
-                        a.tops = c;
-                    }
-                } else {
-                    a.source = Source::Pending;
-                    unsafe {
-                        SetTimer(Some(self.bars[0].hwnd), T_UIA, 450, None);
-                    }
-                }
-                if let Some(u) = &self.uia {
-                    let _ = u.tx.send(UReq::Query { hwnd: key, gen });
-                }
+            } else if self.sh.discover && !appactions::is_codex_desktop(&a.path) && !UIA_SKIP.contains(&file.as_str()) && self.uia.is_some() && a.pid!=0 && !a.path.is_empty() {
+                self.sh.uia_gen = self.sh.uia_gen.wrapping_add(1).max(1);
+                a.scan_gen=self.sh.uia_gen;
+                a.scan_at=Some(Instant::now());
+                a.source=Source::Pending;
+                unsafe { SetTimer(Some(self.bars[0].hwnd), T_UIA, 450, None); }
+                let owner=discovery::Owner{hwnd:key,pid:a.pid,path:a.path.clone()};
+                if let Some(u)=&self.uia { let _=u.tx.send(UReq::Query{owner,gen:a.scan_gen}); }
             }
         }
         if a.source == Source::Generic && !a.desktop {
@@ -1767,23 +1935,16 @@ impl Bars {
     }
 
     fn uia_results(&mut self) {
-        let got: Vec<(u64, isize, Vec<String>)> = self.uia.as_ref().and_then(|u| u.results.lock().ok().map(|mut r| std::mem::take(&mut *r))).unwrap_or_default();
-        let mut changed = false;
-        for (_gen, hwnd, names) in got {
-            if self.sh.uia_cache.len() > 48 {
-                self.sh.uia_cache.clear();
-            }
-            self.sh.uia_cache.insert(hwnd, names.clone());
-            for b in self.bars.iter_mut() {
-                if hwnd != b.app.fg || !matches!(b.app.source, Source::Pending | Source::Uia | Source::Generic) {
-                    continue;
-                }
-                let (src, tops) = if names.is_empty() { (Source::Generic, generic_tops(b.app.actions)) } else { (Source::Uia, names.clone()) };
-                if src != b.app.source || tops != b.app.tops {
-                    b.app.source = src;
-                    b.app.tops = tops;
-                    changed = true;
-                }
+        let got: Answers = self.uia.as_ref().and_then(|u| u.results.lock().ok().map(|mut r| std::mem::take(&mut *r))).unwrap_or_default();
+        let mut changed=false;
+        for (gen,owner,groups) in got {
+            if !self.sh.discover || !self.sh.app_menus || !owner_valid(&owner){continue}
+            for b in &mut self.bars {
+                let current=discovery::Owner{hwnd:b.app.fg,pid:b.app.pid,path:b.app.path.clone()};
+                if !result_current(b.app.actions.is_empty(),b.app.scan_gen,gen,&current,&owner){continue}
+                let (src,tops)=if groups.is_empty(){(Source::Generic,generic_tops(b.app.actions))}else{(Source::Uia,groups.iter().map(|g|g.item.label.clone()).collect())};
+                changed |= src!=b.app.source || tops!=b.app.tops || groups!=b.app.discovered;
+                b.app.source=src; b.app.tops=tops; b.app.discovered=groups.clone();
             }
         }
         if changed {
@@ -2154,7 +2315,9 @@ impl Bars {
                 let shown = self.bars[bar].slots.iter().filter(|s| matches!(s.kind, Kind::Menu(_))).count();
                 let mut mb = MB::default();
                 for (i, t) in self.bars[bar].app.tops.iter().enumerate().skip(shown) {
-                    mb.add(t, Action::Top(i), false, false, false, "", true);
+                    let hint=self.bars[bar].app.discovered.get(i).map(|g|g.item.hint()).unwrap_or_default();
+                    let disabled=self.bars[bar].app.discovered.get(i).is_some_and(|g|!g.item.can_activate && g.children.is_empty());
+                    mb.add(t, Action::Top(i), false, false, disabled, &hint, true);
                 }
                 self.show_mb(bar, kind, mb, Vec::new(), None);
             }
@@ -2185,13 +2348,23 @@ impl Bars {
         match self.bars[bar].app.source {
             Source::Win32(_) => self.open_win32_top(bar, kind, i, at),
             Source::Uia => {
-                if let Some(u) = &self.uia {
-                    let _ = u.tx.send(UReq::Invoke { hwnd: self.bars[bar].app.fg, idx: i });
+                if !self.sh.discover {return}
+                let app=&self.bars[bar].app;
+                let Some(group)=app.discovered.get(i).cloned() else{return};
+                let owner=discovery::Owner{hwnd:app.fg,pid:app.pid,path:app.path.clone()};
+                if group.children.is_empty() {
+                    if !group.item.can_activate{return}
+                    if let Some(u)=&self.uia {let _=u.tx.send(UReq::Invoke{owner,group:group.item,leaf:None});}
+                    self.bars[bar].hl_p.set(1.0); self.bars[bar].pressed=None; self.bars[bar].need_frame=true;
+                } else {
+                    let mut mb=MB::default();
+                    for leaf in group.children {
+                        mb.add(&leaf.label,Action::Discovered(owner.clone(),group.item.clone(),Some(leaf.clone())),false,false,!leaf.can_activate,&leaf.hint(),false);
+                    }
+                    mb.sep();
+                    mb.add("Открыть меню в приложении",Action::Discovered(owner,group.item.clone(),None),false,false,!group.item.can_activate,&group.item.hint(),true);
+                    self.show_mb(bar,kind,mb,Vec::new(),at);
                 }
-                // родное подменю программы откроется само: только мигнуть подсветкой
-                self.bars[bar].hl_p.set(1.0);
-                self.bars[bar].pressed = None;
-                self.bars[bar].need_frame = true;
             }
             _ => {
                 let title = self.bars[bar].app.tops.get(i).cloned().unwrap_or_default();
@@ -2250,6 +2423,11 @@ impl Bars {
                 }
             }
             Action::Top(i) => self.open_top(open.bar, open.kind, i, at),
+            Action::Discovered(owner, group, leaf) => {
+                if self.sh.discover && self.sh.app_menus && app.is_some_and(|h|h.0 as isize==owner.hwnd) {
+                    if let Some(u)=&self.uia { let _=u.tx.send(UReq::Invoke{owner,group,leaf}); }
+                }
+            }
             Action::App(i) => {
                 if let (Some(h), Some(a)) = (app, self.bars.get(open.bar).and_then(|b| b.app.actions.get(i))) {
                     crate::log(&format!("строка меню: действие «{}» для {}", a.label, self.bars[open.bar].app.exe));
@@ -2656,6 +2834,15 @@ impl Bars {
                             self.update_lang();
                             self.update_surround();
                         }
+                        if self.sh.discover && self.sh.app_menus && self.open.is_none() {
+                            let expiry: Vec<usize> = self.bars.iter().enumerate()
+                                .filter(|(_, b)| !b.hidden && b.app.scan_at.is_some_and(|t| t.elapsed() >= discovery::TTL))
+                                .map(|(i, _)| i).collect();
+                            if !expiry.is_empty() {
+                                for i in expiry { self.invalidate(i); }
+                                self.on_foreground();
+                            }
+                        }
                         // страховка к хукам: окно строки пропало или ушло с монитора (три дешёвых вызова на полосу)
                         if self.bars.iter().any(|b| !b.app.desktop && !on_monitor(b.app.fg, b.hmon)) {
                             self.on_foreground();
@@ -2791,7 +2978,7 @@ fn icon_family() -> PCWSTR {
 impl Bar {
     /// Окно полосы (не показано). w: ширина в пикселях (обычно ширина монитора). live: фон захватом экрана.
     fn new(hinst: HINSTANCE, hmon: isize, mon: RECT, dpi: f32, s: f32, w: u32, live: bool) -> Result<Bar> {
-        let h = (BAR_H * s).round().max(8.0) as u32;
+        let h = height_px(configured_height(), s);
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
@@ -3212,7 +3399,8 @@ impl Bar {
                     Kind::App => self.draw_text(&self.app.app, &self.fonts.bold, rect(l + 6.0 * s, 0.0, r - 6.0 * s, h), white),
                     Kind::Menu(i) => {
                         if let Some(t) = self.app.tops.get(i) {
-                            self.draw_text(t, &self.fonts.text, rect(l + 4.0 * s, 0.0, r - 4.0 * s, h), color(1.0, 1.0, 1.0, 0.92));
+                            let disabled=self.app.discovered.get(i).is_some_and(|g|!g.item.can_activate && g.children.is_empty());
+                            self.draw_text(t, &self.fonts.text, rect(l + 4.0 * s, 0.0, r - 4.0 * s, h), color(1.0, 1.0, 1.0, if disabled {0.45} else {0.92}));
                         }
                     }
                     Kind::More => self.draw_text(&G_MORE.to_string(), &self.fonts.icon, rect(l, 0.0, r, h), color(1.0, 1.0, 1.0, 0.9)),
@@ -3273,6 +3461,63 @@ mod tests {
     use windows::core::{GUID, HSTRING};
     use windows::Win32::Graphics::Direct3D11::*;
     use windows::Win32::Graphics::Imaging::*;
+
+    #[test]
+    fn menubar_height_geometry() {
+        for input in [None, Some("bad"), Some("NaN"), Some("inf")] {
+            assert_eq!(height_setting(input), DEFAULT_HEIGHT);
+        }
+        assert_eq!(height_setting(Some(" 29.8 ")), 30.0);
+        assert_eq!(height_setting(Some("-100")), MIN_HEIGHT);
+        assert_eq!(height_setting(Some("90")), MAX_HEIGHT);
+        for scale in [0.5, 1.0, 1.25, 1.5, 2.0] {
+            for logical in [MIN_HEIGHT, DEFAULT_HEIGHT, MAX_HEIGHT] {
+                let px = height_px(logical, scale);
+                assert_eq!(px, (logical * scale).round() as u32);
+                // Even at the minimum both the 16 DIP tray icon and its padding fit.
+                assert!(px as f32 >= 20.0 * scale);
+            }
+        }
+    }
+
+    /// Local DirectComposition integration check: synthetic pixels in a never-shown window.
+    #[test]
+    #[ignore = "requires a Windows graphics device"]
+    fn menubar_height_hidden_surface() {
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP, w!("STATIC"),
+                w!(""), WS_POPUP, -32000, -32000, 640, 28, None, None, None, None,
+            ).expect("hidden test window");
+            struct Cleanup(HWND);
+            impl Drop for Cleanup { fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.0); } } }
+            let _cleanup = Cleanup(hwnd);
+            let mut gfx = Gfx::new(hwnd, 640, 28).expect("composition surface");
+            for h in [24, 48, 28, 36, 24] {
+                gfx.resize_height(h).expect("resize surface");
+                assert!(!IsWindowVisible(hwnd).as_bool());
+                assert_eq!((gfx.w, gfx.h), (640, h));
+                let size = gfx.d2d.GetPixelSize();
+                assert_eq!((size.width, size.height), (640, h));
+                gfx.d2d.BeginDraw();
+                gfx.d2d.Clear(Some(&color(0.0, 0.0, 1.0, 1.0)));
+                gfx.d2d.EndDraw(None, None).expect("draw resized D2D target");
+                let px = read_back(&gfx);
+                assert_eq!(px.len(), 640 * h as usize * 4);
+                assert_eq!(&px[..4], &[255, 0, 0, 255]);
+                assert_eq!(&px[px.len() - 4..], &[255, 0, 0, 255]);
+            }
+        }
+    }
+
+    #[test]
+    fn discovery_rejects_late_answers() {
+        let o=discovery::Owner{hwnd:10,pid:20,path:"app.exe".into()};
+        let mut other=o.clone();other.pid+=1;
+        assert!(result_current(true,7,7,&o,&o));
+        assert!(!result_current(false,7,7,&o,&o));assert!(!result_current(true,7,6,&o,&o));
+        assert!(!result_current(true,7,7,&other,&o));assert!(!result_current(true,0,0,&o,&o));
+    }
 
     #[test]
     fn menubar_clock_text() {
@@ -3444,7 +3689,7 @@ mod tests {
                 let file = w.exe.rsplit('\\').next().unwrap_or("").to_string();
                 let win32: Vec<String> = read_menu(GetMenu(h)).into_iter().filter(|e| !e.sep).map(|e| e.text).collect();
                 let t0 = Instant::now();
-                let uia: Vec<String> = if win32.is_empty() && !UIA_SKIP.contains(&file.as_str()) {
+                let uia: Vec<String> = if win32.is_empty() && !appactions::is_codex_desktop(&w.exe) && !UIA_SKIP.contains(&file.as_str()) {
                     uia_menubar(&auto, w.hwnd).map(|v| v.into_iter().map(|x| x.0).collect()).unwrap_or_default()
                 } else {
                     Vec::new()

@@ -159,6 +159,42 @@ impl Gfx {
         }
     }
 
+    /// Replace the composition surface without recreating the HWND, hooks or capture session.
+    /// Keep the previous surface and its dimensions if allocation fails.
+    pub fn resize_height(&mut self, height: u32) -> Result<()> {
+        if self.h == height { return Ok(()); }
+        unsafe {
+            let factory: IDXGIFactory2 = self.dxgi.GetAdapter()?.GetParent()?;
+            let mut desc = self.swap.GetDesc1()?;
+            desc.Width = self.w;
+            desc.Height = height;
+            let swap = factory.CreateSwapChainForComposition(&self.dxgi, &desc, None::<&IDXGIOutput>)?;
+            let backbuf: ID3D11Texture2D = swap.GetBuffer(0)?;
+            let mut rtv = None;
+            self.d3d.CreateRenderTargetView(&backbuf, None, Some(&mut rtv))?;
+            let rtv = rtv.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))?;
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: desc.Format, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0, dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let surface: IDXGISurface = backbuf.cast()?;
+            let bmp = self.d2d.CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
+            self.visual.SetContent(&swap)?;
+            if let Err(e) = self.dcomp.Commit() {
+                let _ = self.visual.SetContent(&self.swap);
+                return Err(e);
+            }
+            self.d2d.SetTarget(&bmp);
+            self.backbuf = backbuf;
+            self.rtv = rtv;
+            self.swap = swap;
+            self.h = height;
+            Ok(())
+        }
+    }
+
     pub fn clear(&self) {
         unsafe { self.ctx.ClearRenderTargetView(&self.rtv, &[0.0, 0.0, 0.0, 0.0]) }
     }

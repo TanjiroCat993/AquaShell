@@ -69,6 +69,11 @@ const fn plain(vk: VIRTUAL_KEY) -> Chord {
 }
 
 const VK_COMMA: u8 = 0xBC;
+const VK_EQUALS: u8 = 0xBB;
+const VK_MINUS: u8 = 0xBD;
+const VK_SLASH: u8 = 0xBF;
+const VK_LBRACKET: u8 = 0xDB;
+const VK_RBRACKET: u8 = 0xDD;
 
 const fn keys(menu: &'static str, label: &'static str, glyph: char, k: &'static [Chord]) -> AppAction {
     AppAction { menu, label, glyph, how: How::Keys(k), background: false, doubt: false, menubar_only: false }
@@ -128,6 +133,30 @@ static CLAUDE: [AppAction; 4] = [
     keys("Вид", "Настройки", G_SETTINGS, &[ctrl(VK_COMMA)]),
 ];
 
+/// Штатные Windows-привязки Electron из реестра команд установленного OpenAI.Codex.
+/// Все новые действия остаются только в верхней строке; нижний док не меняется.
+static CODEX_DESKTOP: [AppAction; 19] = [
+    menubar_only(keys("Чат", "Новый чат", G_CHAT, &[ctrl(b'N')])),
+    menubar_only(keys("Чат", "Временный чат", G_CHAT, &[ctrl_shift(b'N')])),
+    menubar_only(keys("Чат", "Чат без проекта", G_CHAT, &[ctrl_alt(b'O')])),
+    menubar_only(keys("Чат", "Переименовать чат…", G_CHAT, &[ctrl_alt(b'R')])),
+    menubar_only(keys("Чат", "Закрепить или открепить чат", G_SAVED, &[ctrl_alt(b'P')])),
+    menubar_only(keys("Чат", "Скопировать ссылку на чат", G_CHAT, &[ctrl_alt(b'L')])),
+    menubar_only(keys("Проект", "Открыть папку…", G_FOLDER, &[ctrl(b'O')])),
+    menubar_only(keys("Проект", "Найти файл…", G_FILE, &[ctrl(b'P')])),
+    menubar_only(keys("Проект", "Открыть терминал", G_CMD, &[ctrl(b'J')])),
+    menubar_only(keys("Проект", "Панель изменений", G_FILE, &[ctrl_alt(b'B')])),
+    menubar_only(keys("Вкладки", "Новая вкладка", G_ADD, &[ctrl(b'T')])),
+    menubar_only(keys("Вкладки", "Предыдущая вкладка", G_UNDO, &[ctrl_shift(VK_LBRACKET)])),
+    menubar_only(keys("Вкладки", "Следующая вкладка", G_HISTORY, &[ctrl_shift(VK_RBRACKET)])),
+    menubar_only(keys("Вид", "Палитра команд…", G_CMD, &[ctrl(b'K')])),
+    menubar_only(keys("Вид", "Поиск в текущем виде", G_SEARCH, &[ctrl(b'F')])),
+    menubar_only(keys("Вид", "Боковая панель", G_SIDEBAR, &[ctrl(b'B')])),
+    menubar_only(keys("Вид", "Панель навигации", G_SIDEBAR, &[ctrl_shift(b'E')])),
+    menubar_only(keys("Вид", "Настройки…", G_SETTINGS, &[ctrl(VK_COMMA)])),
+    menubar_only(keys("Вид", "Сочетания клавиш…", G_CMD, &[ctrl(VK_SLASH)])),
+];
+
 /// VS Code: новый чат Copilot = открыть чат (Ctrl+Alt+I) и новый чат в нём (Ctrl+N в фокусе чата).
 static VSCODE: [AppAction; 4] = [
     doubtful(keys("Агент", "Новый чат агента", G_CHAT, &[ctrl_alt(b'I'), ctrl(b'N')])),
@@ -146,9 +175,26 @@ static ANTIGRAVITY_IDE: [AppAction; 5] = [
 ];
 
 /// Antigravity 2.0 (отдельное приложение): по его справке New Conversation Ctrl+N, Focus Input Ctrl+L.
-static ANTIGRAVITY_APP: [AppAction; 2] = [
+// Windows: https://antigravity.google/docs/cheatsheet/; окно/масштаб: dist/menu.js, Antigravity 2.34.
+static ANTIGRAVITY_APP: [AppAction; 18] = [
     keys("Агент", "Новый чат агента", G_CHAT, &[ctrl(b'N')]),
     keys("Агент", "К полю ввода", G_CMD, &[ctrl(b'L')]),
+    menubar_only(keys("Агент", "Поиск чатов…", G_CHAT, &[ctrl(b'K')])),
+    menubar_only(keys("Агент", "Выбор модели…", G_CMD, &[ctrl(VK_SLASH)])),
+    menubar_only(keys("Поиск", "Найти файл…", G_FILE, &[ctrl(b'P')])),
+    menubar_only(keys("Поиск", "Палитра команд…", G_CMD, &[ctrl_shift(b'P')])),
+    menubar_only(keys("Поиск", "Найти проект…", G_FOLDER, &[ctrl_shift(b'K')])),
+    menubar_only(keys("Поиск", "Поиск по коду проекта", G_SEARCH, &[ctrl_shift(b'F')])),
+    menubar_only(keys("Поиск", "Найти в чате или файле", G_SEARCH, &[ctrl(b'F')])),
+    menubar_only(keys("Вид", "Назад", G_UNDO, &[ctrl(VK_LBRACKET)])),
+    menubar_only(keys("Вид", "Вперёд", G_HISTORY, &[ctrl(VK_RBRACKET)])),
+    menubar_only(keys("Вид", "Увеличить масштаб", G_ADD, &[ctrl(VK_EQUALS)])),
+    menubar_only(keys("Вид", "Уменьшить масштаб", G_SEARCH, &[ctrl(VK_MINUS)])),
+    menubar_only(keys("Вид", "Масштаб 100%", G_NEWWIN, &[ctrl(b'0')])),
+    menubar_only(keys("Вид", "Настройки…", G_SETTINGS, &[ctrl(VK_COMMA)])),
+    menubar_only(keys("Вид", "Поиск по настройкам…", G_SETTINGS, &[ctrl_alt(VK_COMMA)])),
+    menubar_only(keys("Вид", "Сочетания клавиш…", G_CMD, &[ctrl_shift(VK_SLASH)])),
+    menubar_only(keys("Окно", "Новое окно", G_NEWWIN, &[ctrl_shift(b'N')])),
 ];
 
 const DISCORD_SETTINGS_KEYS: &[Chord] = &[ctrl(VK_COMMA)];
@@ -185,6 +231,32 @@ static ROBLOX: [AppAction; 2] = [
     menubar_only(keys("Окно", "Полноэкранный режим", G_NEWWIN, &[plain(VK_F11)])),
 ];
 
+/// В поставке OpenAI.Codex основное окно называется ChatGPT.exe (ранее Codex.exe).
+/// Не регистрируем имя глобально: консольный app/resources/codex.exe и другое ПО не подходят.
+pub fn is_codex_desktop(path: &str) -> bool {
+    let mut parts = path.rsplit(['\\', '/']);
+    let (Some(file), Some(app), Some(package)) = (parts.next(), parts.next(), parts.next()) else { return false };
+    let package = package.to_ascii_lowercase();
+    app.eq_ignore_ascii_case("app") && (file.eq_ignore_ascii_case("ChatGPT.exe") || file.eq_ignore_ascii_case("Codex.exe"))
+        && package.starts_with("openai.codex_") && package.ends_with("__2p2nqsd0c76g0")
+}
+
+// У некоторых установок обе папки называются по-разному, но содержат один и тот же Hub.
+// Известная раскладка пакета важнее названия каталога; для старых сборок оставляем fallback.
+fn antigravity_ide_layout(legacy_hint: bool, has_editor_product: bool, has_hub_asar: bool) -> bool {
+    has_editor_product || (!has_hub_asar && legacy_hint)
+}
+
+fn antigravity_is_ide(path: &str, low: &str) -> bool {
+    let hint = low.contains("antigravity ide") || low.contains("\\resources\\app\\") || low.contains("/resources/app/");
+    // Не опрашиваем сетевые пути или текущую папку по одному имени процесса.
+    if low.starts_with("\\\\") || low.starts_with("//") { return hint; }
+    let exe = std::path::Path::new(path);
+    let Some(parent) = exe.parent().filter(|_| exe.is_absolute()) else { return hint };
+    let resources = parent.join("resources");
+    antigravity_ide_layout(hint, resources.join("app/product.json").is_file(), resources.join("app.asar").is_file())
+}
+
 /// Действия для программы по полному пути exe (или просто имени файла).
 pub fn for_exe(exe_path: &str) -> &'static [AppAction] {
     let low = exe_path.to_lowercase();
@@ -193,11 +265,12 @@ pub fn for_exe(exe_path: &str) -> &'static [AppAction] {
         "chrome.exe" | "browser.exe" | "brave.exe" | "vivaldi.exe" | "opera.exe" | "chromium.exe" | "thorium.exe" => &CHROMIUM,
         "msedge.exe" => &EDGE,
         "firefox.exe" | "librewolf.exe" | "waterfox.exe" | "floorp.exe" | "zen.exe" => &FIREFOX,
+        "chatgpt.exe" | "codex.exe" if is_codex_desktop(exe_path) => &CODEX_DESKTOP,
         "claude.exe" => &CLAUDE,
         "code.exe" | "code - insiders.exe" | "vscodium.exe" | "cursor.exe" | "windsurf.exe" => &VSCODE,
         "antigravity.exe" => {
             // у IDE и у Antigravity 2.0 один и тот же exe, различаем по папке установки
-            if low.contains("antigravity ide") || low.contains("\\resources\\app\\") {
+            if antigravity_is_ide(exe_path, &low) {
                 &ANTIGRAVITY_IDE
             } else {
                 &ANTIGRAVITY_APP
@@ -217,6 +290,11 @@ fn key_name(vk: u16) -> String {
         vk if vk == VK_F11.0 => "F11".into(),
         0x09 => "Tab".into(),
         0xBC => ",".into(),
+        0xBB => "=".into(),
+        0xBD => "-".into(),
+        0xBF => "/".into(),
+        0xDB => "[".into(),
+        0xDD => "]".into(),
         0x30..=0x39 | 0x41..=0x5A => char::from(vk as u8).to_string(),
         _ => format!("#{vk:02X}"),
     }
@@ -488,11 +566,39 @@ mod tests {
         assert!(std::ptr::eq(for_exe("C:\\Users\\a\\AppData\\Local\\Programs\\Antigravity IDE\\Antigravity.exe"), &ANTIGRAVITY_IDE[..]));
         assert!(std::ptr::eq(for_exe("C:\\Users\\a\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe"), &ANTIGRAVITY_APP[..]));
         // у каждой программы нет двух пунктов с одной подписью
-        for t in [&CHROMIUM[..], &EDGE[..], &FIREFOX[..], &CLAUDE[..], &VSCODE[..], &ANTIGRAVITY_IDE[..], &ANTIGRAVITY_APP[..], &DISCORD[..], &TELEGRAM[..], &EXPLORER[..], &ROBLOX[..]] {
+        for t in [&CHROMIUM[..], &EDGE[..], &FIREFOX[..], &CLAUDE[..], &CODEX_DESKTOP[..], &VSCODE[..], &ANTIGRAVITY_IDE[..], &ANTIGRAVITY_APP[..], &DISCORD[..], &TELEGRAM[..], &EXPLORER[..], &ROBLOX[..]] {
             for (i, a) in t.iter().enumerate() {
                 assert!(t.iter().skip(i + 1).all(|b| b.label != a.label), "{}", a.label);
             }
         }
+    }
+
+    #[test]
+    fn coding_app_menus_stay_bound_to_desktop_windows() {
+        let gui = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1.0.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe";
+        assert!(is_codex_desktop(gui));
+        assert!(is_codex_desktop(&gui.replace("ChatGPT.exe", "Codex.exe")));
+        for other in [r"C:\Other\ChatGPT.exe", "codex.exe", r"C:\Other\Codex.exe",
+                      &gui.replace(r"\app\ChatGPT.exe", r"\app\resources\codex.exe")] {
+            assert!(for_exe(other).is_empty(), "{other}");
+        }
+        let c = for_exe(gui);
+        assert_eq!(menus(c), ["Чат", "Проект", "Вкладки", "Вид"]);
+        assert!(dock_items(gui, &[]).is_empty());
+        assert_eq!(c.iter().find(|a| a.label == "Панель изменений").unwrap().hint(), "Ctrl+Alt+B");
+        let a = for_exe(r"C:\Apps\Antigravity\Antigravity.exe");
+        assert_eq!(dock_items("antigravity.exe", &[]).len(), 2);
+        assert_eq!(a.iter().find(|a| a.label == "Выбор модели…").unwrap().hint(), "Ctrl+/");
+        assert_eq!(a.iter().find(|a| a.label == "Увеличить масштаб").unwrap().hint(), "Ctrl+=");
+        for actions in [c, a] {
+            for (i, action) in actions.iter().enumerate() {
+                assert!(!action.doubt && !action.hint().contains('#'));
+                assert!(actions[i+1..].iter().all(|other| other.hint() != action.hint()));
+            }
+        }
+        assert!(!antigravity_ide_layout(true, false, true));
+        assert!(antigravity_ide_layout(false, true, true));
+        assert!(antigravity_ide_layout(true, false, false));
     }
 
     #[test]
