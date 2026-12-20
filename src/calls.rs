@@ -5,6 +5,8 @@
 //! Поток «calls» читает Core Audio и кнопки Discord через UI Automation во время звонка.
 //! При недоступной автоматизации остаются настроенные сочетания и управление сессией звука.
 
+#[path = "call_handoff.rs"]
+mod handoff;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
@@ -127,6 +129,48 @@ pub enum Cmd {
 }
 
 static STATE: Mutex<Option<CallInfo>> = Mutex::new(None);
+// Only a small metadata witness; never serialize a guild/channel name, message or credential.
+static LAST_WITNESS: Mutex<Option<(handoff::Key, Instant, Instant)>> = Mutex::new(None);
+fn handoff_path() -> Option<std::path::PathBuf> {
+    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("AquaShell").join("call-handoff-v1.txt"))
+}
+fn tick_ms() -> u64 { unsafe { windows::Win32::System::SystemInformation::GetTickCount64() } }
+fn consume_handoff() -> Option<handoff::Seed> {
+    if cfg!(test) { return None }
+    let path=handoff_path()?;
+    // Even a normal cold start invalidates a seed left by an aborted restart.
+    let bytes=std::fs::metadata(&path).ok().filter(|m| m.is_file() && m.len() <= 200)
+        .and_then(|_| std::fs::read_to_string(&path).ok());
+    std::fs::remove_file(&path).ok()?;
+    if !std::env::args().any(|a| a == "--restart") { return None }
+    handoff::Seed::parse(bytes?.as_str()).filter(|s| s.fresh(tick_ms()))
+}
+pub(crate) fn prepare_restart_handoff() {
+    let Some(path)=handoff_path() else { return };
+    let witness=LAST_WITNESS.lock().ok().and_then(|g| g.clone());
+    if let Some((key,since,probe))=witness.filter(|(_,_,p)| p.elapsed() <= Duration::from_secs(3)) {
+        // Count only up to the last actual observation, never across downtime.
+        let s=handoff::Seed { tick: tick_ms(), elapsed: probe.saturating_duration_since(since).as_secs(), key };
+        if crate::atomic_file::replace(&path,s.text().as_bytes()).is_ok() { return }
+    }
+    let _=std::fs::remove_file(path);
+}
+fn handoff_key(exe: &str, pid: u32, endpoint: String) -> Option<handoff::Key> {
+    if pid==0 { return None }
+    unsafe {
+        let h=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,false,pid).ok()?;
+        let (mut birth,mut exit,mut kernel,mut user)=(FILETIME::default(),FILETIME::default(),FILETIME::default(),FILETIME::default());
+        let mut name=[0u16;520]; let mut n=name.len() as u32;
+        let ok=GetProcessTimes(h,&mut birth,&mut exit,&mut kernel,&mut user).is_ok()
+            && QueryFullProcessImageNameW(h,PROCESS_NAME_WIN32,PWSTR(name.as_mut_ptr()),&mut n).is_ok();
+        let _=CloseHandle(h);
+        if !ok || !String::from_utf16_lossy(&name[..n as usize]).rsplit('\\').next()?.eq_ignore_ascii_case(exe) {return None}
+        let created=((birth.dwHighDateTime as u64)<<32) | birth.dwLowDateTime as u64;
+        let key=handoff::Key { exe:exe.into(),pid,created,endpoint };
+        key.valid().then_some(key)
+    }
+}
+
 static DISCORD_HOTKEYS: Mutex<[Option<Hotkey>; 3]> = Mutex::new([None; 3]);
 static TX: Mutex<Option<Sender<Cmd>>> = Mutex::new(None);
 static NOTIFY: AtomicIsize = AtomicIsize::new(0);
@@ -703,6 +747,7 @@ unsafe extern "system" fn chromium_window(hwnd: HWND, param: LPARAM) -> windows:
 }
 
 struct Watch {
+    clock: handoff::Clock,
     enabled: bool,
     discord: HashMap<&'static str, DiscordCall>,
     uia: Option<DiscordUia>,
@@ -716,7 +761,9 @@ struct Watch {
 
 impl Watch {
     fn new(enabled: bool) -> Watch {
-        Watch { enabled, discord: HashMap::new(), uia: None, uia_retry: None, cur: None, ours: None, ours_at: None }
+        let mut clock=handoff::Clock::default();
+        clock.pending=consume_handoff();
+        Watch { clock, enabled, discord: HashMap::new(), uia: None, uia_retry: None, cur: None, ours: None, ours_at: None }
     }
 
     fn discord_reading(&mut self, windows: Vec<HWND>, call: &mut DiscordCall, now: Instant) -> DiscordReading {
@@ -797,12 +844,17 @@ impl Watch {
         let rpc_ready = rpc.link == crate::discordrpc::Link::Ready && is_discord_exe(&rpc.exe);
         let rpc_exe = rpc.exe.as_str();
         let mut best: Option<CallInfo> = None;
+        let mut witness = None;
         for (exe, label) in DISCORD_CLIENTS {
             let mine: Vec<&Sess> = ss.iter().filter(|s| s.exe == exe).collect();
             let cap_active = active_capture_for(exe, &ss);
             let (window_path, windows) = discord_windows.remove(exe).unwrap_or_default();
+            let mut channel_proof = None;
             let (t, discord, discord_mic) = if rpc_ready && exe == rpc_exe {
                 self.discord.remove(exe);
+                if let Some(c) = &rpc.call {
+                    channel_proof = handoff_key(exe, rpc.pid, format!("c:{}", c.channel_id));
+                } else { self.clock.negative(exe); }
                 match rpc.call.as_ref() {
                     Some(c) => (
                         Track { on: true, since: Some(c.since), last_capture: None },
@@ -819,6 +871,7 @@ impl Watch {
                 } else {
                     DiscordReading::default()
                 };
+                if reading.voice==Some(false) { self.clock.negative(exe); }
                 let track = call.update(cap_active, &reading, now);
                 let mic = call.mic_muted;
                 let status = DiscordStatus { deafened: call.deafened, ..reading.status };
@@ -833,6 +886,9 @@ impl Watch {
             let caps: Vec<&&Sess> = mine.iter().filter(|s| s.capture).collect();
             let outs: Vec<&&Sess> = mine.iter().filter(|s| !s.capture).collect();
             let all_muted = |v: &[&&Sess]| !v.is_empty() && v.iter().all(|s| s.vol.as_ref().and_then(|x| unsafe { x.GetMute() }.ok()).map(|b| b.as_bool()).unwrap_or(false));
+            let observed=Instant::now();
+            let shown=self.clock.display(t.since.unwrap_or(now),observed,tick_ms(),channel_proof.as_ref());
+            if let Some(k)=channel_proof {witness=Some((k,shown,observed));}
             let call = CallInfo {
                 app: label.to_string(),
                 exe: exe.to_string(),
@@ -841,7 +897,7 @@ impl Watch {
                     .or_else(|| (rpc_ready && exe == rpc_exe && !rpc.path.is_empty()).then(|| rpc.path.clone()))
                     .or_else(|| self.cur.as_ref().filter(|c| c.exe == exe).map(|c| c.path.clone()))
                     .unwrap_or_default(),
-                since: t.since.unwrap_or(now),
+                since: shown,
                 // Discord: 1) чтение кнопки микрофона через UIA (липкое), 2) мы сами заглушили захват,
                 // 3) окно Discord скрыто (UIA не видит кнопок), но захват микрофона идёт: значит, не выключен.
                 // Обратное (захвата нет = выключен) не выводим: так выглядит и режим «рация», и пауза.
@@ -852,6 +908,8 @@ impl Watch {
             };
             best = Some(call);
         }
+        if best.is_none() { self.clock.no_call(); }
+        if let Ok(mut g)=LAST_WITNESS.lock() { *g=witness; }
         // звонок закончился или сменилась программа: вернуть звук, который выключили мы. Если в прошлый
         // раз сессий не нашлось (программа закрылась), пробуем снова, пока они не появятся
         let free = match (&self.ours, &best) {
@@ -906,6 +964,8 @@ impl Watch {
     }
 
     fn end_call(&mut self) {
+        self.clock=handoff::Clock::default();
+        if let Ok(mut g)=LAST_WITNESS.lock() { *g=None; }
         if self.ours.is_some() {
             let ss = self.sessions();
             self.restore(&ss);

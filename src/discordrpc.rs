@@ -54,6 +54,7 @@ pub enum Link {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RpcCall {
+    pub channel_id: String,
     pub channel: String,
     pub guild: String,
     pub self_mute: bool,
@@ -65,6 +66,7 @@ pub struct RpcCall {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status {
     pub link: Link,
+    pub pid: u32,
     /// exe Discord, который держит канал (нижний регистр) и полный путь к нему
     pub exe: String,
     pub path: String,
@@ -234,6 +236,7 @@ fn run(rx: Receiver<Cmd>) {
         publish(|s| {
             s.exe = conn.exe.clone();
             s.path = conn.path.clone();
+            s.pid = conn.pid;
         });
         let end = session(&mut conn, &id, &rx, &mut want_auth);
         drop(conn);
@@ -389,6 +392,7 @@ impl RpcErr {
 
 struct Conn {
     h: HANDLE,
+    pid: u32,
     alive: bool,
     exe: String,
     path: String,
@@ -429,6 +433,7 @@ impl Conn {
             }
             return Some(Conn {
                 h,
+                pid,
                 alive: true,
                 exe,
                 path,
@@ -612,6 +617,8 @@ impl Conn {
         let v = match self.request("GET_SELECTED_VOICE_CHANNEL", "{}", None, Duration::from_secs(5)) {
             Ok(v) => v,
             Err(e) => {
+                self.channel_id = None;
+                self.call = None;
                 crate::log(&format!("Discord RPC: GET_SELECTED_VOICE_CHANNEL не прошёл: {}", e.text()));
                 return;
             }
@@ -643,11 +650,10 @@ impl Conn {
         }
         let since = match (&self.call, &self.channel_id) {
             (Some(c), Some(old)) if *old == id => c.since,
-            (Some(c), _) => c.since,
             _ => Instant::now(),
         };
-        self.channel_id = Some(id);
-        self.call = Some(RpcCall { channel: name, guild, self_mute: self.self_mute, self_deaf: self.self_deaf, since });
+        self.channel_id = Some(id.clone());
+        self.call = Some(RpcCall { channel_id: id, channel: name, guild, self_mute: self.self_mute, self_deaf: self.self_deaf, since });
     }
 
     fn on_event(&mut self, v: &json::Val) {
@@ -671,10 +677,16 @@ impl Conn {
                 self.publish_call();
             }
             Some("VOICE_CONNECTION_STATUS") => {
-                // «VOICE_CONNECTED», «DISCONNECTED» и т. п.: при переподключении звонок не обрываем,
-                // конец звонка приходит через VOICE_CHANNEL_SELECT
-                if d.get("state").str() == Some("VOICE_CONNECTED") && self.call.is_none() {
-                    self.need_channel = true;
+                // Do not credit disconnected intervals or merge two channels.
+                match d.get("state").str() {
+                    Some("DISCONNECTED") => {
+                        self.call = None;
+                        self.channel_id = None;
+                        self.need_channel = false;
+                        self.publish_call();
+                    }
+                    Some("VOICE_CONNECTED") if self.call.is_none() => self.need_channel = true,
+                    _ => {}
                 }
             }
             _ => {}

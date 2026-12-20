@@ -97,6 +97,7 @@ fn apply_settings_if_changed() {
 /// Перезапуск без убийства процесса изнутри обработчика: выходим из цикла, убираем за собой
 /// (резерв места дока, панель задач), потом запускаем новый экземпляр.
 pub fn request_restart() {
+    calls::prepare_restart_handoff();
     RESTART.store(true, std::sync::atomic::Ordering::Release);
     unsafe { PostQuitMessage(0) };
 }
