@@ -41,6 +41,29 @@ use crate::winlist::{self, AppWindow, DockCoverage, Watcher, WM_APP_DESKTOP_SWIT
 const MDF: &str = "C:\\MyDockFinder";
 const TRASH: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
 const EXPLORER: &str = "c:\\windows\\explorer.exe";
+/// Per-monitor reconciliation. Two observations avoid racing an in-flight shell layout.
+#[derive(Default)]
+struct ReserveWatch {
+    mismatch: u8,
+    attempts: u8,
+    retry_at: Option<Instant>,
+}
+
+impl ReserveWatch {
+    fn repair_due(&mut self, wanted: bool, registered: bool, work_bottom: i32, target: i32, now: Instant) -> bool {
+        // A different appbar may legitimately have reserved MORE than the dock needs.
+        if !wanted || (registered && work_bottom <= target) {
+            *self = Self::default();
+            return false;
+        }
+        self.mismatch = self.mismatch.saturating_add(1);
+        if self.mismatch < 2 || self.retry_at.is_some_and(|t| now < t) { return false; }
+        self.attempts = self.attempts.saturating_add(1);
+        self.retry_at = Some(now + Duration::from_secs((1u64 << self.attempts.min(5)).min(30)));
+        true
+    }
+}
+
 const WM_APPBAR: u32 = 0x8000 + 30;
 const WM_MOUSELEAVE_: u32 = 0x02A3;
 const T_HOUSE: usize = 1;
@@ -512,6 +535,7 @@ struct Dock {
     region: (i32, i32, i32, i32),
     fullscreen: bool,
     appbar: bool,
+    reserve_watch: ReserveWatch,
     menu_key: Option<String>,
     desktop_activation: Option<DesktopActivation>,
     /// При повторном открытии выбрать окно, которое свернули из этого дока.
@@ -1529,6 +1553,7 @@ pub fn reload_settings() {
         let Docks { sh, docks } = d;
         for k in docks.iter_mut() {
             let want_ab = sh.reserve && sh.hide_mode == HideMode::Always;
+            if !want_ab { k.reserve_watch = ReserveWatch::default(); }
             if want_ab && !k.appbar {
                 k.add_appbar(sh);
             } else if !want_ab && k.appbar {
@@ -2294,10 +2319,11 @@ impl Docks {
                 crate::log("док: Проводник перезапущен, восстанавливаю");
                 tb_rescan();
                 let d = &mut self.docks[i];
-                if d.appbar {
-                    d.remove_appbar();
-                    d.appbar = false;
-                    d.last_appbar = None;
+                d.remove_appbar();
+                d.appbar = false;
+                d.last_appbar = None;
+                d.reserve_watch = ReserveWatch::default();
+                if self.sh.reserve && self.sh.hide_mode == HideMode::Always {
                     d.add_appbar(&self.sh);
                 }
                 Some(LRESULT(0))
@@ -2320,6 +2346,7 @@ impl Docks {
                 self.check_trash(false);
                 for d in self.docks.iter_mut() {
                     d.check_window_policy(&self.sh);
+                    d.verify_bottom_reserve(&self.sh);
                     d.reveal_at_edge();
                 }
                 Some(LRESULT(0))
@@ -2784,7 +2811,7 @@ impl Dock {
                 }
             }
         }
-        let mut d = Dock {
+        let d = Dock {
             hwnd,
             hmon,
             mon,
@@ -2807,6 +2834,7 @@ impl Dock {
             region: (0, 0, 0, 0),
             fullscreen: false,
             appbar: false,
+            reserve_watch: ReserveWatch::default(),
             menu_key: None,
             desktop_activation: None,
             last_minimized: None,
@@ -2841,9 +2869,6 @@ impl Dock {
             commit: None,
             drop_reg: false,
         };
-        if sh.reserve && sh.hide_mode == HideMode::Always {
-            d.add_appbar(sh);
-        }
         unsafe {
             SetTimer(Some(hwnd), T_HOUSE, 1000, None);
         }
@@ -2865,6 +2890,11 @@ impl Dock {
             }
         }
         self.check_window_policy(sh);
+        // Initial registration follows the taskbar worker startup and ShowWindow. Shell changes
+        // are asynchronous; the house tick verifies the actual work area for this monitor.
+        if sh.reserve && sh.hide_mode == HideMode::Always {
+            self.add_appbar(sh);
+        }
     }
 
     // ---------------- AppBar: резерв места внизу экрана ----------------
@@ -2877,6 +2907,23 @@ impl Dock {
     /// Видимая высота дока от нижнего края экрана (верх стеклянной панели), физические px.
     fn visible_height(&self, sh: &Shared) -> i32 {
         ((sh.size + 16.0 + sh.margin) * self.s).round() as i32
+    }
+
+    fn verify_bottom_reserve(&mut self, sh: &Shared) {
+        let wanted = sh.reserve && sh.hide_mode == HideMode::Always;
+        if !wanted { return; }
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // A disappearing monitor/DPI change goes through normal dock recreation, not repair.
+        if !unsafe { GetMonitorInfoW(HMONITOR(self.hmon as *mut _), &mut mi) }.as_bool() || mi.rcMonitor != self.mon { return; }
+        let target = self.mon.bottom - self.reserve_height(sh);
+        if self.reserve_watch.repair_due(wanted, self.appbar, mi.rcWork.bottom, target, Instant::now()) {
+            // The shell can forget an existing AppBar while our last rectangle is still cached.
+            // Replace only our own registration. Do not write the global SPI_SETWORKAREA.
+            self.remove_appbar();
+            self.appbar = false;
+            self.last_appbar = None;
+            self.add_appbar(sh);
+        }
     }
 
     fn add_appbar(&mut self, sh: &Shared) {
@@ -2899,15 +2946,18 @@ impl Dock {
             let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: self.hwnd, uEdge: ABE_BOTTOM, rc: self.mon, ..Default::default() };
             let top = self.mon.bottom - self.reserve_height(sh);
             abd.rc.top = top;
-            SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+            if SHAppBarMessage(ABM_QUERYPOS, &mut abd) == 0 { return; }
             // Док привязан к краю экрана: часть полосы уже может занимать другая панель.
             abd.rc.top = top.min(abd.rc.bottom);
             // одно и то же не выставляем: иначе панели пингуют друг друга ABN_POSCHANGED
             if self.last_appbar == Some(abd.rc) {
                 return;
             }
-            self.last_appbar = Some(abd.rc);
-            SHAppBarMessage(ABM_SETPOS, &mut abd);
+            let requested = abd.rc;
+            if SHAppBarMessage(ABM_SETPOS, &mut abd) != 0 {
+                // Cache the request only after submission; the watchdog separately checks rcWork.
+                self.last_appbar = Some(requested);
+            }
         }
     }
 
@@ -5131,6 +5181,32 @@ mod tests {
         // один прыжок от бейджа
         assert!(jump_lift(0.25, 1, 0.32).unwrap() > 0.3);
         assert!(jump_lift(0.51, 1, 0.32).is_none());
+    }
+
+    #[test]
+    fn dock_reserve_watch_restart_and_lost_rectangle() {
+        let mut w = ReserveWatch::default();
+        let now = Instant::now();
+        assert!(!w.repair_due(true, false, 768, 712, now));
+        assert!(w.repair_due(true, false, 768, 712, now + Duration::from_secs(1)));
+        assert!(!w.repair_due(true, true, 712, 712, now + Duration::from_secs(2)));
+        assert!(!w.repair_due(true, true, 768, 712, now + Duration::from_secs(3)));
+        assert!(w.repair_due(true, true, 768, 712, now + Duration::from_secs(4)));
+    }
+
+    #[test]
+    fn dock_reserve_watch_noop_off_foreign_bar_and_monitor_isolation() {
+        let (mut a, mut b) = (ReserveWatch::default(), ReserveWatch::default());
+        let t = Instant::now();
+        for sec in 0..15 {
+            let at = t + Duration::from_secs(sec);
+            assert!(!a.repair_due(false, false, 768, 712, at));
+            assert!(!b.repair_due(true, true, 850, 863, at));
+        }
+        assert!(!a.repair_due(true, true, 768, 712, t));
+        assert!(a.repair_due(true, true, 768, 712, t));
+        assert!(!a.repair_due(true, true, 768, 712, t));
+        assert!(!b.repair_due(true, true, 863, 863, t));
     }
 
     #[test]
