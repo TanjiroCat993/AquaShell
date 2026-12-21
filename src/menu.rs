@@ -100,6 +100,10 @@ impl PopupOpacity {
         Ok(())
     }
 }
+#[path = "menu_cascade.rs"]
+mod cascade;
+#[cfg(test)]
+pub(crate) use cascade::cascade_fixture_input;
 const T_ANIM: usize = 1;
 const CLASS: PCWSTR = w!("AquaShellMenu");
 
@@ -260,6 +264,7 @@ struct Menu {
     t_open: Instant,
     last_tick: Instant,
     dock: Option<DockPopup>,
+    bar_tree: bool,
 }
 
 /// Действия, которые нельзя делать, пока занят RefCell (они синхронно шлют сообщения окну меню).
@@ -278,7 +283,7 @@ struct Post {
 /// Показать меню так, чтобы верх-центр был в точке (x, y) экрана. Выбор приходит владельцу
 /// `owner` как WM_APP_MENU с id в WPARAM (только если пункт выбран).
 pub fn show(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32) {
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| show_inner(owner, x, y, items, scale, None)));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| show_inner(owner, x, y, items, scale, None, None, false)));
     match r {
         Ok(Ok(())) => {}
         Ok(Err(e)) => crate::log(&format!("меню не открылось: {e}")),
@@ -304,6 +309,15 @@ pub fn show_ex(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32, op
     NEXT_OPTS.with(|o| *o.borrow_mut() = None);
 }
 
+/// The menubar can resolve actual submenus. Other owners keep their original interaction.
+pub(super) fn show_bar(owner: HWND, x:i32, y:i32, items:Vec<MenuItem>, scale:f32, opts:Opts) {
+    let tree = opts.extras.iter().any(|e| e.submenu);
+    NEXT_OPTS.with(|v| *v.borrow_mut() = Some(opts));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| show_inner(owner,x,y,items,scale,None,None,tree)));
+    NEXT_OPTS.with(|v| *v.borrow_mut() = None);
+    if !matches!(res, Ok(Ok(()))) { close_now(); crate::log("строка меню: не удалось открыть меню"); }
+}
+
 /// show_above с параметрами show_ex (серые заголовки, подписи справа, ширина). Для дока.
 pub fn show_above_ex(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32, opts: Opts) {
     NEXT_OPTS.with(|o| *o.borrow_mut() = Some(opts));
@@ -313,7 +327,7 @@ pub fn show_above_ex(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f
 
 pub(crate) fn show_dock(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32, visible: bool, jump: Option<DockJump>, started: Instant) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        show_inner(owner, x, y, items, scale, Some((visible, jump, started)))
+        show_inner(owner, x, y, items, scale, Some((visible, jump, started)), None, false)
     }));
     match result {
         Ok(Ok(())) => {}
@@ -438,6 +452,7 @@ fn take_state() -> Option<Menu> {
 
 /// Закрыть текущее меню сразу, без анимации.
 fn close_now() {
+    cascade::clear();
     if let Some(old) = take_state() {
         OPEN.with(|o| o.set(false));
         let h = old.hwnd;
@@ -468,7 +483,7 @@ pub(crate) fn reload_settings() {
     });
 }
 
-fn show_inner(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32, dock: Option<(bool, Option<DockJump>, Instant)>) -> Result<()> {
+fn show_inner(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32, dock: Option<(bool, Option<DockJump>, Instant)>, child:Option<cascade::Child>, bar_tree:bool) -> Result<()> {
     let s = if scale.is_finite() && scale > 0.1 { scale } else { 1.0 };
     unsafe {
         let mut prev_fg = GetForegroundWindow();
@@ -478,7 +493,8 @@ fn show_inner(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32, doc
             crate::log("меню: show вызван изнутри обработчика меню, пропускаю");
             return Ok(());
         }
-        if let Some(old) = take_state() {
+        if child.is_none() { cascade::clear(); }
+        if let Some(old) = child.is_none().then(take_state).flatten() {
             if prev_fg == old.hwnd {
                 prev_fg = old.prev_fg;
             }
@@ -488,7 +504,7 @@ fn show_inner(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32, doc
         if items.is_empty() {
             return Ok(());
         }
-        let opts = NEXT_OPTS.with(|o| o.borrow_mut().take()).unwrap_or_default();
+        let opts = child.as_ref().map(|c| c.opts.clone()).or_else(|| NEXT_OPTS.with(|o| o.borrow_mut().take())).unwrap_or_default();
         let mut extras = opts.extras.clone();
         extras.resize(items.len(), Extra::default());
 
@@ -511,7 +527,7 @@ fn show_inner(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32, doc
         let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let mon = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            mi.rcMonitor
+            if child.is_some() && mi.rcWork.bottom > mi.rcWork.top { mi.rcWork } else { mi.rcMonitor }
         } else {
             RECT { left: i32::MIN / 4, top: i32::MIN / 4, right: i32::MAX / 4, bottom: i32::MAX / 4 }
         };
@@ -522,7 +538,7 @@ fn show_inner(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32, doc
         let edge = (6.0 * s).round() as i32;
         let min_l = mon.left + edge;
         let max_l = mon.right - edge - pw;
-        let want_l = if opts.align_left { x } else { x - pw / 2 };
+        let want_l = if let Some(c) = &child { cascade::side(c.left, c.right, pw, min_l, mon.right-edge) } else if opts.align_left { x } else { x - pw / 2 };
         let pl = if max_l < min_l { mon.left } else { want_l.clamp(min_l, max_l) };
         let above = dock.is_some() || ABOVE.with(|a| a.get());
         let mut pt = if above { y - ph } else { y };
@@ -637,6 +653,7 @@ fn show_inner(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32, doc
                 timer: false,
                 t_open: now,
                 last_tick: now,
+                bar_tree,
                 dock: dock.as_ref().map(|_| DockPopup {
                     mon, y, left: bounds.left, jump: None,
                 }),
@@ -646,6 +663,14 @@ fn show_inner(owner: HWND, x: i32, y: i32, items: Vec<MenuItem>, scale: f32, doc
         if !menu.render() {
             let _ = DestroyWindow(hwnd);
             drop(menu);
+            return Ok(());
+        }
+        if let Some(c) = child {
+            // The root keeps focus and capture. Child windows never activate the source application.
+            if c.keyboard { menu.step_sel(1); }
+            menu.ensure_timer();
+            if !cascade::attach(c, menu) { let _ = DestroyWindow(hwnd); return Ok(()); }
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             return Ok(());
         }
         MENU.with(|mm| {
@@ -1294,6 +1319,7 @@ impl Menu {
 }
 
 fn apply(hwnd: HWND, post: Post) {
+    if !is_open() { cascade::clear(); }
     if let Some(owner) = post.bar_click {
         crate::menubar::popup_closed_by_click(Some(owner));
     }
@@ -1331,6 +1357,7 @@ fn apply(hwnd: HWND, post: Post) {
 }
 
 fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    if let Some(r) = cascade::message(hwnd,msg,wp,lp) { return Some(r); }
     if crate::island::route_popup_mouse(hwnd, msg, wp, lp) {
         return Some(LRESULT(0));
     }
@@ -1345,6 +1372,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             m.try_borrow_mut().ok().and_then(|mut g| if g.as_ref().map(|s| s.hwnd == hwnd).unwrap_or(false) { g.take() } else { None })
         });
         if st.is_some() {
+            cascade::clear();
             OPEN.with(|o| o.set(false));
         }
         drop(st);
@@ -1535,6 +1563,7 @@ pub(crate) mod jumplist_preview {
                 t_open: now,
                 last_tick: now,
                 dock: None,
+                bar_tree: false,
             };
             // подсветка на первом выбираемом пункте (как под курсором)
             if let Some(i) = (0..n).find(|&i| menu.selectable(i)) {

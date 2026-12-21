@@ -12,7 +12,7 @@
 //!
 //! Баннер: окно WS_EX_NOACTIVATE | TOOLWINDOW | TOPMOST, фокус не берёт, в Alt+Tab не попадает.
 //! Въезжает справа пружиной, висит 5 с (наведение держит), уходит вправо. Клик открывает программу,
-//! правый клик закрывает баннер. Настройка `notify` в settings.txt: 0 выключает (по умолчанию включено).
+//! крестик, свайп вправо или правый клик закрывают только баннер (запись в центре Windows остаётся). Настройка `notify` в settings.txt: 0 выключает (по умолчанию включено).
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -40,6 +40,10 @@ use windows::UI::Notifications::Management::{UserNotificationListener, UserNotif
 use windows::UI::Notifications::NotificationKinds;
 use windows_numerics::{Matrix3x2, Vector2};
 
+#[path = "notify_gesture.rs"]
+mod gesture;
+use gesture::{End, Input, Part, Point, Press};
+use windows::Win32::UI::Input::Pointer::GetPointerType;
 use crate::anim::Spring;
 use crate::dockglass::{DockGlass, DockParams};
 use crate::gfx::{color, rect, Gfx};
@@ -427,6 +431,7 @@ fn spawn_listener() {
 // ---------------- состояние баннеров (главный поток) ----------------
 
 struct Banner {
+    id: u64,
     app: String,
     title: String,
     body: String,
@@ -555,6 +560,9 @@ struct St {
     f: Fonts,
     s: f32,
     banners: Vec<Banner>,
+    region: Option<Vec<[i32; 5]>>,
+    next_id: u64,
+    press: Option<Press>,
     /// курсор в клиентских физических пикселях окна
     mouse: Option<(i32, i32)>,
     tracking: bool,
@@ -642,9 +650,9 @@ fn app_icon(aumid: &str, app: &str) -> Option<crate::icons::Icon> {
 }
 
 impl St {
-    fn new(hwnd: HWND, ww: i32, wh: i32, s: f32) -> Result<St> {
+    fn new(hwnd: HWND, ww: i32, wh: i32, s: f32, style: GlassStyle) -> Result<St> {
         let g = Gfx::new(hwnd, ww as u32, wh as u32)?;
-        let glass = PanelGlass::new(&g, hwnd, glass_style("notify"), true);
+        let glass = PanelGlass::new(&g, hwnd, style, true);
         let brush = unsafe { g.d2d.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 1.0), None)? };
         let dw = &g.dwrite;
         let fam = w!("Segoe UI Variable Text");
@@ -656,7 +664,7 @@ impl St {
             time: crate::ccenter::text_format(dw, fam, DWRITE_FONT_WEIGHT_NORMAL, 11.0, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
             initial: crate::ccenter::text_format(dw, fam, DWRITE_FONT_WEIGHT_SEMI_BOLD, 17.0, DWRITE_TEXT_ALIGNMENT_CENTER)?,
         };
-        Ok(St { hwnd, g, glass, brush, f, s, banners: Vec::new(), mouse: None, tracking: false, need_frame: true, last: Instant::now() })
+        Ok(St { hwnd, g, glass, brush, f, s, banners: Vec::new(), region: None, next_id: 0, press: None, mouse: None, tracking: false, need_frame: true, last: Instant::now() })
     }
 
     fn add(&mut self, inc: Incoming) {
@@ -674,9 +682,10 @@ impl St {
         slide.set(1.0);
         let mut y = Spring::apple(slot_y(0), 0.42, 0.86);
         y.snap(slot_y(0));
+        self.next_id = self.next_id.wrapping_add(1);
         self.banners.insert(
             0,
-            Banner { app: inc.app, title: inc.title, body: inc.body, aumid: inc.aumid, icon, remaining: HOLD_S, leaving: false, slide, y, hov: Spring::unit(0.0, 0.25, 0.9) },
+            Banner { id: self.next_id, app: inc.app, title: inc.title, body: inc.body, aumid: inc.aumid, icon, remaining: HOLD_S, leaving: false, slide, y, hov: Spring::unit(0.0, 0.25, 0.9) },
         );
         for (i, b) in self.banners.iter_mut().enumerate().skip(1) {
             b.y.set(slot_y(i));
@@ -699,6 +708,52 @@ impl St {
         })
     }
 
+    fn hit_part(&self, x: i32, y: i32) -> Option<(u64, Part)> {
+        let b = &self.banners[self.hit(x, y)?];
+        let (left, top, _, _) = self.banner_rect_px(b);
+        Some((b.id, gesture::part_at(BW, Point((x as f32 - left) / self.s, (y as f32 - top) / self.s))))
+    }
+
+    fn begin_press(&mut self, input: Input, x: i32, y: i32) -> bool {
+        if self.press.is_some() { return false; }
+        let Some((id, part)) = self.hit_part(x, y) else { return false };
+        let b = self.banners.iter_mut().find(|b| b.id == id).unwrap();
+        let slide = b.slide.value;
+        b.slide.snap(slide); // Hold the exact position at the moment of contact.
+        self.press = Some(Press::new(id, input, part, Point(x as f32 / self.s, y as f32 / self.s), slide));
+        self.need_frame = true;
+        true
+    }
+
+    fn move_press(&mut self, input: Input, x: i32, y: i32) {
+        let Some(p) = self.press.as_mut().filter(|p| p.input == input) else { return };
+        let Some(dx) = p.movement(Point(x as f32 / self.s, y as f32 / self.s)) else { return };
+        if let Some(b) = self.banners.iter_mut().find(|b| b.id == p.id && !b.leaving) {
+            b.slide.snap((p.start_slide - dx / (BW + EDGE + M)).max(0.0));
+            self.need_frame = true;
+        }
+    }
+
+    fn cancel_press(&mut self, input: Option<Input>) {
+        if let Some(p) = self.press.take_if(|p| input.is_none() || Some(p.input) == input) {
+            if let Some(b) = self.banners.iter_mut().find(|b| b.id == p.id && !b.leaving) {
+                b.slide.set(1.0);
+            }
+            self.need_frame = true;
+        }
+    }
+
+    fn finish_press(&mut self, input: Input, x: i32, y: i32) -> Option<(String, String)> {
+        self.move_press(input, x, y);
+        let p = self.press.take_if(|p| p.input == input)?;
+        let action = p.finish(Point(x as f32 / self.s, y as f32 / self.s), self.hit_part(x, y));
+        let b = self.banners.iter_mut().find(|b| b.id == p.id && !b.leaving)?;
+        b.leaving = action != End::Cancel;
+        b.slide.set(if b.leaving { 0.0 } else { 1.0 });
+        self.need_frame = true;
+        (action == End::Open).then(|| (b.aumid.clone(), b.app.clone()))
+    }
+
     fn wants_frames(&self) -> bool {
         !self.banners.is_empty()
     }
@@ -716,7 +771,7 @@ impl St {
         for (i, b) in self.banners.iter_mut().enumerate() {
             let hovered = hover == Some(i);
             b.hov.set(if hovered { 1.0 } else { 0.0 });
-            if !b.leaving && !hovered && b.slide.settled() {
+            if !b.leaving && !hovered && !self.press.is_some_and(|p| p.id == b.id) && b.slide.settled() {
                 b.remaining -= dt;
                 if b.remaining <= 0.0 {
                     b.leaving = true;
@@ -759,7 +814,39 @@ impl St {
         unsafe { self.g.d2d.DrawText(&t, f, &rc, self.set_brush(c), D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL) };
     }
 
-    fn render(&self) -> bool {
+    /// HTTRANSPARENT alone can only pass input through windows of the same thread.
+    /// The topmost composition surface covers four slots even when only one is occupied:
+    /// exclude its holes at the HWND level, before Windows chooses the target thread.
+    /// Window regions clip drawing too, so include cards until their exit animation finishes.
+    fn apply_card_region(&mut self) -> bool {
+        let mut shape = Vec::with_capacity(self.banners.len());
+        let diameter = (2.0 * RADIUS * self.s).round().max(1.0) as i32;
+        for b in &self.banners {
+            let (l,t,r,bt) = self.banner_rect_px(b);
+            if l < self.g.w as f32 && t < self.g.h as f32 && r > 0. && bt > 0. {
+                shape.push([l.round() as i32,t.round() as i32,r.round() as i32,bt.round() as i32,diameter]);
+            }
+        }
+        if self.region.as_ref() == Some(&shape) { return true; }
+        unsafe {
+            let all = CreateRectRgn(0,0,0,0);
+            if all.is_invalid() { return false; }
+            for &[l,t,r,bt,d] in &shape {
+                let one = CreateRoundRectRgn(l,t,r,bt,d,d);
+                if one.is_invalid() { let _=DeleteObject(all.into()); return false; }
+                let ok=CombineRgn(Some(all),Some(all),Some(one),RGN_OR) != RGN_ERROR;
+                let _=DeleteObject(one.into());
+                if !ok { let _=DeleteObject(all.into()); return false; }
+            }
+            // Success transfers ownership to USER32. Never fall back to a rectangular blocker.
+            if SetWindowRgn(self.hwnd,Some(all),false)==0 { let _=DeleteObject(all.into());return false; }
+        }
+        self.region = Some(shape);
+        true
+    }
+
+    fn render(&mut self) -> bool {
+        if !self.apply_card_region() { return false; }
         let s = self.s;
         self.g.clear();
         if self.glass.active() {
@@ -822,8 +909,20 @@ impl St {
         }
         let tx = ox + 14.0 + ICON + 11.0;
         let tr = ox + BW - 14.0;
-        self.text(&b.app, &self.f.app, rect(tx, top + 9.0, tr - 52.0, top + 25.0), color(1.0, 1.0, 1.0, 0.6));
-        self.text("сейчас", &self.f.time, rect(tr - 52.0, top + 9.0, tr, top + 25.0), color(1.0, 1.0, 1.0, 0.5));
+        let cx = card.right - gesture::CLOSE_FROM_RIGHT;
+        let cy = card.top + gesture::CLOSE_FROM_TOP;
+        let time_right = cx - 17.0;
+        unsafe {
+            let hot = self.mouse.and_then(|(x, y)| self.hit_part(x, y)) == Some((b.id, Part::Close));
+            let ink = self.set_brush(color(0.10, 0.10, 0.12, if hot { 0.88 } else { 0.68 }));
+            d.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { x: cx, y: cy }, radiusX: 9.0, radiusY: 9.0 }, ink);
+            let ink = self.set_brush(color(1.0, 1.0, 1.0, 0.96));
+            let pt = |x, y| Vector2 { x: cx + x, y: cy + y };
+            d.DrawLine(pt(-3.0, -3.0), pt(3.0, 3.0), ink, 1.65, None);
+            d.DrawLine(pt(-3.0, 3.0), pt(3.0, -3.0), ink, 1.65, None);
+        }
+        self.text(&b.app, &self.f.app, rect(tx, top + 9.0, time_right - 52.0, top + 25.0), color(1.0, 1.0, 1.0, 0.6));
+        self.text("сейчас", &self.f.time, rect(time_right - 52.0, top + 9.0, time_right, top + 25.0), color(1.0, 1.0, 1.0, 0.5));
         let (title_top, body_top) = (top + 25.0, top + 44.0);
         self.text(&b.title, &self.f.title, rect(tx, title_top, tr, title_top + 19.0), color(1.0, 1.0, 1.0, 0.96));
         if !b.body.is_empty() {
@@ -865,6 +964,10 @@ fn register_window_class(hinst: HINSTANCE, class: PCWSTR, wndproc: WNDPROC) -> R
 }
 
 fn create_window() -> Result<St> {
+    create_styled_window(glass_style("notify"))
+}
+
+fn create_styled_window(style: GlassStyle) -> Result<St> {
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
         if !register_class(hinst) {
@@ -880,10 +983,13 @@ fn create_window() -> Result<St> {
         let hwnd = CreateWindowExW(ex, CLASS, w!("Уведомления AquaShell"), WS_POPUP, wx, wy, ww, wh, None, None, Some(hinst), None)?;
         let pref = DWMWCP_DONOTROUND;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as *const _, std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32);
-        match St::new(hwnd, ww, wh, s) {
-            Ok(st) => {
+        match St::new(hwnd, ww, wh, s, style) {
+            Ok(mut st) => {
                 // пустой прозрачный кадр до показа, чтобы не мелькнул мусор
-                st.render();
+                if !st.render() {
+                    let _ = DestroyWindow(hwnd);
+                    return Err(windows::core::Error::from(E_FAIL));
+                }
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 Ok(st)
@@ -1124,14 +1230,19 @@ fn open_app(aumid: &str, app: &str) {
     launch_async(aumid.to_string(), None);
 }
 
+fn with_banner<T>(hwnd: HWND, f: impl FnOnce(&mut St) -> T) -> Option<T> {
+    STATE.with(|c| c.try_borrow_mut().ok()?.as_mut().filter(|st| st.hwnd == hwnd).map(f))
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_NCHITTEST => {
             // мимо баннеров окно прозрачно для мыши
             let mut pt = POINT { x: lp.0 as i16 as i32, y: (lp.0 >> 16) as i16 as i32 };
-            let _ = ScreenToClient(hwnd, &mut pt);
-            let over = STATE.with(|c| c.try_borrow().ok().map(|g| g.as_ref().map(|st| st.hit(pt.x, pt.y).is_some()).unwrap_or(false)).unwrap_or(true));
+            let mapped = ScreenToClient(hwnd, &mut pt).as_bool();
+            let over = mapped && STATE.with(|c| c.try_borrow().ok().is_some_and(|g|
+                g.as_ref().is_some_and(|st| st.hwnd == hwnd && st.hit(pt.x, pt.y).is_some())));
             return LRESULT((if over { HTCLIENT as i32 } else { HTTRANSPARENT }) as isize);
         }
         WM_MOUSEMOVE => {
@@ -1139,6 +1250,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             STATE.with(|c| {
                 if let Ok(mut g) = c.try_borrow_mut() {
                     if let Some(st) = g.as_mut() {
+                        st.move_press(Input::Mouse, x, y);
                         st.mouse = Some((x, y));
                         st.need_frame = true;
                         if !st.tracking {
@@ -1171,28 +1283,64 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return LRESULT(1);
             }
         }
-        WM_LBUTTONUP | WM_RBUTTONUP => {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let (x, y) = client_point(hwnd, lp);
-            let mut target: Option<(String, String)> = None;
-            STATE.with(|c| {
-                if let Ok(mut g) = c.try_borrow_mut() {
-                    if let Some(st) = g.as_mut() {
-                        if let Some(i) = st.hit(x, y) {
-                            let b = &mut st.banners[i];
-                            b.leaving = true;
-                            b.slide.set(0.0);
-                            st.need_frame = true;
-                            if msg == WM_LBUTTONUP {
-                                target = Some((b.aumid.clone(), b.app.clone()));
-                            }
-                        }
-                    }
+            if with_banner(hwnd, |st| st.begin_press(Input::Mouse, x, y)) == Some(true) {
+                // Capture/release can synchronously re-enter the wndproc: no RefCell borrow here.
+                SetCapture(hwnd);
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = client_point(hwnd, lp);
+            let target = with_banner(hwnd, |st| st.finish_press(Input::Mouse, x, y)).flatten();
+            if GetCapture() == hwnd { let _ = ReleaseCapture(); }
+            if let Some((aumid, app)) = target { open_app(&aumid, &app); }
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            with_banner(hwnd, |st| st.cancel_press(if msg == WM_CANCELMODE { None } else { Some(Input::Mouse) }));
+            if msg == WM_CANCELMODE && GetCapture() == hwnd { let _ = ReleaseCapture(); }
+            return LRESULT(0);
+        }
+        WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
+            let id = (wp.0 & 0xffff) as u16;
+            let source = Input::Touch(id);
+            let flags = (wp.0 >> 16) as u32;
+            let tracked = with_banner(hwnd, |st| st.press.is_some_and(|p| p.input == source)).unwrap_or(false);
+            if !tracked {
+                let mut kind = POINTER_INPUT_TYPE::default();
+                if GetPointerType(id as u32, &mut kind).is_err() || kind != PT_TOUCH { return DefWindowProcW(hwnd, msg, wp, lp); }
+                // Handle the whole touch stream; do not promote another finger to a click.
+                if msg != WM_POINTERDOWN || flags & POINTER_MESSAGE_FLAG_PRIMARY == 0 { return LRESULT(0); }
+            }
+            let mut pt = POINT { x: lp.0 as i16 as i32, y: (lp.0 >> 16) as i16 as i32 };
+            if msg == WM_POINTERCAPTURECHANGED || flags & POINTER_MESSAGE_FLAG_CANCELED != 0
+                || !ScreenToClient(hwnd, &mut pt).as_bool() {
+                with_banner(hwnd, |st| st.cancel_press(Some(source)));
+                return LRESULT(0);
+            }
+            match msg {
+                WM_POINTERDOWN => { with_banner(hwnd, |st| st.begin_press(source, pt.x, pt.y)); }
+                WM_POINTERUPDATE => { with_banner(hwnd, |st| st.move_press(source, pt.x, pt.y)); }
+                WM_POINTERUP => {
+                    let target = with_banner(hwnd, |st| st.finish_press(source, pt.x, pt.y)).flatten();
+                    if let Some((aumid, app)) = target { open_app(&aumid, &app); }
+                }
+                _ => {}
+            }
+            return LRESULT(0);
+        }
+        WM_RBUTTONUP => {
+            let (x, y) = client_point(hwnd, lp);
+            with_banner(hwnd, |st| {
+                if let Some(i) = st.hit(x, y) {
+                    let b = &mut st.banners[i];
+                    b.leaving = true;
+                    b.slide.set(0.0);
+                    st.need_frame = true;
                 }
             });
-            if let Some((aumid, app)) = target {
-                open_app(&aumid, &app);
-            }
-            wake_main();
             return LRESULT(0);
         }
         WM_ERASEBKGND => return LRESULT(1),
@@ -1923,4 +2071,78 @@ unsafe extern "system" fn dialog_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     LRESULT(0)
+}
+
+#[cfg(test)]
+mod banner_window_smoke {
+    use super::*;
+    // Run explicitly on an interactive Windows desktop. No WinRT listener/registry
+    // writes, source apps, screen/wallpaper capture, or global input injection.
+    #[test]
+    #[ignore = "requires an interactive Windows desktop with D3D/DirectComposition"]
+    fn dismiss_synthetic_banners_through_the_real_wndproc() {
+        let _com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let mut st = create_styled_window(GlassStyle::Plain).expect("popup window");
+        let (hwnd, scale) = (st.hwnd, st.s);
+        for id in 1..=4 {
+            st.banners.push(Banner {
+                id, app: "Тест".into(), title: "Тестовое уведомление".into(),
+                body: "Проверка закрытия баннера".into(), aumid: String::new(),
+                icon: None, remaining: HOLD_S, leaving: false, slide: slide_spring(1.0),
+                y: Spring::apple(slot_y((id - 1) as usize), 0.42, 0.86),
+                hov: Spring::unit(0.0, 0.25, 0.9),
+            });
+        }
+        st.next_id = 4;
+        assert!(st.render());
+        STATE.with(|c| *c.borrow_mut() = Some(st));
+        struct Cleanup;
+        impl Drop for Cleanup { fn drop(&mut self) { kill_window(); } }
+        let _cleanup = Cleanup;
+        let send = |msg: u32, x: f32, y: f32| unsafe {
+            let lp = ((x * scale).round() as i16 as u16 as u32)
+                | (((y * scale).round() as i16 as u16 as u32) << 16);
+            SendMessageW(hwnd, msg, Some(WPARAM(0)), Some(LPARAM(lp as isize)))
+        };
+        let snapshot = || with_banner(hwnd, |st| st.banners.iter()
+            .map(|b| (b.leaving,b.slide.target)).collect::<Vec<_>>()).unwrap();
+        let screen = |x:f32,y:f32| { let mut p=POINT{x:(x*scale).round() as i32,y:(y*scale).round() as i32};
+            assert!(unsafe{ClientToScreen(hwnd,&mut p)}.as_bool()); p };
+        let check = |x:f32,y:f32,inside:bool| unsafe{
+            let p = screen(x,y);
+            let pack = p.x as u16 as usize | ((p.y as u16 as usize)<<16);
+            let hit=SendMessageW(hwnd,WM_NCHITTEST,None,Some(LPARAM(pack as isize))).0;
+            assert_eq!(hit,if inside { HTCLIENT as isize }else{ HTTRANSPARENT as isize });
+            let r=CreateRectRgn(0,0,0,0); assert!(!r.is_invalid()); assert_ne!(GetWindowRgn(hwnd,r),RGN_ERROR);
+            let in_region=PtInRegion(r,(x*scale).round() as i32,(y*scale).round() as i32).as_bool();
+            let _=DeleteObject(r.into()); assert_eq!(in_region,inside);
+            if !inside { assert_ne!(WindowFromPoint(p),hwnd,"system routing must skip empty space"); }
+        };
+        check(M+80.,slot_y(0)+BH/2.,true);
+        check(M+BW-gesture::CLOSE_FROM_RIGHT,slot_y(0)+gesture::CLOSE_FROM_TOP,true);
+        check(M+40.,slot_y(0)+BH+GAP/2.,false); check(1.,slot_y(0)+BH/2.,false);
+        check(M+1.,slot_y(0)+1.,false);
+        send(WM_LBUTTONDOWN,1.,slot_y(0)+BH/2.);
+        assert_ne!(unsafe{GetCapture()},hwnd);
+        // An entire now-empty slot and the old position of an entering card are transparent.
+        with_banner(hwnd,|s|{s.banners[3].slide.snap(0.);s.banners[2].slide.snap(0.55);assert!(s.render())});
+        check(M+80.,slot_y(3)+BH/2.,false); check(M+20.,slot_y(2)+BH/2.,false);check(M+250.,slot_y(2)+BH/2.,true);
+        with_banner(hwnd,|s|{s.banners[3].slide.snap(1.);s.banners[2].slide.snap(1.);assert!(s.render())});
+        let top = slot_y(0);
+        send(WM_LBUTTONDOWN, M + BW - gesture::CLOSE_FROM_RIGHT, top + gesture::CLOSE_FROM_TOP);
+        send(WM_LBUTTONUP, M + BW - gesture::CLOSE_FROM_RIGHT, top + gesture::CLOSE_FROM_TOP);
+        assert_eq!(snapshot(), [(true,0.),(false,1.),(false,1.),(false,1.)]);
+        let body = slot_y(1) + BH / 2.;
+        send(WM_LBUTTONDOWN,M+80.,body); send(WM_MOUSEMOVE,M+160.,body);
+        assert!(snapshot()[1].1 < 0.9);
+        send(WM_LBUTTONUP,M+160.,body);
+        assert_eq!(snapshot(), [(true,0.),(true,0.),(false,1.),(false,1.)]);
+        let body = slot_y(2) + BH / 2.;
+        send(WM_LBUTTONDOWN,M+80.,body); send(WM_MOUSEMOVE,M+98.,body); send(WM_LBUTTONUP,M+98.,body);
+        assert_eq!(snapshot()[2],(false,1.));
+        let body = slot_y(3) + BH / 2.;
+        send(WM_LBUTTONDOWN,M+80.,body); send(WM_MOUSEMOVE,M+98.,body); send(WM_CANCELMODE,0.,0.);
+        send(WM_LBUTTONUP,M+180.,body);
+        assert_eq!(snapshot(), [(true,0.),(true,0.),(false,1.),(false,1.)]);
+    }
 }

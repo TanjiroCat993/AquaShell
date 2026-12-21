@@ -161,6 +161,7 @@ struct Entry {
     text: String,
     hint: String,
     id: u32,
+    pos: u32, // original position, before separators/owner-drawn items are filtered
     sub: Option<isize>,
     disabled: bool,
     checked: bool,
@@ -195,11 +196,8 @@ enum Cmd {
 enum Action {
     None,
     Do(Cmd),
-    /// WM_COMMAND окну программы
-    Command(u32),
-    /// подменю Win32: (HMENU, заголовок)
-    Sub(isize, String),
-    Back,
+    Native(NativeItem),
+    Page(Arc<MB>),
     /// открыть пункт меню программы (из «ещё»)
     Top(usize),
     Discovered(discovery::Owner, discovery::Item, Option<discovery::Item>),
@@ -216,12 +214,41 @@ struct Open {
     /// меню (menu.rs) или панель ccenter
     ccenter: bool,
     actions: Vec<Action>,
-    /// подменю Win32: стек (HMENU, заголовок) для «Назад»
-    stack: Vec<(isize, u32, String)>,
+    branches: Vec<Vec<Action>>,
+    target: (isize, u32),
     x: i32,
     y: i32,
     scale: f32,
     owner: HWND,
+}
+
+const LEVEL_STRIDE: usize = 1 << 16;
+impl Open {
+    fn action(&self, id:usize) -> Option<&Action> {
+        let depth = id / LEVEL_STRIDE;
+        let slot = (id % LEVEL_STRIDE).checked_sub(1)?;
+        (if depth == 0 { &self.actions } else { self.branches.get(depth - 1)? }).get(slot)
+    }
+}
+
+/// Called after the popup has released all RefCell borrows. No command execution here.
+pub(super) fn cascade_rows(owner:HWND, id:u32) -> Option<(Vec<MenuItem>,menu::Opts)> {
+    with_bars(|all| {
+        let open = all.open.as_ref()?;
+        let a = &all.bars.get(open.bar)?.app;
+        let depth = id as usize / LEVEL_STRIDE;
+        if open.ccenter || open.owner != owner || open.target != (a.fg,a.pid) || depth >= 20 {return None}
+        let mut m = all.children(open.bar, open.action(id as usize)?)?;
+        let b = &all.bars[open.bar];
+        let rows = ((b.mon.bottom - b.mon.top) as f32 / (34.0 * open.scale) - 2.).floor().max(4.) as usize;
+        m.limit(rows);
+        let width = menu_width(&m.items,&m.extras);
+        for row in &mut m.items { if !row.separator { row.id += ((depth+1)*LEVEL_STRIDE) as u32; } }
+        let open = all.open.as_mut()?;
+        open.branches.truncate(depth);
+        open.branches.push(m.actions);
+        Some((m.items,menu::Opts{extras:m.extras,align_left:true,width:Some(width)}))
+    }).flatten()
 }
 
 /// Программа, чьё имя и меню показывает полоса одного монитора.
@@ -422,7 +449,7 @@ fn run_deferred_inner() {
                         let _ = SetWindowPos(h, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
                     }
                     Deferred::RaiseIslands => raise_islands(),
-                    Deferred::Menu { owner, x, y, items, scale, opts } => menu::show_ex(owner, x, y, items, scale, opts),
+                    Deferred::Menu { owner, x, y, items, scale, opts } => menu::show_bar(owner, x, y, items, scale, opts),
                     Deferred::CCenter(k, x, y) => crate::ccenter::open(k, x, y),
                     Deferred::ClosePopup { ccenter: true } => crate::ccenter::dismiss(),
                     Deferred::ClosePopup { ccenter: false } => menu::dismiss(),
@@ -736,7 +763,7 @@ fn read_menu(hm: HMENU) -> Vec<Entry> {
                 continue;
             }
             if mii.fType.0 & MFT_SEPARATOR.0 != 0 {
-                out.push(Entry { text: String::new(), hint: String::new(), id: 0, sub: None, disabled: false, checked: false, sep: true });
+                out.push(Entry { text: String::new(), hint: String::new(), id: 0, pos: i as u32, sub: None, disabled: false, checked: false, sep: true });
                 continue;
             }
             if mii.fType.0 & MFT_BITMAP.0 != 0 {
@@ -753,6 +780,7 @@ fn read_menu(hm: HMENU) -> Vec<Entry> {
                 text,
                 hint,
                 id: mii.wID,
+                pos: i as u32,
                 sub,
                 disabled: mii.fState.0 & MFS_DISABLED.0 != 0,
                 checked: mii.fState.0 & MFS_CHECKED.0 != 0,
@@ -761,6 +789,77 @@ fn read_menu(hm: HMENU) -> Vec<Entry> {
         }
     }
     tidy(out)
+}
+
+/// A live target, not a match by the displayed (possibly translated or duplicated) title.
+/// Every ancestor is checked against the owning window's current menu before use.
+#[derive(Clone, Debug)]
+struct NativeItem {
+    hwnd: isize,
+    pid: u32,
+    root: isize,
+    parents: Vec<(u32, isize)>,
+    entry: Entry,
+}
+
+impl NativeItem {
+    fn parent(&self) -> Option<HMENU> {
+        unsafe {
+            let hwnd = HWND(self.hwnd as _);
+            let mut menu = GetMenu(hwnd);
+            if self.pid == 0 || pid_of(hwnd) != self.pid || menu.0 as isize != self.root { return None; }
+            for &(pos, next) in &self.parents {
+                let s = GetSubMenu(menu, pos as i32);
+                if s.0.is_null() || s.0 as isize != next { return None; }
+                let state = GetMenuState(menu, pos, MF_BYPOSITION);
+                if state == u32::MAX || state & (MF_DISABLED.0 | MF_GRAYED.0) != 0 { return None; }
+                menu = s;
+            }
+            Some(menu)
+        }
+    }
+
+    fn current(&self) -> Option<(HMENU, Entry)> {
+        let hm = self.parent()?;
+        let e = read_menu(hm).into_iter().find(|e| e.pos == self.entry.pos)?;
+        (!e.disabled && !e.sep && e.sub == self.entry.sub && e.id == self.entry.id && e.text == self.entry.text)
+            .then_some((hm, e))
+    }
+
+    fn children(&self) -> Option<MB> {
+        let (_, e) = self.current()?;
+        let sub = e.sub?;
+        if self.parents.len() >= 16 { return None; }
+        let hwnd = HWND(self.hwnd as _);
+        init_menu_popup(hwnd, self.parents.is_empty().then_some(HMENU(self.root as _)), HMENU(sub as _), e.pos);
+        self.current()?; // app may rebuild or disable this popup during WM_INITMENUPOPUP
+        let mut m = MB::default();
+        for kid in read_menu(HMENU(sub as _)) {
+            if kid.sep { m.sep(); continue; }
+            let mut parents = self.parents.clone();
+            parents.push((e.pos, sub));
+            let action = Action::Native(Self { parents, entry: kid.clone(), ..self.clone() });
+            m.add(&kid.text, action, kid.checked, false, kid.disabled, &kid.hint, kid.sub.is_some());
+        }
+        // An empty lazy menu stays a branch. Never invoke its parent as a command.
+        if m.items.is_empty() { m.add("Нет доступных команд", Action::None, false, false, true, "", false); }
+        Some(m)
+    }
+
+    fn invoke(&self) {
+        let Some((parent, e)) = self.current() else { return };
+        if e.sub.is_some() { return; }
+        unsafe {
+            let hwnd = HWND(self.hwnd as _);
+            let mut info = MENUINFO { cbSize: std::mem::size_of::<MENUINFO>() as u32, fMask: MIM_STYLE, ..Default::default() };
+            if GetMenuInfo(parent, &mut info).is_err() { return; }
+            if info.dwStyle.contains(MNS_NOTIFYBYPOS) {
+                let _ = PostMessageW(Some(hwnd), WM_MENUCOMMAND, WPARAM(e.pos as usize), LPARAM(parent.0 as isize));
+            } else if e.id <= u16::MAX as u32 {
+                let _ = PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(e.id as usize), LPARAM(0));
+            }
+        }
+    }
 }
 
 /// Дать программе обновить пункты (серые/галочки), как перед показом её собственного меню. Не ждём дольше 150 мс.
@@ -1386,11 +1485,15 @@ fn uia_loop(rx: Receiver<UReq>, results: Arc<Mutex<Answers>>, notify: isize, ena
 
 // ---------------------------------------------------------------- построитель наших меню
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct MB {
     items: Vec<MenuItem>,
     extras: Vec<menu::Extra>,
     actions: Vec<Action>,
+}
+
+impl std::fmt::Debug for MB {
+    fn fmt(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { write!(f, "Menu({} rows)", self.items.len()) }
 }
 
 impl MB {
@@ -1411,13 +1514,13 @@ impl MB {
         self.extras.push(menu::Extra::default());
         self.actions.push(Action::None);
     }
-    /// не длиннее экрана: лишнее обрезаем серым «…»
+    /// Keep tall menus usable, including commands beyond the first monitor-height page.
     fn limit(&mut self, rows: usize) {
         if self.items.len() > rows && rows > 2 {
-            self.items.truncate(rows - 1);
-            self.extras.truncate(rows - 1);
-            self.actions.truncate(rows - 1);
-            self.add("…", Action::None, false, false, true, "", false);
+            let n = rows - 1;
+            let mut rest = MB { items: self.items.split_off(n), extras: self.extras.split_off(n), actions: self.actions.split_off(n) };
+            for (i, row) in rest.items.iter_mut().enumerate() { if !row.separator { row.id = i as u32 + 1; } }
+            self.add("Ещё…", Action::Page(Arc::new(rest)), false, false, false, "", true);
         }
     }
 }
@@ -2083,7 +2186,7 @@ impl Bars {
         Some((wr.left + sl.l.round() as i32, wr.top + b.g.h as i32 + (3.0 * b.dpi).round() as i32, b.dpi, b.hwnd))
     }
 
-    fn show_mb(&mut self, bar: usize, kind: Kind, mut mb: MB, stack: Vec<(isize, u32, String)>, at: Option<(i32, i32, f32, HWND)>) {
+    fn show_mb(&mut self, bar: usize, kind: Kind, mut mb: MB, at: Option<(i32, i32, f32, HWND)>) {
         let Some((x, y, scale, owner)) = at.or_else(|| self.menu_pos(bar, kind)) else { return };
         if mb.items.is_empty() {
             return;
@@ -2094,7 +2197,7 @@ impl Bars {
         let width = menu_width(&mb.items, &mb.extras);
         let opts = menu::Opts { extras: mb.extras, align_left: true, width: Some(width) };
         defer(Deferred::Menu { owner, x, y, items: mb.items, scale, opts });
-        self.open = Some(Open { kind, bar, ccenter: false, actions: mb.actions, stack, x, y, scale, owner });
+        self.open = Some(Open { kind, bar, ccenter: false, actions: mb.actions, branches: Vec::new(), target: (self.bars[bar].app.fg, self.bars[bar].app.pid), x, y, scale, owner });
         unsafe {
             SetTimer(Some(self.bars[0].hwnd), T_TRACK, 30, None);
         }
@@ -2228,52 +2331,50 @@ impl Bars {
         m
     }
 
-    /// Пункты подменю Win32 в наше меню.
-    fn win32_mb(&self, hm: isize, back: Option<&str>) -> MB {
-        let mut m = MB::default();
-        if let Some(t) = back {
-            m.item(&format!("‹ {t}"), Action::Back);
-            m.sep();
-        }
-        for e in read_menu(HMENU(hm as *mut _)) {
-            if e.sep {
-                m.sep();
-                continue;
+    fn top_action(&self, bar: usize, i: usize) -> Option<(Action, bool, bool, String)> {
+        let a = &self.bars.get(bar)?.app;
+        match a.source {
+            Source::Win32(root) => {
+                let e = a.win32.get(i)?.clone();
+                let action = Action::Native(NativeItem { hwnd: a.fg, pid: a.pid, root, parents: vec![], entry: e.clone() });
+                Some((action, e.sub.is_some(), e.disabled, e.hint))
             }
-            let (act, sub) = match e.sub {
-                Some(s) => (Action::Sub(s, e.text.clone()), true),
-                None => (Action::Command(e.id), false),
-            };
-            m.add(&e.text, if e.disabled { Action::None } else { act }, e.checked, false, e.disabled, &e.hint, sub);
+            Source::Uia => {
+                let g = a.discovered.get(i)?;
+                if g.children.is_empty() {
+                    let owner = discovery::Owner { hwnd: a.fg, pid: a.pid, path: a.path.clone() };
+                    Some((Action::Discovered(owner, g.item.clone(), None), false, !g.item.can_activate, g.item.hint()))
+                } else { Some((Action::Top(i), true, false, g.item.hint())) }
+            }
+            _ => Some((Action::Top(i), true, false, String::new())),
         }
-        m
     }
 
-    fn open_win32_top(&mut self, bar: usize, kind: Kind, i: usize, at: Option<(i32, i32, f32, HWND)>) {
-        let Source::Win32(hm) = self.bars[bar].app.source else { return };
-        let Some(e) = self.bars[bar].app.win32.get(i).cloned() else { return };
-        let Some(app) = self.fg_hwnd(bar) else { return };
-        let top = HMENU(hm as *mut _);
-        if !unsafe { IsMenu(top).as_bool() } {
-            // меню программы сменилось: перечитаем
-            self.invalidate(bar);
-            self.on_foreground();
-            return;
-        }
-        match e.sub {
-            Some(sub) => {
-                let pos = read_menu_pos(top, &e.text).unwrap_or(i as u32);
-                init_menu_popup(app, Some(top), HMENU(sub as *mut _), pos);
-                let mb = self.win32_mb(sub, None);
-                self.show_mb(bar, kind, mb, vec![(sub, pos, e.text.clone())], at);
-            }
-            None => {
-                if !e.disabled {
-                    unsafe {
-                        let _ = PostMessageW(Some(app), WM_COMMAND, WPARAM(e.id as usize & 0xFFFF), LPARAM(0));
+    /// Build just the level the user opened. UIA never expands a source app on hover.
+    fn children(&self, bar: usize, action: &Action) -> Option<MB> {
+        match action {
+            Action::Native(row) => row.children(),
+            Action::Page(rest) => Some((**rest).clone()),
+            Action::Top(i) => {
+                let a = &self.bars.get(bar)?.app;
+                if a.source == Source::Uia {
+                    if !self.sh.discover { return None; }
+                    let g = a.discovered.get(*i)?;
+                    if g.children.is_empty() { return None; }
+                    let owner = discovery::Owner { hwnd: a.fg, pid: a.pid, path: a.path.clone() };
+                    let mut m = MB::default();
+                    for leaf in &g.children {
+                        m.add(&leaf.label, Action::Discovered(owner.clone(),g.item.clone(),Some(leaf.clone())),false,false,!leaf.can_activate,&leaf.hint(),false);
                     }
+                    m.sep();
+                    m.add("Открыть меню в приложении",Action::Discovered(owner,g.item.clone(),None),false,false,!g.item.can_activate,&g.item.hint(),false);
+                    Some(m)
+                } else {
+                    let t = a.tops.get(*i)?;
+                    Some(if t == "Окно" {self.window_menu(bar)} else {self.actions_menu(bar,t)})
                 }
             }
+            _ => None,
         }
     }
 
@@ -2297,29 +2398,29 @@ impl Bars {
         match kind {
             Kind::Logo => {
                 let mb = self.logo_menu();
-                self.show_mb(bar, kind, mb, Vec::new(), None);
+                self.show_mb(bar, kind, mb, None);
             }
             Kind::App => {
                 let mb = self.app_menu(bar);
-                self.show_mb(bar, kind, mb, Vec::new(), None);
+                self.show_mb(bar, kind, mb, None);
             }
             Kind::Tray => {
                 let mb = self.tray_menu();
-                self.show_mb(bar, kind, mb, Vec::new(), None);
+                self.show_mb(bar, kind, mb, None);
             }
             Kind::Lang => {
                 let mb = self.lang_menu();
-                self.show_mb(bar, kind, mb, Vec::new(), None);
+                self.show_mb(bar, kind, mb, None);
             }
             Kind::More => {
                 let shown = self.bars[bar].slots.iter().filter(|s| matches!(s.kind, Kind::Menu(_))).count();
                 let mut mb = MB::default();
                 for (i, t) in self.bars[bar].app.tops.iter().enumerate().skip(shown) {
-                    let hint=self.bars[bar].app.discovered.get(i).map(|g|g.item.hint()).unwrap_or_default();
-                    let disabled=self.bars[bar].app.discovered.get(i).is_some_and(|g|!g.item.can_activate && g.children.is_empty());
-                    mb.add(t, Action::Top(i), false, false, disabled, &hint, true);
+                    if let Some((act, branch, disabled, hint)) = self.top_action(bar, i) {
+                        mb.add(t, act, false, false, disabled, &hint, branch);
+                    }
                 }
-                self.show_mb(bar, kind, mb, Vec::new(), None);
+                self.show_mb(bar, kind, mb, None);
             }
             Kind::Menu(i) => self.open_top(bar, kind, i, None),
             Kind::Volume | Kind::Control | Kind::Clock => {
@@ -2335,7 +2436,7 @@ impl Bars {
                     let _ = GetWindowRect(b.hwnd, &mut wr);
                 }
                 defer(Deferred::CCenter(ck, wr.left + sl.r.round() as i32, wr.top + b.g.h as i32));
-                self.open = Some(Open { kind, bar, ccenter: true, actions: Vec::new(), stack: Vec::new(), x: 0, y: 0, scale: 1.0, owner: b.hwnd });
+                self.open = Some(Open { kind, bar, ccenter: true, actions: Vec::new(), branches: Vec::new(), target: (b.app.fg,b.app.pid), x: 0, y: 0, scale: 1.0, owner: b.hwnd });
                 unsafe {
                     SetTimer(Some(self.bars[0].hwnd), T_TRACK, 30, None);
                 }
@@ -2345,31 +2446,16 @@ impl Bars {
     }
 
     fn open_top(&mut self, bar: usize, kind: Kind, i: usize, at: Option<(i32, i32, f32, HWND)>) {
-        match self.bars[bar].app.source {
-            Source::Win32(_) => self.open_win32_top(bar, kind, i, at),
-            Source::Uia => {
-                if !self.sh.discover {return}
-                let app=&self.bars[bar].app;
-                let Some(group)=app.discovered.get(i).cloned() else{return};
-                let owner=discovery::Owner{hwnd:app.fg,pid:app.pid,path:app.path.clone()};
-                if group.children.is_empty() {
-                    if !group.item.can_activate{return}
-                    if let Some(u)=&self.uia {let _=u.tx.send(UReq::Invoke{owner,group:group.item,leaf:None});}
-                    self.bars[bar].hl_p.set(1.0); self.bars[bar].pressed=None; self.bars[bar].need_frame=true;
-                } else {
-                    let mut mb=MB::default();
-                    for leaf in group.children {
-                        mb.add(&leaf.label,Action::Discovered(owner.clone(),group.item.clone(),Some(leaf.clone())),false,false,!leaf.can_activate,&leaf.hint(),false);
-                    }
-                    mb.sep();
-                    mb.add("Открыть меню в приложении",Action::Discovered(owner,group.item.clone(),None),false,false,!group.item.can_activate,&group.item.hint(),true);
-                    self.show_mb(bar,kind,mb,Vec::new(),at);
-                }
-            }
-            _ => {
-                let title = self.bars[bar].app.tops.get(i).cloned().unwrap_or_default();
-                let mb = if title == "Окно" || title.is_empty() { self.window_menu(bar) } else { self.actions_menu(bar, &title) };
-                self.show_mb(bar, kind, mb, Vec::new(), at);
+        let Some((act, branch, disabled, _)) = self.top_action(bar,i) else {return};
+        if disabled {return}
+        if branch {
+            if let Some(mb) = self.children(bar, &act) { self.show_mb(bar, kind, mb, at); }
+        } else {
+            match act {
+                Action::Native(n) => n.invoke(),
+                Action::Discovered(owner,group,None) if self.sh.discover && self.sh.app_menus =>
+                    if let Some(u)=&self.uia { let _=u.tx.send(UReq::Invoke{owner,group,leaf:None}); },
+                _ => {}
             }
         }
     }
@@ -2387,42 +2473,19 @@ impl Bars {
             self.open = Some(open);
             return;
         }
-        let Some(act) = open.actions.get(id - 1).cloned() else {
+        let Some(act) = open.action(id).cloned() else {
             self.close_open();
             return;
         };
+        if !self.bars.get(open.bar).is_some_and(|b| (b.app.fg,b.app.pid)==open.target) {
+            self.close_open(); return;
+        }
         let at = Some((open.x, open.y, open.scale, open.owner));
         let app = self.fg_hwnd(open.bar);
         match act {
             Action::None => {}
-            Action::Command(cmd) => {
-                if let Some(h) = app {
-                    unsafe {
-                        let _ = PostMessageW(Some(h), WM_COMMAND, WPARAM(cmd as usize & 0xFFFF), LPARAM(0));
-                    }
-                }
-            }
-            Action::Sub(hm, title) => {
-                if let Some(h) = app {
-                    let pos = open.stack.last().and_then(|p| read_menu_pos(HMENU(p.0 as *mut _), &title)).unwrap_or(0);
-                    init_menu_popup(h, None, HMENU(hm as *mut _), pos);
-                }
-                let parent = open.stack.last().map(|p| p.2.clone()).unwrap_or_default();
-                let mb = self.win32_mb(hm, Some(&parent));
-                let mut stack = open.stack.clone();
-                stack.push((hm, 0, title));
-                self.show_mb(open.bar, open.kind, mb, stack, at);
-            }
-            Action::Back => {
-                let mut stack = open.stack.clone();
-                stack.pop();
-                if let Some(p) = stack.last().cloned() {
-                    let back = if stack.len() >= 2 { Some(stack[stack.len() - 2].2.clone()) } else { None };
-                    let mb = self.win32_mb(p.0, back.as_deref());
-                    self.show_mb(open.bar, open.kind, mb, stack, at);
-                }
-            }
-            Action::Top(i) => self.open_top(open.bar, open.kind, i, at),
+            Action::Native(n) => n.invoke(),
+            Action::Top(_) | Action::Page(_) => {} // parents are handled by cascade_rows, never dispatched as leaves
             Action::Discovered(owner, group, leaf) => {
                 if self.sh.discover && self.sh.app_menus && app.is_some_and(|h|h.0 as isize==owner.hwnd) {
                     if let Some(u)=&self.uia { let _=u.tx.send(UReq::Invoke{owner,group,leaf}); }
@@ -2516,9 +2579,9 @@ impl Bars {
                         sys::SetSuspendState(0, 0, 0);
                     });
                 }
-                Cmd::AskRestart => self.show_mb(bar, kind, Self::confirm_menu("Перезагрузить компьютер?", "Да, перезагрузить", Cmd::Restart), Vec::new(), at),
-                Cmd::AskShutdown => self.show_mb(bar, kind, Self::confirm_menu("Выключить компьютер?", "Да, выключить", Cmd::Shutdown), Vec::new(), at),
-                Cmd::AskLogoff => self.show_mb(bar, kind, Self::confirm_menu("Завершить сеанс?", "Да, выйти", Cmd::Logoff), Vec::new(), at),
+                Cmd::AskRestart => self.show_mb(bar, kind, Self::confirm_menu("Перезагрузить компьютер?", "Да, перезагрузить", Cmd::Restart), at),
+                Cmd::AskShutdown => self.show_mb(bar, kind, Self::confirm_menu("Выключить компьютер?", "Да, выключить", Cmd::Shutdown), at),
+                Cmd::AskLogoff => self.show_mb(bar, kind, Self::confirm_menu("Завершить сеанс?", "Да, выйти", Cmd::Logoff), at),
                 Cmd::Restart => {
                     crate::log("строка меню: перезагрузка по выбору пользователя");
                     run_hidden("shutdown.exe", &["/r", "/t", "0"]);
@@ -2917,24 +2980,6 @@ impl Bars {
 /// Окна, которые AquaShell может закрыть: без закреплённых (pins.rs).
 fn closable(v: Vec<HWND>) -> Vec<HWND> {
     v.into_iter().filter(|h| !crate::pins::is_pinned(h.0 as isize)).collect()
-}
-
-/// Позиция пункта по тексту (для WM_INITMENUPOPUP).
-fn read_menu_pos(hm: HMENU, text: &str) -> Option<u32> {
-    unsafe {
-        let n = GetMenuItemCount(Some(hm));
-        for i in 0..n.max(0).min(200) {
-            let mut buf = [0u16; 260];
-            let mut mii = MENUITEMINFOW { cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_STRING, dwTypeData: PWSTR(buf.as_mut_ptr()), cch: 259, ..Default::default() };
-            if GetMenuItemInfoW(hm, i as u32, true, &mut mii).is_ok() {
-                let len = (mii.cch as usize).min(259);
-                if split_menu_text(&String::from_utf16_lossy(&buf[..len])).0 == text {
-                    return Some(i as u32);
-                }
-            }
-        }
-    }
-    None
 }
 
 /// Как в macOS: mute, 0 (динамик без волн), 1..33, 34..66, 67..100 процентов (1, 2, 3 волны).
@@ -3533,7 +3578,7 @@ mod tests {
         assert_eq!(split_menu_text("&Файл"), ("Файл".to_string(), String::new()));
         assert_eq!(split_menu_text("&Открыть...\tCtrl+O"), ("Открыть...".to_string(), "Ctrl+O".to_string()));
         assert_eq!(split_menu_text("Tom && Jerry"), ("Tom & Jerry".to_string(), String::new()));
-        let e = |sep: bool| Entry { text: if sep { String::new() } else { "x".into() }, hint: String::new(), id: 1, sub: None, disabled: false, checked: false, sep };
+        let e = |sep: bool| Entry { text: if sep { String::new() } else { "x".into() }, hint: String::new(), id: 1, pos: 0, sub: None, disabled: false, checked: false, sep };
         let t = tidy(vec![e(true), e(false), e(true), e(true), e(false), e(true)]);
         assert_eq!(t.iter().map(|x| x.sep).collect::<Vec<_>>(), vec![false, true, false]);
         assert_eq!(exe_stem("C:\\Program Files\\Blender\\blender.exe"), "Blender");
@@ -3562,8 +3607,75 @@ mod tests {
             assert!(s[1].sep);
             assert!(s[2].disabled && s[2].text == "Сохранить");
             assert!(s[3].checked);
-            assert_eq!(read_menu_pos(top, "Справка"), Some(1));
+            assert_eq!(t[1].pos, 1);
             let _ = DestroyMenu(top);
+        }
+    }
+
+    #[test]
+    fn native_tree_pages_preserve_all_actions() {
+        let mut m = MB::default();
+        for n in 0..31 {m.item(&format!("row {n}"),Action::Top(n));}
+        let mut seen=vec![];
+        loop {
+            m.limit(6);
+            let mut next=None;
+            for (i,(a,it)) in m.actions.iter().zip(&m.items).enumerate() {
+                assert_eq!(it.id as usize, i+1);
+                match a {Action::Top(n)=>seen.push(*n),Action::Page(p)=>next=Some((**p).clone()), other=>panic!("{other:?}")}
+            }
+            if let Some(p)=next {m=p}else{break}
+        }
+        assert_eq!(seen,(0..31).collect::<Vec<_>>());
+    }
+
+    /// Does not hook other windows, move the real cursor or invoke anything in Notepad++.
+    /// Uses an actual HWND/HMENU and the same overflow, WM_MOUSEMOVE, timer and keyboard paths.
+    #[test]
+    #[ignore="interactive Windows desktop required"]
+    fn native_tree_overflow_hover_and_command() {
+        unsafe {
+            let _=CoInitializeEx(None, COINIT_MULTITHREADED);
+            let module:HINSTANCE=GetModuleHandleW(None).unwrap().into();
+            unsafe extern "system" fn fixture_proc(h:HWND,m:u32,w:WPARAM,l:LPARAM)->LRESULT { DefWindowProcW(h,m,w,l) }
+            let class=w!("AquaShellCascadeFixture");
+            let wc=WNDCLASSEXW{cbSize:std::mem::size_of::<WNDCLASSEXW>() as u32,hInstance:module,lpfnWndProc:Some(fixture_proc),lpszClassName:class,..Default::default()};
+            RegisterClassExW(&wc);
+            let app=CreateWindowExW(WS_EX_TOOLWINDOW,class,w!("Menu test"),WS_OVERLAPPEDWINDOW,0,0,200,100,None,None,Some(module),None).unwrap();
+            let top=CreateMenu().unwrap();let enc=CreatePopupMenu().unwrap();let family=CreatePopupMenu().unwrap();
+            AppendMenuW(top,MF_STRING,100,w!("Top")).unwrap(); // visible slot, not included in More
+            AppendMenuW(top,MF_POPUP,enc.0 as usize,w!("Кодировки")).unwrap();
+            AppendMenuW(top,MF_STRING,600,w!("Leaf")).unwrap();
+            AppendMenuW(enc,MF_POPUP,family.0 as usize,w!("Наборы символов")).unwrap();
+            AppendMenuW(enc,MF_STRING,700,w!("UTF-8")).unwrap();
+            AppendMenuW(family,MF_STRING|MF_GRAYED,801,w!("Disabled")).unwrap();
+            AppendMenuW(family,MF_STRING,809,w!("Western")).unwrap();
+            SetMenu(app,Some(top)).unwrap();
+            assert!(register_class(module));
+            let (hm,mon,_,_)=monitors()[0];
+            let mut b=Bar::new(module,hm,mon,1.,1.,800,false).unwrap();
+            let owner=b.hwnd;
+            b.slots=vec![Slot{kind:Kind::Menu(0),l:5.,r:40.},Slot{kind:Kind::More,l:45.,r:72.}];
+            b.app.fg=app.0 as isize;b.app.desktop=false;b.app.pid=GetCurrentProcessId();
+            b.app.source=Source::Win32(top.0 as isize);b.app.win32=read_menu(top);
+            b.app.tops=b.app.win32.iter().map(|e|e.text.clone()).collect();
+            BARS.with(|v|*v.borrow_mut()=Some(Bars{bars:vec![b],sh:Shared::new(),hook:Default::default(),move_hooks:vec![],audio:None,uia:None,open:None,tray_icons:vec![],popup_click:None,taskbar_created:0}));
+            with_bars(|b|b.activate(0,Kind::More));run_deferred();
+            crate::menu::cascade_fixture_input(); // selects Western via a two-level branch
+            let mut msg=MSG::default();
+            assert!(PeekMessageW(&mut msg,Some(app),WM_COMMAND,WM_COMMAND,PM_REMOVE).as_bool());
+            assert_eq!(msg.wParam.0,809);
+            assert!(!PeekMessageW(&mut msg,Some(app),WM_COMMAND,WM_COMMAND,PM_REMOVE).as_bool());
+            let native=NativeItem{hwnd:app.0 as isize,pid:GetCurrentProcessId(),root:top.0 as isize,parents:vec![(1,enc.0 as isize),(0,family.0 as isize)],entry:read_menu(family)[1].clone()};
+            let info=MENUINFO{cbSize:std::mem::size_of::<MENUINFO>() as u32,fMask:MIM_STYLE,dwStyle:MNS_NOTIFYBYPOS,..Default::default()};
+            SetMenuInfo(family,&info).unwrap();
+            native.invoke();
+            assert!(PeekMessageW(&mut msg,Some(app),WM_MENUCOMMAND,WM_MENUCOMMAND,PM_REMOVE).as_bool());
+            assert_eq!((msg.wParam.0,msg.lParam.0),(1,family.0 as isize));
+            EnableMenuItem(family,1,MF_BYPOSITION|MF_GRAYED);native.invoke();
+            assert!(!PeekMessageW(&mut msg,Some(app),WM_MENUCOMMAND,WM_MENUCOMMAND,PM_REMOVE).as_bool());
+            crate::menu::finish_closing();BARS.with(|b| b.borrow_mut().take());
+            let _=DestroyWindow(owner);let _=DestroyWindow(app);
         }
     }
 
