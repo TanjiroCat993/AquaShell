@@ -5,6 +5,8 @@
 //! Перетаскивание: значки переставляются мышью, вынос вверх убирает из дока, файлы из Проводника
 //! бросаются на док через OLE (закрепить, открыть программой, в корзину).
 
+#[path="dock_input.rs"] mod dock_input;
+use dock_input::Frame as DockFrame;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -532,7 +534,7 @@ struct Dock {
     tip: Spring,
     slots: Vec<Slot>,
     panel: (f32, f32, f32, f32),
-    region: (i32, i32, i32, i32),
+    region: Option<DockFrame>,
     fullscreen: bool,
     appbar: bool,
     reserve_watch: ReserveWatch,
@@ -2831,7 +2833,7 @@ impl Dock {
             tip: Spring::unit(0.0, 0.16, 1.0),
             slots: Vec::new(),
             panel: (0.0, 0.0, 0.0, 0.0),
-            region: (0, 0, 0, 0),
+            region: None,
             fullscreen: false,
             appbar: false,
             reserve_watch: ReserveWatch::default(),
@@ -2879,6 +2881,10 @@ impl Dock {
         menu::warm_dock(self.hwnd, self.mon, self.s);
         let preview_anchor = self.mon.bottom - ((sh.margin + WIN_MAG_MAX + 22.0) * self.s).ceil() as i32;
         crate::preview::warm(HMONITOR(self.hmon as *mut _), self.mon, self.s, preview_anchor, sh.visible_mode);
+        // A newly created composition surface has no frame yet: never expose its whole HWND.
+        if self.region.is_none() {
+            let empty=DockFrame::default(); if empty.apply(self.hwnd) { self.region=Some(empty); }
+        }
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             if OLE_INIT.with(|c| c.get()) {
@@ -3384,7 +3390,8 @@ impl Dock {
             }
         }
         let mut slots = Vec::new();
-        let mut min_top = top;
+        let mut hit = DockFrame::default();
+        hit.push(pl,top,pr,bottom,radius);
         // стеклянные капсулы с текстом (подсказка, «Удалить»): рисуются после основного прохода
         let mut pills: Vec<(D2D_RECT_F, Vec<u16>, f32)> = Vec::new();
         unsafe {
@@ -3452,7 +3459,7 @@ impl Dock {
                 }
                 let itop = icon_bottom - sz - lift;
                 let ir = rect(cx - sz / 2.0, itop, cx + sz / 2.0, icon_bottom - lift);
-                min_top = min_top.min(itop);
+                if itop < top+radius || ir.left < pl+radius || ir.right > pr-radius { hit.push(ir.left,ir.top,ir.right,ir.bottom,0.); }
                 let dim = t.here.is_empty() && !t.other.is_empty();
                 let pressed = self.pressed_key.as_deref() == Some(t.key.as_str());
                 let op = a * fade * if dim { 0.42 } else { 1.0 } * if pressed { 0.62 } else { 1.0 };
@@ -3537,7 +3544,7 @@ impl Dock {
                             }
                         }
                     }
-                    min_top = min_top.min(cy - sz / 2.0);
+                    hit.push(cx-sz/2.,cy-sz/2.,cx+sz/2.,cy+sz/2.,0.);
                     if rm > 0.01 {
                         let txt: Vec<u16> = "Удалить".encode_utf16().collect();
                         if let Ok(layout) = self.g.dwrite.CreateTextLayout(&txt, &self.fonts.tip, 300.0 * s, 40.0 * s) {
@@ -3554,6 +3561,8 @@ impl Dock {
             }
             // облачко на месте убранного значка
             if let Some(p) = &self.poof {
+                let extent=p.size*0.9;
+                hit.push(p.x-extent,p.y-extent,p.x+extent,p.y+extent,extent);
                 self.draw_poof(&d, p, fade);
             }
             // подсказка с названием над значком
@@ -3586,6 +3595,7 @@ impl Dock {
             }
             // капсулы: стекло шейдером (или тёмная подложка без стекла), затем текст вторым проходом D2D
             for (tr, txt, tv) in pills {
+                hit.push(tr.left,tr.top,tr.right,tr.bottom,(tr.bottom-tr.top)/2.);
                 if let Some(gl) = self.glass.as_ref() {
                     let p = DockParams {
                         view_size: [self.g.w as f32, h],
@@ -3620,52 +3630,13 @@ impl Dock {
             let _ = self.g.swap.Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
         }
         self.slots = slots;
-        // область кликов: панель и поднявшиеся значки
-        // регион режет и отрисовку: пока видна подсказка, область выше значков тоже наша
-        // Регион должен вмещать плавный спад тени у скруглённых углов.
-        let tip_visible = self.tip.value > 0.01 || self.tip.target > 0.5;
-        let tip_room = if tip_visible { 46.0 * s } else { SHADOW_BLUR * s };
-        let side = if tip_visible { 140.0 * s } else { SHADOW_BLUR * s };
-        let mut rg = ((pl - side).floor().max(0.0) as i32, (min_top - tip_room).floor().max(0.0) as i32, (pr + side).ceil() as i32, self.g.h as i32);
-        let c = self.region;
-        // Регион вмещает весь кадр, сжимается реже его границ и не пересекает курсор при мелких сдвигах.
-        let extra = (8.0 * s).ceil() as i32;
-        let start = |next: i32, old: i32| {
-            if next < old || next > old + 2 * extra { (next - extra).max(0) } else { old }
-        };
-        let end = |next: i32, old: i32| {
-            if next > old || next < old - 2 * extra { (next + extra).min(self.g.w as i32) } else { old }
-        };
-        if c.3 != 0 && self.shown.target > 0.5 {
-            rg.0 = start(rg.0, c.0);
-            rg.1 = start(rg.1, c.1);
-            rg.2 = end(rg.2, c.2);
-        }
+        // Passive input follows painted objects, not shadow blur, tooltip room,
+        // drag canvas or cached bounds. SetCapture already delivers drag input.
         if self.shown.target < 0.5 && hv < 0.02 {
-            // В полноэкранном режиме убираем и область кликов. Иначе полоска принимает файлы из Проводника.
-            rg = if self.fullscreen {
-                (0, 0, 0, 0)
-            } else {
-                (pl.floor().max(0.0) as i32, self.g.h as i32 - 2, pr.ceil() as i32, self.g.h as i32)
-            };
+            hit.0.clear();
+            if !self.fullscreen { hit.push(pl,h-2.,pr,h,0.); }
         }
-        if self.drag.is_some() || self.land.is_some() || self.poof.is_some() {
-            // значок летает по всему окну дока: регион не должен его резать (мышь и так захвачена)
-            rg = (0, 0, self.g.w as i32, self.g.h as i32);
-        }
-        if rg != c {
-            unsafe {
-                let rgn = CreateRectRgn(rg.0, rg.1, rg.2, rg.3);
-                if !rgn.is_invalid() {
-                    // при успехе регион принадлежит окну; при ошибке удаляем сами и попробуем в следующем кадре
-                    if SetWindowRgn(self.hwnd, Some(rgn), false) != 0 {
-                        self.region = rg;
-                    } else {
-                        let _ = DeleteObject(rgn.into());
-                    }
-                }
-            }
-        }
+        if self.region.as_ref()!=Some(&hit) && hit.apply(self.hwnd) { self.region=Some(hit); }
     }
 
     /// Бейдж: красная капсула с белым числом у правого верхнего угла значка (right, top).
@@ -5480,7 +5451,13 @@ mod tests {
             let px = shot(&d, "drag_1_moving.png");
             assert!(alpha_at(&px, w, d.fx.value, d.fy.value - 8.0 * s) > 200, "поднятый значок нарисован под курсором");
             // окно не режет летящий значок
-            assert_eq!(d.region, (0, 0, w as i32, h as i32));
+            unsafe {
+                let rgn=CreateRectRgn(0,0,0,0); assert!(!rgn.is_invalid());
+                assert_ne!(GetWindowRgn(d.hwnd,rgn),RGN_ERROR);
+                assert!(PtInRegion(rgn,d.fx.value as i32,(d.fy.value-8.*s) as i32).as_bool());
+                assert!(!PtInRegion(rgn,0,0).as_bool());
+                let _=DeleteObject(rgn.into());
+            }
             // 3. унесли вверх: зона «Удалить»
             d.drag_move(&sh, c_sl, d.panel.1 - 2.2 * b);
             settle(&mut d, &sh, 60);

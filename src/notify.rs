@@ -75,220 +75,24 @@ const ICON: f32 = 36.0;
 
 // ---------------- баннеры Windows: ShowBanner=0 в реестре ----------------
 
-/// Подключи HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\<AUMID>:
-/// DWORD ShowBanner=0 прячет системный баннер, уведомление остаётся в центре уведомлений
-/// (UserNotificationListener читает именно центр, поэтому слушатель его по-прежнему получает).
-mod banners {
-    use std::collections::{BTreeMap, HashSet};
-    use std::ffi::c_void;
-    use std::sync::Mutex;
-    use windows::core::PCWSTR;
-    use windows::Win32::System::Registry::*;
+#[path = "native_banners.rs"]
+pub(crate) mod native_banners;
 
-    const SETTINGS: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings";
-    static LOCK: Mutex<()> = Mutex::new(());
+static HIDE_PREFERENCE: AtomicBool = AtomicBool::new(false);
+static LISTENER_READY: AtomicBool = AtomicBool::new(false);
+static RENDERER_READY: AtomicBool = AtomicBool::new(false);
 
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    fn backup_path() -> Option<std::path::PathBuf> {
-        let base = std::env::var_os("LOCALAPPDATA")?;
-        Some(std::path::PathBuf::from(base).join("AquaShell").join("banners_backup.txt"))
-    }
-
-    /// Строка файла: имя ключа, табуляция, прежнее значение или «-» (значения не было).
-    fn load_backup() -> BTreeMap<String, Option<u32>> {
-        let mut m = BTreeMap::new();
-        if let Some(t) = backup_path().and_then(|p| std::fs::read_to_string(p).ok()) {
-            for l in t.lines() {
-                if l.starts_with('#') {
-                    continue;
-                }
-                if let Some((k, v)) = l.rsplit_once('\t') {
-                    if !k.is_empty() {
-                        m.insert(k.to_string(), v.trim().parse::<u32>().ok());
-                    }
-                }
-            }
-        }
-        m
-    }
-
-    fn save_backup(m: &BTreeMap<String, Option<u32>>) {
-        let Some(p) = backup_path() else { return };
-        if m.is_empty() {
-            let _ = std::fs::remove_file(&p);
-            return;
-        }
-        if let Some(d) = p.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        let mut t = String::from("# Прежние значения ShowBanner (имя ключа, табуляция, число или минус, если значения не было)\n");
-        for (k, v) in m {
-            t.push_str(&format!("{}\t{}\n", k, v.map(|n| n.to_string()).unwrap_or_else(|| "-".into())));
-        }
-        if let Err(e) = std::fs::write(&p, t) {
-            crate::log(&format!("баннеры Windows: не удалось записать резервную копию: {e}"));
-        }
-    }
-
-    /// Ключи AquaShell (если у него есть AUMID) не трогаем.
-    fn own(name: &str) -> bool {
-        name.to_lowercase().contains("aquashell")
-    }
-
-    unsafe fn open(sub: &str, access: REG_SAM_FLAGS) -> Option<HKEY> {
-        let path = wide(&if sub.is_empty() { SETTINGS.to_string() } else { format!("{}\\{}", SETTINGS, sub) });
-        let mut hk = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(path.as_ptr()), None, access, &mut hk).is_err() {
-            return None;
-        }
-        Some(hk)
-    }
-
-    unsafe fn read(hk: HKEY) -> Option<u32> {
-        let name = wide("ShowBanner");
-        let mut v = 0u32;
-        let mut cb = 4u32;
-        if RegGetValueW(hk, PCWSTR::null(), PCWSTR(name.as_ptr()), RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as *mut c_void), Some(&mut cb)).is_err() {
-            return None;
-        }
-        Some(v)
-    }
-
-    unsafe fn write(hk: HKEY, v: Option<u32>) -> bool {
-        let name = wide("ShowBanner");
-        match v {
-            Some(n) => RegSetValueExW(hk, PCWSTR(name.as_ptr()), None, REG_DWORD, Some(&n.to_le_bytes())).is_ok(),
-            None => {
-                let r = RegDeleteValueW(hk, PCWSTR(name.as_ptr()));
-                r.is_ok() || r == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND
-            }
-        }
-    }
-
-    fn list_keys() -> Vec<String> {
-        let mut out = Vec::new();
-        unsafe {
-            let Some(hk) = open("", KEY_READ) else { return out };
-            let mut i = 0u32;
-            loop {
-                let mut buf = [0u16; 512];
-                let mut n = buf.len() as u32;
-                if RegEnumKeyExW(hk, i, Some(windows::core::PWSTR(buf.as_mut_ptr())), &mut n, None, None, None, None).is_err() {
-                    break;
-                }
-                i += 1;
-                out.push(String::from_utf16_lossy(&buf[..n as usize]));
-            }
-            let _ = RegCloseKey(hk);
-        }
-        out
-    }
-
-    /// Ставит ShowBanner=0 для ключа, запомнив прежнее значение. create: создать ключ, если его нет.
-    fn hide_one(name: &str, create: bool, backup: &mut BTreeMap<String, Option<u32>>) -> bool {
-        if own(name) || backup.contains_key(name) {
-            return false;
-        }
-        unsafe {
-            let (hk, existed) = match open(name, KEY_READ | KEY_SET_VALUE) {
-                Some(h) => (h, true),
-                None if create && !name.contains('\\') && !name.is_empty() => {
-                    let path = wide(&format!("{}\\{}", SETTINGS, name));
-                    let mut h = HKEY::default();
-                    if RegCreateKeyExW(HKEY_CURRENT_USER, PCWSTR(path.as_ptr()), None, PCWSTR::null(), REG_OPTION_NON_VOLATILE, KEY_READ | KEY_SET_VALUE, None, &mut h, None).is_err() {
-                        return false;
-                    }
-                    (h, false)
-                }
-                None => return false,
-            };
-            let prev = if existed { read(hk) } else { None };
-            let mut changed = false;
-            if prev != Some(0) && write(hk, Some(0)) {
-                backup.insert(name.to_string(), prev);
-                changed = true;
-            }
-            let _ = RegCloseKey(hk);
-            changed
-        }
-    }
-
-    /// При старте: все существующие подключи.
-    pub fn hide_all() {
-        let _g = LOCK.lock();
-        let mut backup = load_backup();
-        let mut n = 0;
-        for k in list_keys() {
-            if hide_one(&k, false, &mut backup) {
-                n += 1;
-            }
-        }
-        save_backup(&backup);
-        crate::log(&format!("баннеры Windows: скрыто для {n} приложений (ShowBanner=0)"));
-    }
-
-    /// Приложение, у которого ключа ещё нет (или он без ShowBanner).
-    pub fn hide_new(aumid: &str, known: &mut HashSet<String>) {
-        if aumid.is_empty() || !known.insert(aumid.to_string()) {
-            return;
-        }
-        let _g = LOCK.lock();
-        let mut backup = load_backup();
-        if hide_one(aumid, true, &mut backup) {
-            save_backup(&backup);
-            crate::log(&format!("баннеры Windows: скрыт баннер для {aumid}"));
-        }
-    }
-
-    /// Вернуть прежние значения из резервной копии.
-    pub fn restore() {
-        let _g = LOCK.lock();
-        let backup = load_backup();
-        let mut left = BTreeMap::new();
-        let mut n = 0;
-        for (k, prev) in backup {
-            unsafe {
-                if let Some(hk) = open(&k, KEY_READ | KEY_SET_VALUE) {
-                    if write(hk, prev) {
-                        n += 1;
-                    } else {
-                        left.insert(k, prev);
-                    }
-                    let _ = RegCloseKey(hk);
-                }
-            }
-        }
-        save_backup(&left);
-        crate::log(&format!("баннеры Windows: возвращено прежнее состояние для {n} приложений"));
-    }
+fn setting_hide_toasts() -> bool { crate::setting("hide_windows_toasts").as_deref() != Some("0") }
+fn sync_native() {
+    // All reads occur under the helper writer's mutex so a stale worker can't re-suppress after exit.
+    native_banners::sync(|| native_banners::should_replace(STOP.load(Ordering::Acquire), ENABLED.load(Ordering::Acquire),
+        HIDE_PREFERENCE.load(Ordering::Acquire), LISTENER_READY.load(Ordering::Acquire), RENDERER_READY.load(Ordering::Acquire)));
 }
-
-static HIDE_TOASTS: AtomicBool = AtomicBool::new(false);
-
-fn setting_hide_toasts() -> bool {
-    crate::setting("hide_windows_toasts").as_deref() != Some("0")
+fn listener_ready(value: bool) {
+    if LISTENER_READY.swap(value, Ordering::AcqRel) != value { sync_native(); }
 }
-
-/// Применить или откатить в отдельном потоке (реестр и диск не на главном потоке).
-fn sync_banners(on: bool) {
-    let prev = HIDE_TOASTS.swap(on, Ordering::AcqRel);
-    if prev == on && !on {
-        return;
-    }
-    if prev == on {
-        // повторный вызов при смене других настроек: ключи уже обработаны
-        return;
-    }
-    let _ = std::thread::Builder::new().name("notify-banners".into()).spawn(move || {
-        if on {
-            banners::hide_all();
-        } else {
-            banners::restore();
-        }
-    });
+fn renderer_ready(value: bool) {
+    if RENDERER_READY.swap(value, Ordering::AcqRel) != value { sync_native(); }
 }
 
 // ---------------- слушатель уведомлений (свой поток) ----------------
@@ -371,9 +175,19 @@ fn listen() -> Result<()> {
             std::thread::sleep(Duration::from_millis(500));
             continue;
         }
+        // A revoked listener can yield an empty notification list instead of an error.
+        // Never request consent again in the poll loop or interpret that list as permission.
+        if !matches!(l.GetAccessStatus(), Ok(v) if v == UserNotificationListenerAccessStatus::Allowed) {
+            listener_ready(false);
+            seen.clear();
+            baseline = false;
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        }
         match l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|op| op.join()) {
             Ok(list) => {
                 fails = 0;
+                listener_ready(true); // first successful baseline, not merely access granted
                 let mut now: std::collections::HashSet<u32> = std::collections::HashSet::new();
                 let mut fresh = Vec::new();
                 for n in &list {
@@ -381,9 +195,8 @@ fn listen() -> Result<()> {
                     now.insert(id);
                     if baseline && !seen.contains(&id) {
                         if let Some(inc) = read_notification(&n) {
-                            if HIDE_TOASTS.load(Ordering::Acquire) {
-                                banners::hide_new(&inc.aumid, &mut known_keys);
-                            }
+                            if !native_banners::permits_popup(&inc.aumid) { continue; }
+                            if known_keys.insert(inc.aumid.clone()) { native_banners::new_sender(&inc.aumid); }
                             fresh.push(inc);
                         }
                     }
@@ -398,6 +211,7 @@ fn listen() -> Result<()> {
                 }
             }
             Err(e) => {
+                listener_ready(false); // leave native banners on if the listener is not operating
                 fails += 1;
                 if fails >= 5 {
                     crate::log(&format!("уведомления: опрос слушателя не удаётся, останавливаюсь: {e}"));
@@ -419,6 +233,7 @@ fn spawn_listener() {
     let _ = std::thread::Builder::new().name("notify-listener".into()).spawn(|| unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let r = std::panic::catch_unwind(|| listen());
+        listener_ready(false);
         match r {
             Ok(Ok(())) => {}
             Ok(Err(e)) => crate::log(&format!("уведомления: слушатель недоступен (нет идентичности пакета или доступа), баннеры выключены: {e}")),
@@ -1017,10 +832,21 @@ fn kill_window() {
 
 // ---------------- общий интерфейс модуля ----------------
 
+fn probe_renderer() {
+    // An empty, nonactivating and hit-test-empty window validates D3D/DirectComposition
+    // without posting a toast, showing a card, or reading anyone's notifications.
+    match create_window() {
+        Ok(st) => { let hwnd = st.hwnd; drop(st); unsafe {let _ = DestroyWindow(hwnd);} renderer_ready(true); }
+        Err(_) => renderer_ready(false),
+    }
+}
+
 pub fn start(_hinst: HINSTANCE) {
     MAIN_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
     ENABLED.store(setting_enabled(), Ordering::Release);
-    sync_banners(setting_hide_toasts());
+    HIDE_PREFERENCE.store(setting_hide_toasts(), Ordering::Release);
+    native_banners::start(); // also reconciles the previous build's journal when custom banners are off
+    if ENABLED.load(Ordering::Acquire) { probe_renderer(); }
     spawn_listener();
 }
 
@@ -1037,9 +863,12 @@ pub fn post_banner(title: &str, body: &str) {
 
 pub fn reload_settings() {
     reload_dialog_glass();
-    sync_banners(setting_hide_toasts());
+    HIDE_PREFERENCE.store(setting_hide_toasts(), Ordering::Release);
     let on = setting_enabled();
-    ENABLED.store(on, Ordering::Release);
+    let was = ENABLED.swap(on, Ordering::AcqRel);
+    if !on { listener_ready(false); }
+    if on && !was { probe_renderer(); }
+    sync_native();
     if !on {
         if let Ok(mut q) = QUEUE.lock() {
             q.clear();
@@ -1080,11 +909,13 @@ pub fn frame() {
         if !have && !incoming.is_empty() {
             match create_window() {
                 Ok(st) => STATE.with(|c| {
+                    renderer_ready(true);
                     if let Ok(mut g) = c.try_borrow_mut() {
                         *g = Some(st);
                     }
                 }),
                 Err(e) => {
+                    renderer_ready(false);
                     crate::log(&format!("уведомления: окно баннера не создалось: {e}"));
                     return;
                 }
@@ -1098,7 +929,9 @@ pub fn frame() {
                         st.add(inc);
                     }
                     if st.wants_frames() {
-                        dead = !st.frame() || !st.wants_frames();
+                        let ok = st.frame();
+                        if !ok { renderer_ready(false); }
+                        dead = !ok || !st.wants_frames();
                     } else {
                         dead = true;
                     }
@@ -1110,6 +943,7 @@ pub fn frame() {
         }
     }));
     if r.is_err() {
+        renderer_ready(false);
         crate::log("уведомления: паника в кадре, закрываю баннеры");
         kill_window();
     }
@@ -1117,6 +951,7 @@ pub fn frame() {
 
 pub fn shutdown() {
     STOP.store(true, Ordering::Release);
+    native_banners::stop(); // EOF restores exact baselines before the main process exits
     if let Ok(mut request) = DIALOG_REQUEST.lock() {
         request.take();
     }

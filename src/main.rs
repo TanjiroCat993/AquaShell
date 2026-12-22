@@ -201,6 +201,11 @@ pub fn set_ui_size(v: f32) {
 }
 
 fn main() -> Result<()> {
+    // Before desktop integration, optional hooks, singleton setup or UI creation.
+    if std::env::args().nth(1).as_deref() == Some("--native-banner-guard") {
+        notify::native_banners::guard_main();
+        return Ok(());
+    }
     // хук Claude Code (claudeact.rs): до мьютекса и любых окон, ничего в stdout, всегда код 0
     {
         let mut it = std::env::args().skip(1);
