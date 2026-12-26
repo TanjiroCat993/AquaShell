@@ -226,6 +226,7 @@ enum Id {
     NotchOut,
     NotchLeave,
     NotchClaude,
+    NotchAgents,
     DiscordId,
     DiscordConnect,
     Autostart,
@@ -250,6 +251,7 @@ enum Id {
     DockDots,
     DockRunning,
     DockLock,
+    DockSquareIcons,
     DockPreview,
     DockPreviewSize,
     DockPreviewDelay,
@@ -277,6 +279,11 @@ enum Id {
     UpdateCheck,
     UpdateCheckNow,
     UpdateInstall,
+    IconAppearance,
+    IconScope,
+    IconAccentSource,
+    IconCustomColor,
+    IconApplyScope,
     IconPack0,
     IconPack1,
     IconPack2,
@@ -306,11 +313,11 @@ const N_ID: usize = Id::BannerRestart as usize + 1;
 const ALL: [Id; N_ID] = {
     use Id::*;
     [
-        NotchSize, NotchHover, NotchVolume, NotchVolumeMs, NotchWings, NotchAllScreens, NotchClick, NotchStyle, NotchWidth, NotchCalls, NotchMic, NotchOut, NotchLeave, NotchClaude, DiscordId, DiscordConnect, Autostart, Menubar, MenubarAppMenus, MenubarDiscovery, MenubarReserve, MenubarHeight, DockSize, MagOn, DockMag,
-        DockMode, DockSpacing, DockMargin, DockHideMode, DockHideAnim, DockHideDelay, DockMinAnim, DockMinAnimMs, DockLabels, DockBounce, DockDots, DockRunning, DockLock, DockPreview, DockPreviewSize, DockPreviewDelay,
+        NotchSize, NotchHover, NotchVolume, NotchVolumeMs, NotchWings, NotchAllScreens, NotchClick, NotchStyle, NotchWidth, NotchCalls, NotchMic, NotchOut, NotchLeave, NotchClaude, NotchAgents, DiscordId, DiscordConnect, Autostart, Menubar, MenubarAppMenus, MenubarDiscovery, MenubarReserve, MenubarHeight, DockSize, MagOn, DockMag,
+        DockMode, DockSpacing, DockMargin, DockHideMode, DockHideAnim, DockHideDelay, DockMinAnim, DockMinAnimMs, DockLabels, DockBounce, DockDots, DockRunning, DockLock, DockSquareIcons, DockPreview, DockPreviewSize, DockPreviewDelay,
         DockReserve, DockReservePx, DockHideTaskbar, DockVisible, DockLiquid, Accent, GlassMode, GlassWindowsVisible,
         GlassMenus, GlassPreview, GlassSettings, GlassAbout, GlassCalendar, GlassSound, GlassCcenter, GlassMixer, GlassNotify, GlassDialog,
-        TrafficLights, TrafficLightsAll, WallpaperGuard, UpdateCheck, UpdateCheckNow, UpdateInstall, IconPack0, IconPack1, IconPack2, IconPack3, IconPack4, IconPack5, IconPack6, IconPack7, Lockscreen, LockSounds, StartupSound, VolumeTick, LockscreenPreview, PluginSurround, PluginClaude, PluginDiscord, PluginOpenSurround, PluginMixer, PluginOpenFolder, OpenFolder, Restart, Exit, BannerRestart,
+        TrafficLights, TrafficLightsAll, WallpaperGuard, UpdateCheck, UpdateCheckNow, UpdateInstall, IconAppearance, IconScope, IconAccentSource, IconCustomColor, IconApplyScope, IconPack0, IconPack1, IconPack2, IconPack3, IconPack4, IconPack5, IconPack6, IconPack7, Lockscreen, LockSounds, StartupSound, VolumeTick, LockscreenPreview, PluginSurround, PluginClaude, PluginDiscord, PluginOpenSurround, PluginMixer, PluginOpenFolder, OpenFolder, Restart, Exit, BannerRestart,
     ]
 };
 
@@ -369,6 +376,20 @@ const HIDE_ANIMS: [Opt; 2] = [opt("slide", "Выезд", "Выезд"), opt("fad
 const MIN_ANIMS: [Opt; 3] = [opt("genie", "Джинн", "Джинн"), opt("scale", "Масштаб", "Масштаб"), opt("system", "Системная", "Системная")];
 const MIN_ANIM_SYSTEM: usize = 2;
 
+const ICON_APPEARANCES: [Opt; 4] = [
+    opt("normal", "Обычные — исходные цвета", "Обычные"),
+    opt("light", "Светлые — светлая плитка", "Светлые"),
+    opt("dark", "Тёмные — тёмная плитка", "Тёмные"),
+    opt("tinted", "Тонированные — один акцентный цвет", "Тонированные"),
+];
+const ICON_SCOPES: [Opt; 2] = [
+    opt("dock", "Только док — не менять Windows", "Только док"),
+    opt("system", "Док и Windows — ярлыки и системные значки", "Док и Windows"),
+];
+const ICON_ACCENT_SOURCES: [Opt; 2] = [
+    opt("windows", "Акцентный цвет Windows", "Windows"),
+    opt("custom", "Собственный оттенок", "Свой цвет"),
+];
 const GLASS_MODES: [Opt; 3] = [
     opt("liquid", "Liquid Glass", "Liquid Glass"),
     opt("frosted", "Матовое", "Матовое"),
@@ -438,6 +459,7 @@ fn spec(id: Id) -> Spec {
         NotchWidth => sl("notch_width", 0.8, 1.3, 0.05, 1.0, Unit::Pct),
         NotchCalls => tg("notch_calls", true),
         NotchClaude => tg("island_claude", true),
+        NotchAgents => tg("island_agents", false),
         PluginSurround => ch("plugin_surround", &PLUGIN_STATES, 0),
         // обёртка над той же настройкой, что и переключатель в «Чёлке»
         PluginClaude => tg("", true),
@@ -476,6 +498,7 @@ fn spec(id: Id) -> Spec {
         DockDots => tg("dock_dots", true),
         DockRunning => tg("dock_show_running", true),
         DockLock => tg("dock_lock_icons", false),
+        DockSquareIcons => tg("dock_square_icons", false),
         DockPreview => tg("dock_preview", true),
         DockPreviewSize => sl("dock_preview_size", 120.0, 360.0, 10.0, crate::preview::DEFAULT_THUMB_W, Unit::Px),
         DockPreviewDelay => sl("dock_preview_delay_ms", 0.0, 3000.0, 100.0, crate::preview::DEFAULT_DELAY_MS as f32, Unit::Ms),
@@ -503,6 +526,10 @@ fn spec(id: Id) -> Spec {
         // выкл только при "0": так читает wallguard.rs
         WallpaperGuard => tg("wallpaper_guard", true),
         UpdateCheck => tg("update_check", true),
+        IconAppearance => ch("icon_appearance_mode", &ICON_APPEARANCES, 0),
+        IconScope => ch("icon_appearance_scope", &ICON_SCOPES, 0),
+        IconAccentSource => ch("icon_accent_source", &ICON_ACCENT_SOURCES, 0),
+        IconCustomColor | IconApplyScope => Spec { key: "", kind: Kind::Action, restart: false },
         Lockscreen => tg(crate::lockscreen::ENABLED, true),
         LockSounds => tg(crate::lockscreen::LOCK_SOUNDS, true),
         StartupSound => tg(crate::lockscreen::STARTUP_SOUND, true),
@@ -759,6 +786,12 @@ fn persist(id: Id, v: &Values) -> bool {
     };
     if saved {
         notify_changed();
+        #[cfg(not(test))]
+        if matches!(id, Id::DockSquareIcons | Id::IconAppearance | Id::IconAccentSource | Id::IconScope) {
+            if id != Id::IconAccentSource || crate::icons::IconLook::load().mode == crate::icons::IconMode::Tinted {
+                crate::iconthemes::sync_appearance_async(id == Id::IconScope);
+            }
+        }
     }
     saved
 }
@@ -993,7 +1026,7 @@ fn row_glyph(ctl: Ctl) -> Option<u16> {
         NotchVolume | NotchVolumeMs | VolumeTick => 0xE767,
         NotchWings | LockSounds | StartupSound => 0xE8D6,
         NotchCalls | DiscordId | DiscordConnect => 0xE717,
-        NotchClaude | PluginClaude => 0xE943,
+        NotchClaude | NotchAgents | PluginClaude => 0xE943,
         PluginSurround | PluginOpenSurround => 0xE767,
         PluginMixer => 0xE9E9,
         PluginDiscord => 0xE717,
@@ -1002,7 +1035,9 @@ fn row_glyph(ctl: Ctl) -> Option<u16> {
         Autostart | Exit => 0xE7E8,
         DockMinAnim | DockMinAnimMs => 0xE921,
         DockVisible | LockscreenPreview => 0xE7B3,
-        Accent => 0xE790,
+        Accent | IconAppearance | IconAccentSource | IconCustomColor => 0xE790,
+        IconScope => 0xE8A7,
+        IconApplyScope => 0xE72C,
         GlassWindowsVisible => 0xE722,
         Lockscreen => 0xE72E,
         WallpaperGuard => 0xE91B,
@@ -1102,6 +1137,7 @@ fn layout(section: usize) -> Lay {
             b.row("Звук при изменении громкости", Some("Короткий «тук» с новой громкостью"), Ctl::Toggle(VolumeTick));
             b.row("Музыка в свёрнутой чёлке", Some("Обложка и полоски по бокам"), Ctl::Toggle(NotchWings));
             b.row("Показывать работу Claude в чёлке", Some("Таймер ответа и что Claude сейчас делает"), Ctl::Toggle(NotchClaude));
+            b.row("Статусы ИИ-агентов", Some("Codex, Antigravity, Claude и OpenCode · локальный хук, только по согласию"), Ctl::Toggle(NotchAgents));
             b.row("Звонки Discord", Some("Запись голосового сообщения в другом приложении не считается звонком"), Ctl::Toggle(NotchCalls));
             b.row("Сочетание Discord: микрофон", Some("Не задано"), Ctl::Hotkey(NotchMic));
             b.row("Сочетание Discord: не слышать", Some("Не задано"), Ctl::Hotkey(NotchOut));
@@ -1148,6 +1184,7 @@ fn layout(section: usize) -> Lay {
             b.row("Точки под запущенными", None, Ctl::Toggle(DockDots));
             b.row("Незакреплённые запущенные", Some("Программы с окнами, которых нет в доке"), Ctl::Toggle(DockRunning));
             b.row("Заблокировать перемещение значков", Some("Бросать файлы на значки и в корзину можно"), Ctl::Toggle(DockLock));
+            b.row("Квадратные значки", Some("Скруглённая форма приложений; режим и область в разделе Иконки"), Ctl::Toggle(DockSquareIcons));
             b.end();
             b.card(Some("Превью окон"));
             b.row("Превью при наведении", None, Ctl::Toggle(DockPreview));
@@ -1164,14 +1201,24 @@ fn layout(section: usize) -> Lay {
         }
         SECTION_ICONS => {
             let packs = crate::iconthemes::list();
-            b.card(None);
+            b.card(Some("Оформление"));
+            b.row("Режим значков", Some("Цветные, светлые, тёмные или тонированные плитки"), Ctl::Drop(IconAppearance));
+            b.row("Область применения", Some("Только приложения дока или также ярлыки приложений Windows"), Ctl::Drop(IconScope));
+            b.row("Акцент тонировки", Some("Использовать цвет Windows или задать свой"), Ctl::Drop(IconAccentSource));
+            let color = store_get("icon_custom_color").as_deref().and_then(crate::icons::parse_rgb).map(crate::icons::rgb_hex).unwrap_or_else(|| "#2472EA".into());
+            b.row("Свой оттенок", Some(crate::iconthemes::intern(&format!("Сохранённый цвет: {color}"))), Ctl::Button(IconCustomColor, "Выбрать цвет…", Tone::Plain));
+            b.row("Обновить значки", Some("Только док: вернуть прежние значки Windows. Док и Windows: применить выбранный цвет."), Ctl::Button(IconApplyScope, "Применить", Tone::Plain));
+            b.end();
+            b.note("Смена цвета Windows обновляет док. Для системных ярлыков нажмите Применить; может потребоваться повторный вход в Windows.");
+            b.card(Some("Наборы значков"));
             for (slot, p) in packs.iter().take(crate::iconthemes::MAX_PACKS).enumerate() {
                 let id = ALL[Id::IconPack0.idx() + slot];
                 let cap = if p.author.is_empty() { String::new() } else { format!("Автор: {}", p.author) };
                 b.row(crate::iconthemes::intern(&p.name), Some(crate::iconthemes::intern(&cap)), Ctl::Pack(id));
             }
             b.end();
-            b.note("Иконки папок в проводнике обновятся сразу или после перезагрузки");
+            b.note("Чтобы вернуть исходные системные значки, выберите «Только док» и нажмите Применить. Исходные данные сохраняются.");
+            b.note("Область Док и Windows: личные ярлыки, меню Пуск, закреплённые ярлыки и поддерживаемые папки, диски, корзина. Иконки внутри EXE и окон Windows не меняются.");
             if packs.len() <= 1 {
                 b.note("Других наборов нет: положите папки с pack.json в dev-tools\\icon-packs");
             }
@@ -1261,7 +1308,7 @@ fn layout(section: usize) -> Lay {
         }
         SECTION_UPDATES => {
             b.card(None);
-            b.row("Проверять обновления автоматически", Some("В фоне, примерно раз в шесть часов"), Ctl::Toggle(UpdateCheck));
+            b.row("Проверять обновления автоматически", Some("При запуске предлагать необязательные обновления"), Ctl::Toggle(UpdateCheck));
             b.end();
             b.card(Some("Состояние"));
             // подпись первой строки: статус обновлений (рисуется на лету)
@@ -1291,20 +1338,19 @@ fn search(query: &str) -> Lay {
     if q.is_empty() {
         return b.done();
     }
-    for sec in 0..N_SEC {
-        let src = layout(sec);
-        let hits: Vec<&Row> = src
-            .rows
-            .iter()
-            .filter(|r| r.label.to_lowercase().contains(&q) || r.caption.as_deref().is_some_and(|c| c.to_lowercase().contains(&q)))
-            .collect();
-        if hits.is_empty() {
-            continue;
-        }
+    // Prefer sections and controls whose titles match before explanatory text.
+    let mut sections: Vec<(bool,usize,Lay)> = (0..N_SEC).map(|sec| {
+        let src=layout(sec);
+        let has_title=src.rows.iter().any(|r| r.label.to_lowercase().contains(&q));
+        (!has_title,sec,src)
+    }).collect();
+    sections.sort_by_key(|(caption_only,sec,_)|(*caption_only,*sec));
+    for (_,sec,src) in sections {
+        let mut hits: Vec<&Row> = src.rows.iter().filter(|r| r.label.to_lowercase().contains(&q) || r.caption.as_deref().is_some_and(|c| c.to_lowercase().contains(&q))).collect();
+        if hits.is_empty(){continue;}
+        hits.sort_by_key(|r| !r.label.to_lowercase().contains(&q));
         b.card(Some(SECTIONS[sec]));
-        for r in hits {
-            b.push(r);
-        }
+        for r in hits { b.push(r); }
         b.end();
     }
     b.done()
@@ -1900,6 +1946,8 @@ impl Res {
         bw[Id::PluginOpenFolder.idx()] = measure(dw, &f.text, "Открыть папку плагинов") + 2.0;
         bw[Id::DiscordId.idx()] = measure(dw, &f.btn, "Вставить") + 30.0;
         bw[Id::DiscordConnect.idx()] = measure(dw, &f.btn, "Подключить") + 30.0;
+        bw[Id::IconCustomColor.idx()] = measure(dw, &f.btn, "Выбрать цвет…") + 30.0;
+        bw[Id::IconApplyScope.idx()] = measure(dw, &f.btn, "Применить") + 30.0;
         let mut pop_w = [200.0f32; N_ID];
         for id in ALL {
             if let Kind::Choice(opts, _) = spec(id).kind {
@@ -2128,6 +2176,8 @@ struct Post {
     install_update: bool,
     /// выбран набор иконок: применить системные иконки (запуск с правами администратора)
     apply_icons: Option<String>,
+    choose_icon_color: bool,
+    apply_icon_scope: bool,
     preview_lockscreen: bool,
     start_backdrop: bool,
     stop_backdrop: bool,
@@ -2753,6 +2803,8 @@ impl St {
                 Id::Restart | Id::BannerRestart => self.close(After::Restart, post),
                 Id::Exit => self.close(After::Quit, post),
                 Id::OpenFolder => post.open_folder = true,
+                Id::IconCustomColor => post.choose_icon_color = true,
+                Id::IconApplyScope => post.apply_icon_scope = true,
                 Id::PluginOpenFolder => crate::plugins::open_dir(),
                 Id::PluginOpenSurround => {
                     crate::surround::open_panel();
@@ -2773,7 +2825,7 @@ impl St {
                 Id::DiscordConnect => crate::discordrpc::connect(),
                 _ if id.pack_slot().is_some() => {
                     let pack = id.pack_slot().and_then(|s| crate::iconthemes::list().get(s).cloned());
-                    if let Some(p) = pack.filter(|p| p.id != self.icon_theme) {
+                    if let Some(p) = pack {
                         self.icon_theme = p.id.clone();
                         store_set(crate::iconthemes::THEME_KEY, &p.id);
                         notify_changed();
@@ -4053,6 +4105,7 @@ fn centered(work: RECT, w: i32, h: i32) -> (i32, i32) {
 /// SECTION_MENUBAR, SECTION_CCENTER, SECTION_GLASS, SECTION_LOCK, SECTION_WALLPAPER, SECTION_LIGHTS,
 /// SECTION_UPDATES, SECTION_ABOUT (0 и 1 как раньше: чёлка и док).
 pub fn open(hinst: HINSTANCE, section: usize) {
+    if crate::updater::gate_settings() { return; }
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open_inner(hinst, section)));
     match r {
         Ok(Ok(())) => {}
@@ -4375,6 +4428,23 @@ fn apply(hwnd: HWND, post: Post) {
         }
         if let Some(id) = post.apply_icons.clone() {
             crate::iconthemes::apply_system_async(id);
+        }
+        if post.choose_icon_color {
+            let initial = store_get("icon_custom_color").as_deref().and_then(crate::icons::parse_rgb).unwrap_or(crate::icons::IconLook::load().accent);
+            if let Some(color) = crate::icons::choose_custom_color(hwnd, initial) {
+                let rgb = crate::icons::rgb_hex(color);
+                let _ = store_set("icon_custom_color", &rgb);
+                let _ = store_set("icon_accent_source", "custom");
+                if store_get("icon_custom_color").as_deref() == Some(rgb.as_str()) && store_get("icon_accent_source").as_deref() == Some("custom") {
+                    notify_changed();
+                    if crate::icons::IconLook::load().mode == crate::icons::IconMode::Tinted {
+                        crate::iconthemes::sync_appearance_async(false);
+                    }
+                }
+            }
+        }
+        if post.apply_icon_scope {
+            crate::iconthemes::sync_appearance_async(true);
         }
         if post.minimize {
             let _ = ShowWindow(hwnd, SW_MINIMIZE);

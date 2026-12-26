@@ -7,6 +7,7 @@ mod atomic_file;
 mod audio;
 mod calls;
 mod claudeact;
+mod agentstatus;
 mod discordrpc;
 mod capture;
 mod gfx;
@@ -201,6 +202,14 @@ pub fn set_ui_size(v: f32) {
 }
 
 fn main() -> Result<()> {
+    // Packager checks this exact contract without creating settings, registry or UI.
+    if std::env::args().nth(1).as_deref() == Some("--installer-probe") {
+        std::process::exit(73);
+    }
+    // Explicit, local, data-only activity API; before graphics, singleton and any hooks.
+    if let Some(code) = agentstatus::cli(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        std::process::exit(code);
+    }
     // Before desktop integration, optional hooks, singleton setup or UI creation.
     if std::env::args().nth(1).as_deref() == Some("--native-banner-guard") {
         notify::native_banners::guard_main();
@@ -224,6 +233,9 @@ fn main() -> Result<()> {
         return Ok(());
     }
     // системные иконки набора в реестр (запуск с правами администратора из настроек): без мьютекса, без окон
+    if args.get(1).map(String::as_str) == Some("--restore-icons") {
+        std::process::exit(iconthemes::restore_cli());
+    }
     if let Some(i) = args.iter().position(|a| a == "--apply-icons") {
         let code = iconthemes::apply_cli(&args[i + 1..]);
         std::process::exit(code);

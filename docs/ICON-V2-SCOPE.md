@@ -1,0 +1,7 @@
+# AquaShell icon modes — scope and safety
+
+- Four app-icon appearance modes: Normal (original content; optional rounded square), Light, Dark and Tinted. Accent is Windows current color or arbitrary RGB chosen by native color picker. No Windows accent setting is changed.
+- App scope is Dock only (default) or Dock + current-user Desktop, Start and pinned taskbar app shortcuts. Dock-only color changes never queue shell work or change shortcuts. Selecting Dock-only explicitly restores managed shortcuts, not native folder, drive, Recycle Bin or This PC icons. Selecting system pack separately applies its unmodified original artwork. No public/common shortcuts or embedded executable resources are changed. Explorer caching may require signing out and in.
+- Original shortcut bytes and attributes are recorded before mutation. New colors restore original snapshots prior to applying immutable seven-size ICO assets. Later unrelated user changes remain untouched. Uninstall restores independent native pack and app-shortcut journals.
+- Legacy backups are retained. Earlier versions did not record every original value; unknown originals cannot be inferred. Restore known entries independently while preserving unknown entries and their references. Never silently reset ambiguous values.
+- --installer-probe exits 73 before touching UI/data. --restore-icons is headless and same-user: 0 complete/no overrides, 4 partial/conflict/missing preimage, 5 elevation failure/other-user. Uninstall stops on nonzero.

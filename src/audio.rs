@@ -80,6 +80,10 @@ pub struct Audio {
 }
 
 impl Audio {
+    #[cfg(test)]
+    pub(crate) fn empty_for_test() -> Audio {
+        Audio { shared:Arc::new(Shared{level:AtomicU32::new(0),hwnd:AtomicIsize::new(0)}),en:None,dev_cb:None,endpoint:None,meter:None,cb:None }
+    }
     pub fn new(hwnd: HWND) -> Audio {
         let shared = Arc::new(Shared { level: AtomicU32::new(0), hwnd: AtomicIsize::new(hwnd.0 as isize) });
         let mut a = Audio { shared, en: None, dev_cb: None, endpoint: None, meter: None, cb: None };

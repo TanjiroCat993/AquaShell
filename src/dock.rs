@@ -8,7 +8,7 @@
 #[path="dock_input.rs"] mod dock_input;
 use dock_input::Frame as DockFrame;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use windows::core::{implement, w, Interface, Result, BOOL, PCWSTR};
@@ -171,6 +171,28 @@ thread_local! {
     /// RegisterWindowMessage("SHELLHOOK"): HSHELL_FLASH и прочее от RegisterShellHookWindow
     static SHELL_MSG: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
+// Fresh Windows toasts travel from the existing listener to the dock UI thread.
+static TOAST_ATTENTION_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TOAST_ATTENTION: std::sync::Mutex<VecDeque<(String, String)>> = std::sync::Mutex::new(VecDeque::new());
+
+pub(crate) fn toast_attention_enabled() -> bool {
+    TOAST_ATTENTION_ENABLED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn queue_toast_attention(aumid: &str, app: &str) -> bool {
+    if !toast_attention_enabled() || (aumid.trim().is_empty() && app.trim().is_empty()) {
+        return false;
+    }
+    let Ok(mut q) = TOAST_ATTENTION.lock() else { return false; };
+    if q.iter().any(|(a, n)| a.eq_ignore_ascii_case(aumid) && n.eq_ignore_ascii_case(app)) {
+        return false;
+    }
+    // Never let a burst queue up indefinitely. A single event per sender is enough.
+    if q.len() == 64 { q.pop_front(); }
+    q.push_back((aumid.to_owned(), app.to_owned()));
+    true
+}
+
 static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static REFRESHES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static WHY: [std::sync::atomic::AtomicU32; 7] = [const { std::sync::atomic::AtomicU32::new(0) }; 7];
@@ -253,7 +275,7 @@ struct Item {
     badge_pop: Spring,
     /// бейдж уже считали хотя бы раз (рост при первом подсчёте не повод прыгать)
     badge_seen: bool,
-    /// когда последний раз прыгали из-за роста бейджа
+    /// время последнего прыжка внимания (бейдж, Windows toast, HSHELL_FLASH)
     badge_jump: Option<Instant>,
     /// прыжки «обрати внимание» или при росте бейджа: начало, число прыжков, высота в долях значка
     jump: Option<(Instant, u32, f32)>,
@@ -302,14 +324,38 @@ impl Item {
             self.jump = Some((Instant::now(), count, height));
         }
     }
+
+    fn start_launch(&mut self, now: Instant) {
+        if self.bounce_t0.is_none() {
+            self.jump = None;
+            self.bounce_t0 = Some(now);
+        }
+    }
+
+    /// One attention animation for correlated toast / badge / shell events.
+    /// A later independent notification can bounce again, but bursts never restart the motion.
+    fn request_attention(&mut self, now: Instant, count: u32, height: f32) -> bool {
+        if self.bounce_t0.is_some() || self.jump.is_some()
+            || self.badge_jump.is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(3)) {
+            return false;
+        }
+        self.jump = Some((now, count, height));
+        self.badge_jump = Some(now);
+        true
+    }
 }
+
+const LAUNCH_JUMPS: u32 = 2;
+const LAUNCH_HEIGHT: f32 = 0.85;
+const TOAST_JUMPS: u32 = 2;
+const TOAST_HEIGHT: f32 = 0.80;
 
 /// Прыжки как в macOS: каждый следующий ниже и короче (мяч теряет энергию), полёт по параболе.
 /// t: секунды от начала, count: прыжков, height: высота первого в долях значка.
 /// Подъём в долях значка или None, когда прыжки кончились.
 fn jump_lift(t: f32, count: u32, height: f32) -> Option<f32> {
-    // первый прыжок 0.5 с, высота каждого следующего 0.62 от прошлого, длительность как корень из высоты
-    const FIRST: f32 = 0.5;
+    // первый прыжок 0.62 с, высота каждого следующего 0.62 от прошлого, длительность как корень из высоты
+    const FIRST: f32 = 0.62;
     const DECAY: f32 = 0.62;
     if t < 0.0 {
         return Some(0.0);
@@ -442,6 +488,7 @@ struct Shared {
     preview_delay: u32,
     /// «Заблокировать перемещение значков»: перестановка и вынос выключены, бросок файлов работает
     lock_icons: bool,
+    square_icons: bool,
     _watcher: Option<Watcher>,
 }
 
@@ -484,12 +531,17 @@ fn load_cfg(sh: &mut Shared) {
     sh.margin = num("dock_margin", DEFAULT_MARGIN).clamp(0.0, MAX_MARGIN);
     sh.labels = flag("dock_labels", true);
     sh.bounce = flag("dock_bounce", true);
+    TOAST_ATTENTION_ENABLED.store(sh.bounce, std::sync::atomic::Ordering::Release);
+    if !sh.bounce {
+        if let Ok(mut q) = TOAST_ATTENTION.lock() { q.clear(); }
+    }
     sh.dots = flag("dock_dots", true);
     sh.show_running = flag("dock_show_running", true);
     sh.liquid_on = flag("dock_liquid", true);
     sh.preview_on = flag("dock_preview", true);
     sh.preview_delay = delay_ms("dock_preview_delay_ms", crate::preview::DEFAULT_DELAY_MS);
     sh.lock_icons = flag("dock_lock_icons", false);
+    sh.square_icons = flag("dock_square_icons", false);
 }
 
 struct Fonts {
@@ -714,6 +766,52 @@ fn win_matches(key: &str, w: &AppWindow) -> bool {
             && w.exe.rsplit('\\').next() == key.rsplit('\\').next()
             && !std::path::Path::new(key).exists(),
     }
+}
+
+// Score only exact sender identities and unambiguous exact-name fallbacks. Never
+// route by a substring (e.g. "Mail" must not bounce "Gmail").
+fn sender_norm(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+fn sender_rank(aumid: &str, app: &str, key: &str, path: &str, name: &str, win_aumids: &[&str]) -> u8 {
+    let a = aumid.trim().to_lowercase();
+    let pa = pin_key(path);
+    if !a.is_empty() {
+        let exact = format!("aumid:{a}");
+        if key == exact || pa == exact || win_aumids.iter().any(|w| w.eq_ignore_ascii_case(&a)) {
+            return 4;
+        }
+        if a.ends_with(".exe") && a.contains(['\\', '/']) {
+            let canon = |s: &str| s.to_lowercase().replace('/', "\\");
+            return if canon(key) == canon(&a) || canon(path) == canon(&a) { 4 } else { 0 };
+        }
+        // Packaged IDs identify a specific package/application, not a generic display name.
+        if a.contains('!') { return 0; }
+    }
+    let n = sender_norm(app);
+    let stem = sender_norm(&exe_stem(path));
+    let label = sender_norm(name);
+    let tail = sender_norm(a.rsplit('.').next().unwrap_or(""));
+    let tray_generated = a.starts_with("notifyicongeneratedaumid_");
+    if !tray_generated && tail.len() >= 3 && !is_icon_host(path)
+        && (tail == stem || tail == label) { return 2; }
+    if n.len() >= 3 && ((!is_icon_host(path) && n == stem) || n == label) { return 1; }
+    0
+}
+
+fn unique_sender_index(scores: impl Iterator<Item=(usize, u8)>) -> Option<usize> {
+    let mut best = 0;
+    let mut found = None;
+    for (i, score) in scores {
+        if score > best {
+            best = score;
+            found = Some(i);
+        } else if score > 0 && score == best {
+            found = None;
+        }
+    }
+    found
 }
 
 fn pins_path() -> String {
@@ -1242,6 +1340,14 @@ impl Shared {
                 IconSource::Path => None,
             }
         };
+        // «Квадратные значки»: один раз при загрузке, дальше значок берётся из кеша. Корзину не трогаем.
+        let look = crate::iconthemes::icon_look();
+        let icon = if look.active(self.square_icons) {
+            icon.map(|ic| {
+                if ik.app.starts_with("trash:") { ic }
+                else { icons::style_icon(ic, look, self.square_icons) }
+            })
+        } else { icon };
         if icon.is_some() || !matches!(ik.source, IconSource::Window(_)) {
             self.icons.insert(ik.clone(), icon.clone());
         }
@@ -1350,6 +1456,7 @@ pub fn start(hinst: HINSTANCE) {
         preview_on: true,
         preview_delay: crate::preview::DEFAULT_DELAY_MS,
         lock_icons: false,
+            square_icons: false,
         _watcher: None,
     };
     load_cfg(&mut sh);
@@ -1425,6 +1532,9 @@ unsafe extern "system" fn check_mdf(_: HWND, _: u32, timer: usize, _: u32) {
 }
 
 pub fn wants_frames() -> bool {
+    if TOAST_ATTENTION.lock().map(|q| !q.is_empty()).unwrap_or(false) {
+        return true;
+    }
     if LOST_WINDOWS.with(|c| c.get()) || LOST_DESKTOP_SWITCH.with(|c| c.get()) || LOST_BACKDROP.with(|c| c.get()) {
         return true;
     }
@@ -1436,6 +1546,8 @@ pub(crate) fn popups_visible() -> bool {
 }
 
 pub fn frame() {
+    // Drain outside the RefCell borrow; the producer never runs dock code.
+    let senders: Vec<_> = TOAST_ATTENTION.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default();
     with_docks(|d| {
         if LOST_DESKTOP_SWITCH.with(|c| c.replace(false)) {
             d.on_desktop_switch();
@@ -1451,6 +1563,15 @@ pub fn frame() {
                 k.backdrop_arrived();
             }
         }
+        // Window identities may have arrived in the same frame; route only
+        // after refreshing them so new icons can receive notifications.
+        if d.sh.bounce {
+            for (aumid, app) in senders {
+                for dock in &mut d.docks {
+                    dock.notification_attention(&d.sh, &aumid, &app, Instant::now());
+                }
+            }
+        }
         let Docks { sh, docks } = d;
         for k in docks.iter_mut() {
             if k.wants_frames() {
@@ -1462,6 +1583,8 @@ pub fn frame() {
 }
 
 pub fn shutdown() {
+    TOAST_ATTENTION_ENABLED.store(false, std::sync::atomic::Ordering::Release);
+    if let Ok(mut q) = TOAST_ATTENTION.lock() { q.clear(); }
     stop_mdf_timer();
     // состояние забираем целиком: DestroyWindow и ReleaseCapture шлют сообщения уже без заимствования
     let Some(all) = DOCKS.with(|d| d.try_borrow_mut().ok().and_then(|mut g| g.take())) else { return };
@@ -1529,10 +1652,11 @@ pub fn reload_settings() {
         let old_hide = (d.sh.hide_mode, d.sh.hide_delay);
         let old_size = (d.sh.size, d.sh.reserve_px);
         let old_preview = (d.sh.preview_on, d.sh.preview_delay);
+        let old_square = d.sh.square_icons;
         load_cfg(&mut d.sh);
         // другой набор иконок: кэш значков устарел, значки берём заново
         let theme_gen = crate::iconthemes::generation();
-        let theme_changed = d.sh.theme_gen != theme_gen;
+        let theme_changed = d.sh.theme_gen != theme_gen || d.sh.square_icons != old_square;
         if theme_changed {
             d.sh.theme_gen = theme_gen;
             d.sh.icons.clear();
@@ -2097,6 +2221,10 @@ fn trash_full() -> bool {
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // Windows accent changed: refresh dock palette via main-cycle cache invalidation.
+    // System shortcuts/registry are reapplied only at an explicit settings action.
+    if msg == WM_DWMCOLORIZATIONCOLORCHANGED { crate::settings_changed(); }
+
     // состояние занято (повторный вход): важные события не теряем, а откладываем
     let busy = DOCKS.with(|d| d.try_borrow_mut().is_err());
     if busy {
@@ -2185,6 +2313,10 @@ impl Docks {
 
     /// Пересобрать списки программ во всех доках (закреплённые, окна, корзина).
     fn refresh(&mut self) {
+        self.refresh_with_launch(true);
+    }
+
+    fn refresh_with_launch(&mut self, animate_new: bool) {
         REFRESHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.sh.wins = winlist::list_current_desktop();
         crate::preview::refresh_titles(&self.sh.wins);
@@ -2241,7 +2373,7 @@ impl Docks {
         }
         let Docks { sh, docks } = self;
         for d in docks.iter_mut() {
-            d.sync_items(sh, &order);
+            d.sync_items_with_launch(sh, &order, animate_new);
         }
     }
 
@@ -2268,7 +2400,10 @@ impl Docks {
                 let _ = KillTimer(Some(d.hwnd), T_REFRESH);
             }
         }
-        self.refresh_windows();
+        // The windows of the newly selected desktop are not new launches.
+        self.refresh_with_launch(false);
+        let Docks { sh, docks } = self;
+        for d in docks { d.check_window_policy(sh); }
     }
 
     fn on_message(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
@@ -2384,9 +2519,13 @@ impl Docks {
         for d in self.docks.iter_mut() {
             if let Some(t) = d.items.iter_mut().find(|t| t.kind == Kind::App && !t.removing && (t.here.iter().any(|h| *h == root || *h == hwnd) || t.other.iter().any(|o| o.0 == root || o.0 == hwnd))) {
                 if t.attn.is_none() && !t.active {
-                    t.start_jump(3, 0.55);
-                    t.attn = Some(Instant::now());
-                    d.need_frame = true;
+                    let now = Instant::now();
+                    // A repeating shell flash represents one attention request
+                    // even if the corresponding toast already started a bounce.
+                    t.attn = Some(now);
+                    if t.request_attention(now, 3, 0.80) {
+                        d.need_frame = true;
+                    }
                 }
             }
         }
@@ -2553,7 +2692,7 @@ impl Docks {
                     if let Some(t) = self.docks[i].items.iter_mut().find(|t| &t.key == key) {
                         open_with(t.path.clone(), ext.files.clone());
                         if t.here.is_empty() && t.other.is_empty() && self.sh.bounce {
-                            t.bounce_t0 = Some(Instant::now());
+                            t.start_launch(Instant::now());
                         }
                     }
                 }
@@ -2752,7 +2891,7 @@ impl Dock {
         let mw = (mon.right - mon.left) as u32;
         // высота окна: увеличенные значки, подсказка над ними, запас на подпрыгивание
         // по максимуму: размер, увеличение и отступ меняются на лету (лишнее срезает регион окна)
-        let h = ((WIN_MAG_MAX + 16.0 + MAX_MARGIN + 48.0 + 26.0) * s).ceil() as u32;
+        let h = ((WIN_MAG_MAX + 16.0 + MAX_MARGIN + 74.0 + 26.0) * s).ceil() as u32;
         let x = mon.left;
         let y = mon.bottom - h as i32;
         let hwnd = unsafe {
@@ -2983,7 +3122,29 @@ impl Dock {
         self.items.iter().filter(|t| !t.removing).map(|t| (t.key.clone(), t.pinned, t.active, t.here.len(), t.other.iter().map(|o| o.1).collect(), t.bmp.is_some(), t.badge)).collect()
     }
 
+    /// Route a fresh Windows notification to exactly one dock icon. Existing
+    /// process keys, package AUMID and actual window AUMIDs outrank display names.
+    fn notification_attention(&mut self, sh: &Shared, aumid: &str, app: &str, now: Instant) -> bool {
+        if !sh.bounce { return false; }
+        let idx = unique_sender_index(self.items.iter().enumerate().map(|(i, t)| {
+            if t.kind != Kind::App || t.removing { return (i, 0); }
+            let ids: Vec<&str> = sh.wins.iter()
+                .filter(|w| t.here.contains(&w.hwnd) || t.other.iter().any(|o| o.0 == w.hwnd))
+                .filter_map(|w| w.aumid.as_deref()).collect();
+            (i, sender_rank(aumid, app, &t.key, &t.path, &t.name, &ids))
+        }));
+        let Some(i) = idx else { return false; };
+        let started = self.items[i].request_attention(now, TOAST_JUMPS, TOAST_HEIGHT);
+        self.need_frame |= started;
+        started
+    }
+
+    #[cfg(test)]
     fn sync_items(&mut self, sh: &mut Shared, order: &[(String, String, bool, Option<isize>)]) {
+        self.sync_items_with_launch(sh, order, true);
+    }
+
+    fn sync_items_with_launch(&mut self, sh: &mut Shared, order: &[(String, String, bool, Option<isize>)], animate_new: bool) {
         let before = self.signature();
         let mut new_items: Vec<Item> = Vec::new();
         let mut old: Vec<Item> = std::mem::take(&mut self.items);
@@ -3001,6 +3162,7 @@ impl Dock {
                 continue;
             }
             let mut it = take_old(key, Kind::App).unwrap_or_else(|| Item::new(key, Kind::App, path, "", *pinned, Spring::unit(0.0, 0.32, 0.86)));
+            let was_running = !it.here.is_empty() || !it.other.is_empty();
             it.pinned = *pinned;
             it.path = path.clone();
             it.appear.set(1.0);
@@ -3025,16 +3187,19 @@ impl Dock {
                 // в программу заглянули: следующее «обрати внимание» снова прыгает
                 it.attn = None;
             }
-            if !it.here.is_empty() || !it.other.is_empty() {
-                it.bounce_t0 = None; // окно появилось: хватит прыгать
+            // Fast launches used to cancel the bounce before its first apex.
+            // Keep the full bounded animation; newly observed apps also bounce
+            // once after the initial dock baseline (not all existing apps at startup).
+            let running = !it.here.is_empty() || !it.other.is_empty();
+            if sh.bounce && animate_new && !before.is_empty() && !was_running && running && it.bounce_t0.is_none() {
+                it.start_launch(Instant::now());
+                self.need_frame = true;
             }
             if badge != it.badge {
-                // бейдж вырос: один прыжок (не чаще раза в 8 с, не у активной программы, не при первом подсчёте)
+                // Native toast, badge and shell events share the same cooldown.
                 let grew = badge > it.badge && it.badge_seen && !it.active;
-                let rested = it.badge_jump.map(|t| t.elapsed() > Duration::from_secs(8)).unwrap_or(true);
-                if grew && rested && sh.bounce {
-                    it.start_jump(1, 0.32);
-                    it.badge_jump = Some(Instant::now());
+                if grew && sh.bounce && it.request_attention(Instant::now(), 1, 0.70) {
+                    self.need_frame = true;
                 }
                 it.badge = badge;
                 it.badge_pop.set(if badge > 0 { 1.0 } else { 0.0 });
@@ -3311,10 +3476,16 @@ impl Dock {
         }
         // схлопнувшиеся убираем
         self.items.retain(|t| !(t.removing && t.appear.value < 0.02));
-        // прыжки при запуске: до появления окна, но не дольше 4 с
+        // Bounded animation based on elapsed time, not render rate. The toggle
+        // also clears in-flight motion immediately.
         for t in self.items.iter_mut() {
+            if !sh.bounce {
+                t.bounce_t0 = None;
+                t.jump = None;
+                continue;
+            }
             if let Some(t0) = t.bounce_t0 {
-                if t0.elapsed() > Duration::from_millis(4000) {
+                if jump_lift(now.saturating_duration_since(t0).as_secs_f32(), LAUNCH_JUMPS, LAUNCH_HEIGHT).is_none() {
                     t.bounce_t0 = None;
                 }
             }
@@ -3451,8 +3622,7 @@ impl Dock {
                 let sz = size * a * (1.0 + 0.1 * hl);
                 let mut lift = 0.0f32;
                 if let Some(t0) = t.bounce_t0.filter(|_| sh.bounce) {
-                    let tt = t0.elapsed().as_secs_f32();
-                    lift = (std::f32::consts::PI * tt / 0.55).sin().abs() * b * 0.45;
+                    lift = jump_lift(t0.elapsed().as_secs_f32(), LAUNCH_JUMPS, LAUNCH_HEIGHT).unwrap_or(0.0) * b;
                 }
                 if let Some((t0, n, hgt)) = t.jump.filter(|_| sh.bounce) {
                     lift = lift.max(jump_lift(t0.elapsed().as_secs_f32(), n, hgt).unwrap_or(0.0) * b);
@@ -4562,7 +4732,7 @@ impl Dock {
                     if self.hit_key(x, y).as_deref() == Some(k.as_str()) {
                         if let Some(i) = self.index_of(&k).filter(|i| self.items[*i].kind == Kind::App) {
                             winlist::launch(&self.items[i].path.clone(), "");
-                            self.items[i].bounce_t0 = Some(Instant::now());
+                            if sh.bounce { self.items[i].start_launch(Instant::now()); }
                         }
                     }
                 }
@@ -4711,7 +4881,7 @@ impl Dock {
                     let p = t.path.clone();
                     winlist::launch(&p, "");
                     if sh.bounce {
-                        self.items[i].bounce_t0 = Some(Instant::now());
+                        self.items[i].start_launch(Instant::now());
                     }
                 }
             }
@@ -5148,10 +5318,10 @@ mod tests {
         assert!((peaks[0] - h).abs() < 0.01, "первый в полную высоту");
         assert!(peaks[1] < peaks[0] * 0.7 && peaks[2] < peaks[1] * 0.7, "затухают: {peaks:?}");
         let end = end.expect("прыжки кончаются");
-        assert!(end > 1.0 && end < 1.6, "длятся около 1.3 с: {end}");
+        assert!(end > 1.47 && end < 1.52, "длятся около 1.49 с: {end}");
         // один прыжок от бейджа
-        assert!(jump_lift(0.25, 1, 0.32).unwrap() > 0.3);
-        assert!(jump_lift(0.51, 1, 0.32).is_none());
+        assert!(jump_lift(0.31, 1, 0.32).unwrap() > 0.3);
+        assert!(jump_lift(0.63, 1, 0.32).is_none());
     }
 
     #[test]
@@ -5287,6 +5457,7 @@ mod tests {
             preview_on: false,
             preview_delay: crate::preview::DEFAULT_DELAY_MS,
             lock_icons: false,
+            square_icons: false,
             _watcher: None,
         }
     }
@@ -5303,6 +5474,37 @@ mod tests {
         assert!(first != sh.icon_key(path, path, Some(&win)));
         win.aumid = Some("Example.App_123456789abcd!App".into());
         assert!(matches!(sh.icon_key(path, path, Some(&win)).source, IconSource::Package(_)));
+    }
+
+    #[test]
+    fn dock_notification_identity_and_cooldown() {
+        let path = r"c:\discord\discord.exe";
+        assert_eq!(sender_rank("com.squirrel.Discord.Discord", "Discord", path, path, "Discord", &[]), 2);
+        assert_eq!(sender_rank("com.squirrel.Discord.Discord", "Discord", path, path, "Discord", &["com.squirrel.Discord.Discord"]), 4);
+        assert_eq!(sender_rank(r"C:\other\Discord.exe", "Discord", path, path, "Discord", &[]), 0);
+        assert_eq!(sender_rank("NotifyIconGeneratedAumid_125990", "Discord", path, path, "Discord", &[]), 1);
+        assert_eq!(sender_rank("Microsoft.WindowsMail_123456789abcd!App", "Mail", "aumid:microsoft.windowsmail_123456789abcd!app", "shell:AppsFolder\\microsoft.windowsmail_123456789abcd!app", "Mail", &[]), 4);
+        assert_eq!(sender_rank("Foreign.App_123456789abcd!App", "Mail", path, path, "Mail", &[]), 0);
+        assert_eq!(sender_rank("", "Mail", "c:\\gmail.exe", "c:\\gmail.exe", "Gmail", &[]), 0);
+        assert_eq!(unique_sender_index([(0,1),(1,1)].into_iter()), None);
+        assert_eq!(unique_sender_index([(0,1),(1,1),(2,4)].into_iter()), Some(2));
+        let now=Instant::now();
+        let mut item=Item::new(path,Kind::App,path,"Discord",true,Spring::unit(1.0,0.3,1.0));
+        assert!(item.request_attention(now, TOAST_JUMPS, TOAST_HEIGHT));
+        assert!(!item.request_attention(now + Duration::from_millis(100), 3, 0.8));
+        item.jump=None;
+        assert!(!item.request_attention(now + Duration::from_secs(2), TOAST_JUMPS, TOAST_HEIGHT));
+        assert!(item.request_attention(now + Duration::from_secs(3), TOAST_JUMPS, TOAST_HEIGHT));
+        item.start_launch(now + Duration::from_secs(4));
+        assert!(item.jump.is_none());
+        assert!(!item.request_attention(now + Duration::from_secs(5), TOAST_JUMPS, TOAST_HEIGHT));
+        assert!(jump_lift(0.31, LAUNCH_JUMPS, LAUNCH_HEIGHT).unwrap() >= 0.84);
+        assert!(jump_lift(0.31, TOAST_JUMPS, TOAST_HEIGHT).unwrap() >= 0.79);
+        assert!(jump_lift(0.86, TOAST_JUMPS, TOAST_HEIGHT).unwrap() < TOAST_HEIGHT);
+        assert!(jump_lift(1.0, TOAST_JUMPS, TOAST_HEIGHT).is_some());
+        assert!(jump_lift(1.12, TOAST_JUMPS, TOAST_HEIGHT).is_none());
+        assert!(jump_lift(1.0, LAUNCH_JUMPS, LAUNCH_HEIGHT).is_some());
+        assert!(jump_lift(1.12, LAUNCH_JUMPS, LAUNCH_HEIGHT).is_none());
     }
 
     #[test]
@@ -5561,6 +5763,9 @@ mod tests {
             sh.mag = 74.0;
             let mut d = Dock::new(hinst, hmon.0 as isize, mon, 1, &sh).expect("док");
             assert!(!IsWindowVisible(d.hwnd).as_bool());
+            // Use a purely synthetic backdrop, never the user's wallpaper/desktop.
+            d.glass = None;
+            d.backdrop = None;
             let s = d.s;
             let b = sh.size * s;
             // Finder, Discord (2 пинга), Telegram (5), программа только на втором экране, почта (140), корзина
@@ -5595,7 +5800,9 @@ mod tests {
             assert_eq!(badge(&d, "c:\\discord\\discord.exe"), 2, "у Discord два пинга");
             assert_eq!(badge(&d, "c:\\tg\\telegram.exe"), 5);
             assert_eq!(badge(&d, "c:\\yandex\\browser.exe"), 0, "браузер без бейджа");
-            assert_eq!(badge(&d, "c:\\mail\\mail.exe"), 140);
+            // Arbitrary title suffixes aren't trusted as unread counts.
+            // Non-chat apps nevertheless receive toast-driven motion below.
+            assert_eq!(badge(&d, "c:\\mail\\mail.exe"), 0);
             // первый подсчёт не прыгает
             assert!(d.items.iter().all(|t| t.jump.is_none()));
             let dir = format!("{}\\png", env!("CARGO_MANIFEST_DIR"));
@@ -5626,16 +5833,43 @@ mod tests {
             assert_eq!(d.items[tg].badge, 6);
             assert!(matches!(d.items[tg].jump, Some((_, 1, _))), "рост бейджа: один прыжок");
             d.items[tg].jump = None;
-            // 3. Discord мигает кнопкой: три прыжка; кадр на вершине первого
+            // 3. Incoming native or AquaShell toast, via the actual routing
+            // entry point, at the apex of its first prominent jump.
             let di = d.index_of("c:\\discord\\discord.exe").unwrap();
-            d.items[di].start_jump(3, 0.55);
-            d.items[di].jump = Some((Instant::now() - Duration::from_millis(250), 3, 0.55));
+            let mi = d.index_of("c:\\mail\\mail.exe").unwrap();
+            let now=Instant::now();
+            assert!(d.notification_attention(&sh, r"c:\mail\mail.exe", "Mail", now));
+            assert!(d.items[mi].jump.is_some());
+            d.items[mi].jump=None;
+            assert!(d.notification_attention(&sh, "com.squirrel.Discord.Discord", "Discord", now));
+            assert!(d.wants_frames());
+            assert!(!d.notification_attention(&sh, "com.squirrel.Discord.Discord", "Discord", now));
+            assert!(matches!(d.items[di].jump, Some((_, TOAST_JUMPS, _))));
+            d.items[di].jump = Some((Instant::now() - Duration::from_millis(310), TOAST_JUMPS, TOAST_HEIGHT));
             d.render(&sh);
             d.render(&sh);
             let px = read_back(&d.g);
             save_png(&px, w, h, &format!("{dir}\\badges_1_jump.png"));
             let ds2 = d.slots.iter().find(|q| q.key == "c:\\discord\\discord.exe").map(|q| q.top).unwrap();
-            assert!(ds.2 - ds2 > b * 0.45, "значок подпрыгнул: {} -> {}", ds.2, ds2);
+            assert!(ds.2 - ds2 > b * 0.70, "notification bounce: {} -> {}", ds.2, ds2);
+            assert!(ds2 >= 0.0, "jump apex clipped");
+            // 4. A fast launch must keep the first jump, even when its window
+            // is already visible at the next sync.
+            d.items[di].jump=None;
+            d.items[di].start_launch(Instant::now() - Duration::from_millis(310));
+            d.sync_items(&mut sh, &order);
+            assert!(d.items[di].bounce_t0.is_some(), "fast launch bounce was cancelled");
+            d.items[di].bounce_t0=Some(Instant::now() - Duration::from_millis(310));
+            d.render(&sh);
+            let px=read_back(&d.g);
+            save_png(&px,w,h,&format!("{dir}\\badges_2_launch_peak.png"));
+            let launch_top=d.slots.iter().find(|q|q.key=="c:\\discord\\discord.exe").unwrap().top;
+            assert!(ds.2-launch_top > b*0.75 && launch_top >= 0.0, "launch lift: {}",ds.2-launch_top);
+            d.items[di].bounce_t0=None;
+            sh.bounce=false;
+            assert!(!d.notification_attention(&sh, "com.squirrel.Discord.Discord", "Discord", Instant::now()+Duration::from_secs(10)));
+            sh.bounce=true;
+            println!("Synthetic D2D motion: notification {:.1}px, launch {:.1}px (base icon {:.1}px)", ds.2-ds2, ds.2-launch_top, b);
             // 4. увеличение под курсором над Discord: бейдж растёт вместе со значком
             d.items[di].jump = None;
             d.mouse = Some(((ds.0 + ds.1) / 2.0, ds.2 + b / 2.0));

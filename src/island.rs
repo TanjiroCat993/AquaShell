@@ -48,7 +48,8 @@ use windows_numerics::Matrix3x2;
 use crate::anim::{lerp, Spring};
 use crate::audio::{Audio, WM_APP_VOLUME};
 use crate::calls::{self, CallInfo, DiscordAction, Hotkey, WM_APP_CALL};
-use crate::claudeact::{self, ClaudeActivity};
+use crate::claudeact;
+use crate::agentstatus::{self, Activity as AgentActivity, Provider};
 use crate::gfx::{color, rect, Gfx};
 use crate::glass::{Glass, Params};
 use crate::media::{Cmd, Media, WM_APP_MEDIA};
@@ -104,8 +105,6 @@ const SUMMARY_MIN_W: f32 = 132.0;
 const SUMMARY_MIN_H: f32 = 22.0;
 const CALL_OPEN_H: f32 = 118.0;
 const CLAUDE_OPEN_H: f32 = 64.0;
-/// оранжевый Claude (#D97757)
-const CLAUDE: (f32, f32, f32) = (0.851, 0.467, 0.341);
 const RETRACT_H: f32 = 5.0;
 /// кнопок в раскрытой карточке не больше
 const NB: usize = 6;
@@ -342,6 +341,7 @@ pub struct Cfg {
     pub leave: Option<Hotkey>,
     /// показывать работу Claude (island_claude)
     pub claude: bool,
+    pub agents: bool,
 }
 
 impl Cfg {
@@ -367,6 +367,7 @@ impl Cfg {
             out: get(calls::DISCORD_OUT_KEY).and_then(|v| Hotkey::parse(&v)),
             leave: get(calls::DISCORD_LEAVE_KEY).and_then(|v| Hotkey::parse(&v)),
             claude: flag("island_claude"),
+            agents: get("island_agents").as_deref() == Some("1"),
         }
     }
 }
@@ -518,7 +519,7 @@ pub struct Notch {
     /// звонок (снимок calls.rs, обновляется в retarget)
     call: Option<CallInfo>,
     /// работа Claude (снимок claudeact.rs, обновляется в retarget)
-    claude: Option<ClaudeActivity>,
+    claude: Option<AgentActivity>,
     mic_transition: Option<(Instant, f32)>,
     out_transition: Option<(Instant, f32)>,
     mic_hint: bool,
@@ -945,7 +946,8 @@ impl Notch {
             }
         };
         self.call = call;
-        self.claude = if self.cfg.claude { claudeact::snapshot() } else { None };
+        let legacy = if self.cfg.claude { claudeact::snapshot().map(AgentActivity::from_claude) } else { None };
+        self.claude = agentstatus::snapshot(self.cfg.agents, legacy);
         if self.intro_step > 0 || self.exiting > 0 {
             return;
         }
@@ -2003,11 +2005,27 @@ impl Notch {
         }
     }
 
-    /// Значок Claude: оранжевая звёздочка (после ответа чуть тусклее).
+    /// Provider badge. Official OpenCode asset, fallback neutral lettermarks for restricted logos.
     fn draw_claude_mark(&self, rc: D2D_RECT_F, a: f32) {
-        let working = self.claude.as_ref().is_some_and(|c| c.working);
-        let k = if working { 1.0 } else { 0.7 };
-        self.text("\u{273B}", &self.fonts.title, rc, color(CLAUDE.0, CLAUDE.1, CLAUDE.2, a * k), DWRITE_TEXT_ALIGNMENT_CENTER);
+        let Some(c) = &self.claude else { return };
+        let col = c.provider.accent();
+        // Runtime registered Windows app icon; no copied trademark files or network requests.
+        if let Some(ic)=agentstatus::icon(c.provider) {
+            let props=D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat:D2D1_PIXEL_FORMAT{format:DXGI_FORMAT_B8G8R8A8_UNORM,alphaMode:D2D1_ALPHA_MODE_PREMULTIPLIED},
+                dpiX:96.0,dpiY:96.0,bitmapOptions:D2D1_BITMAP_OPTIONS_NONE,colorContext:std::mem::ManuallyDrop::new(None),
+            };
+            unsafe {
+                if let Ok(bmp)=self.g.d2d.CreateBitmap(D2D_SIZE_U{width:ic.w,height:ic.h},Some(ic.pixels.as_ptr() as *const _),ic.w*4,&props){
+                    let side=(rc.right-rc.left).min(rc.bottom-rc.top)*0.82;
+                    let x=(rc.left+rc.right-side)*0.5; let y=(rc.top+rc.bottom-side)*0.5;
+                    self.g.d2d.DrawBitmap(&bmp,Some(&rect(x,y,x+side,y+side)),a,D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,None,None);
+                    return;
+                }
+            }
+        }
+        let k=if c.working {1.0}else{0.7};
+        self.text(c.provider.glyph(), &self.fonts.sub, rc, color(col.0,col.1,col.2,a*k), DWRITE_TEXT_ALIGNMENT_CENTER);
     }
 
     fn draw_claude(&mut self, cx: f32, w: f32, h: f32, a: f32) {
@@ -2036,8 +2054,14 @@ impl Notch {
         let side = 18.0 * s;
         let a0 = Self::stagger(a, 0);
         self.draw_claude_mark(rect(l + 8.0 * s, cy - side / 2.0, l + 8.0 * s + side, cy + side / 2.0), a0);
-        self.text("Claude", &self.fonts.sub, rect(l + 30.0 * s, 0.0, r - 80.0 * s, h), color(1.0, 1.0, 1.0, 0.85 * a0), DWRITE_TEXT_ALIGNMENT_LEADING);
-        let (txt, col) = if c.working { (calls::fmt_duration(c.elapsed_secs()), CLAUDE) } else { ("Готово".to_string(), GREEN) };
+        // The compact status is the task itself, not just the provider name.
+        // Leave the timer untouched; the expanded view always has the full provider and detail.
+        let mut label=if c.working {c.action.clone()}else{c.provider.name().to_string()};
+        if c.total>1 {label=format!("{} · {}",c.total,label);}
+        let max_chars=((w/s-110.0)/7.0).floor().clamp(7.0,32.0) as usize;
+        if label.chars().count()>max_chars {label=label.chars().take(max_chars-1).collect::<String>()+"…";}
+        self.text(&label, &self.fonts.sub, rect(l + 30.0 * s, 0.0, r - 80.0 * s, h), color(1.0, 1.0, 1.0, 0.85 * a0), DWRITE_TEXT_ALIGNMENT_LEADING);
+        let (txt, col) = if c.working { (calls::fmt_duration(c.elapsed_secs()), c.provider.accent()) } else { ("Готово".to_string(), GREEN) };
         self.text(&txt, &self.fonts.sub, rect(r - 80.0 * s, 0.0, r - 10.0 * s, h), color(col.0, col.1, col.2, Self::stagger(a, 1)), DWRITE_TEXT_ALIGNMENT_TRAILING);
     }
 
@@ -2051,22 +2075,19 @@ impl Notch {
         let top = 10.0 * s;
         let av = 38.0 * s;
         let a0 = Self::stagger(a, 0);
-        unsafe {
-            self.brush.SetColor(&color(CLAUDE.0, CLAUDE.1, CLAUDE.2, 0.22 * a0));
+        let accent=c.provider.accent();
+        if c.provider != Provider::OpenCode && agentstatus::icon(c.provider).is_none() { unsafe {
+            self.brush.SetColor(&color(accent.0, accent.1, accent.2, 0.22 * a0));
             let e = D2D1_ELLIPSE { point: windows_numerics::Vector2 { x: l + pad + av / 2.0, y: top + av / 2.0 }, radiusX: av / 2.0, radiusY: av / 2.0 };
             self.g.d2d.FillEllipse(&e, &self.brush);
-        }
+        } }
         self.draw_claude_mark(rect(l + pad, top, l + pad + av, top + av), a0);
         let tx = l + pad + av + 11.0 * s;
-        let title = match c.sessions {
-            0 | 1 => "Claude".to_string(),
-            n if (2..=4).contains(&(n % 10)) && !(12..=14).contains(&(n % 100)) => format!("Claude · {n} сессии"),
-            n => format!("Claude · {n} сессий"),
-        };
+        let title = if c.total>1 {format!("{} · {}",c.provider.name(),c.total)}else{c.provider.name().to_string()};
         self.text(&title, &self.fonts.title, rect(tx, top + 1.0 * s, r - pad - 70.0 * s, top + 20.0 * s), color(1.0, 1.0, 1.0, Self::stagger(a, 1)), DWRITE_TEXT_ALIGNMENT_LEADING);
         let sub = if c.working { c.action.clone() } else { format!("Готово за {}", calls::fmt_duration(c.elapsed_secs())) };
         self.text(&sub, &self.fonts.sub, rect(tx, top + 20.0 * s, r - pad, top + 38.0 * s), color(1.0, 1.0, 1.0, 0.6 * Self::stagger(a, 2)), DWRITE_TEXT_ALIGNMENT_LEADING);
-        let (txt, col) = if c.working { (calls::fmt_duration(c.elapsed_secs()), CLAUDE) } else { ("\u{2713}".to_string(), GREEN) };
+        let (txt, col) = if c.working { (calls::fmt_duration(c.elapsed_secs()), accent) } else { ("\u{2713}".to_string(), GREEN) };
         self.text(&txt, &self.fonts.title, rect(r - pad - 70.0 * s, top, r - pad, top + 20.0 * s), color(col.0, col.1, col.2, Self::stagger(a, 1)), DWRITE_TEXT_ALIGNMENT_TRAILING);
     }
 
@@ -3193,6 +3214,7 @@ pub fn start(hinst: HINSTANCE) -> Result<()> {
     calls::start(hub, cfg.calls);
     // работа Claude: изменения приходят тем же сообщением, что и звонки (перерисовать чёлки)
     claudeact::start(hub, WM_APP_CALL);
+    agentstatus::start(hub, WM_APP_CALL);
     let places = places(&cfg);
     let mut notches = Vec::new();
     for p in &places {
@@ -3286,6 +3308,7 @@ pub fn shutdown() {
     // звук Discord, выключенный кнопками чёлки, вернуть до выхода
     calls::shutdown();
     claudeact::shutdown();
+    agentstatus::shutdown();
     let taken = ISL.with(|s| s.try_borrow_mut().ok().and_then(|mut g| g.take()));
     HUB.store(0, Ordering::Release);
     if let Some(mut isl) = taken {
@@ -3635,6 +3658,50 @@ mod tests {
         assert_eq!(target_geo(GeoIn { style: Style::Thin, summary: true, ..base }), g);
         let full_pill = target_geo(GeoIn { fullscreen: true, style: Style::Pill, ..base });
         assert_eq!((full_pill.h, full_pill.sh, full_pill.gap), (6.0, 0.0, 0.0));
+    }
+
+    /// Render four provider cards with synthetic data; hidden window, no live media/audio worker.
+    #[test]
+    fn agent_status_preview_png() {
+        unsafe {
+            let _=CoInitializeEx(None,COINIT_MULTITHREADED);
+            let hinst:HINSTANCE=GetModuleHandleW(None).expect("module").into();
+            register_classes(hinst);
+            let s=1.25f32;
+            let (w,h)=((WIN_W*s).round() as i32,(WIN_H*s).round() as i32);
+            let place=Place{hmon:0,mon:RECT{left:0,top:0,right:1920,bottom:1080},dpi:120,x:0,y:0,w,h,s};
+            let hwnd=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOREDIRECTIONBITMAP,CLASS,w!("AquaShell Agent Status Preview"),WS_POPUP,0,0,w,h,None,None,Some(hinst),None).expect("hidden window");
+            assert!(!IsWindowVisible(hwnd).as_bool());
+            let media=Rc::new(Media::empty_for_test());
+            let audio=Rc::new(RefCell::new(Audio::empty_for_test()));
+            let cfg=cfg_of(&[("island_agents","1"),("island_claude","0"),("notch_calls","0")],1.0);
+            let mut n=Notch::new(hwnd,place,cfg,media,audio,false).expect("notch");
+            let dir=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("png").join("agent-status");
+            std::fs::create_dir_all(&dir).unwrap();
+            let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            let data=[(Provider::Codex,"Обновляю нейросеть"),(Provider::Antigravity,"Проверяю интерфейс"),(Provider::Claude,"Анализирую тесты"),(Provider::OpenCode,"Собираю проект")];
+            for (provider,text) in data {
+                agentstatus::set_for_test(vec![AgentActivity{provider,working:true,since:now-42,until:None,action:text.into(),sessions:1,total:1}]);
+                for (suffix,stage) in [("_compact",Stage::Rest),("",Stage::Open{clicked:true})] {
+                    n.stage=stage;
+                    n.retarget();
+                    settle(&mut n);
+                    n.draw_frame();
+                    let px=read_back(&n.g);
+                    assert_eq!(n.view,View::Claude);
+                    assert_eq!(n.claude.as_ref().unwrap().provider,provider);
+                    assert!(px.chunks_exact(4).any(|p|p[3]>200&&p[0].max(p[1]).max(p[2])>100));
+                    let filename=format!("{:?}{suffix}.png",provider);
+                    save_png(&px,n.g.w,n.g.h,dir.join(filename).to_str().unwrap());
+                    assert!(!IsWindowVisible(hwnd).as_bool());
+                }
+            }
+            agentstatus::set_for_test(vec![]);
+            n.retarget();
+            assert!(n.claude.is_none());
+            drop(n);
+            let _=DestroyWindow(hwnd);
+        }
     }
 
     /// Скрытое окно чёлки (не показывается), все виды в PNG и общий лист на синеватом фоне

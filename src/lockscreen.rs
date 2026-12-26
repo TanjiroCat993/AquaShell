@@ -583,7 +583,7 @@ fn load_account_container(wic: &IWICImagingFactory, path: &Path) -> Option<IWICB
     }
 }
 
-fn user_sid() -> Option<String> {
+pub(crate) fn user_sid() -> Option<String> {
     unsafe {
         let mut token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), windows::Win32::Security::TOKEN_QUERY, &mut token).ok()?;

@@ -169,7 +169,11 @@ fn listen() -> Result<()> {
     let mut fails = 0;
     let mut known_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     while !STOP.load(Ordering::Acquire) {
-        if !ENABLED.load(Ordering::Acquire) {
+        let banners_on = ENABLED.load(Ordering::Acquire);
+        let dock_on = crate::dock::toast_attention_enabled();
+        // Keep the existing permitted listener available for native Windows
+        // notifications if dock attention is enabled even when custom banners are off.
+        if !banners_on && !dock_on {
             seen.clear();
             baseline = false;
             std::thread::sleep(Duration::from_millis(500));
@@ -187,17 +191,32 @@ fn listen() -> Result<()> {
         match l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|op| op.join()) {
             Ok(list) => {
                 fails = 0;
-                listener_ready(true); // first successful baseline, not merely access granted
+                listener_ready(banners_on); // native banner replacement only if custom banners are enabled
                 let mut now: std::collections::HashSet<u32> = std::collections::HashSet::new();
                 let mut fresh = Vec::new();
+                let mut attention = false;
                 for n in &list {
                     let Ok(id) = n.Id() else { continue };
                     now.insert(id);
                     if baseline && !seen.contains(&id) {
-                        if let Some(inc) = read_notification(&n) {
-                            if !native_banners::permits_popup(&inc.aumid) { continue; }
-                            if known_keys.insert(inc.aumid.clone()) { native_banners::new_sender(&inc.aumid); }
-                            fresh.push(inc);
+                        // Read only sender metadata for attention. No message
+                        // text or logos are pulled when the custom renderer is off.
+                        let (aumid, app) = match n.AppInfo() {
+                            Ok(ai) => (
+                                ai.AppUserModelId().map(|s| s.to_string_lossy()).unwrap_or_default(),
+                                ai.DisplayInfo().and_then(|d| d.DisplayName()).map(|s| s.to_string_lossy()).unwrap_or_default(),
+                            ),
+                            Err(_) => (String::new(), String::new()),
+                        };
+                        if !native_banners::permits_popup(&aumid) { continue; }
+                        if dock_on {
+                            attention |= crate::dock::queue_toast_attention(&aumid, &app);
+                        }
+                        if banners_on {
+                            if let Some(inc) = read_notification(&n) {
+                                if known_keys.insert(inc.aumid.clone()) { native_banners::new_sender(&inc.aumid); }
+                                fresh.push(inc);
+                            }
                         }
                     }
                 }
@@ -207,6 +226,8 @@ fn listen() -> Result<()> {
                     if let Ok(mut q) = QUEUE.lock() {
                         q.extend(fresh);
                     }
+                    wake_main();
+                } else if attention {
                     wake_main();
                 }
             }

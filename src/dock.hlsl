@@ -114,6 +114,9 @@ float4 PSMain(VSOutput input) : SV_Target0
     float2 p = px - PanelCenter;
     float lq = saturate(Liquid);
     float op = saturate(Opacity);
+    // Only the dock's Liquid Glass transition gets the polish. All established
+    // popup styles (and the fully matte/reduced-transparency path) stay intact.
+    float polish = lq * (1.0 - saturate(PopupBackdrop)) * (1.0 - saturate(Matte));
 
     float sd = PanelSDF(p, h, r);
     float aa = clamp(fwidth(sd), 0.75, 1.5);
@@ -140,13 +143,17 @@ float4 PSMain(VSOutput input) : SV_Target0
 
     float hScale = clamp(log2(max(2.0 * h.y, 8.0) / 60.0), -2.0, 2.0);
     float lvl = lerp(lerp(5.0, 2.5, lq) + hScale, 4.0 + log2(dpi), Popup);
+    // Reveal more of the backdrop's texture when the glass transitions in.
+    // The blurred disk still uses the same 13 texture samples.
+    lvl -= 0.62 * polish;
 
     // ---- линза у краёв: выборка смещается внутрь вдоль нормали ----
-    float band = min(lerp(11.0, 7.0, Popup) * dpi, minHalf * 0.8);
+    float band = min((lerp(11.0, 7.0, Popup) + 2.5 * polish) * dpi, minHalf * 0.8);
     float edge = 1.0 - smoothstep(0.0, band, depth);
     float2 avail = min(px - SampleBounds.xy, SampleBounds.zw - px);
     float edgeSafe = smoothstep(0.0, 7.0 * dpi, min(avail.x, avail.y));
-    float bend = lerp(6.0, 2.8, Popup) * dpi * lq;
+    // A broad, tapered bevel gives a visible bend to straight wallpaper lines.
+    float bend = (lerp(6.0, 2.8, Popup) * lq + 6.5 * polish) * dpi;
     float3 tint = float3(28.0, 28.0, 32.0) / 255.0;
     float3 col = tint;
     [branch]
@@ -156,7 +163,11 @@ float4 PSMain(VSOutput input) : SV_Target0
         float sat = lerp(1.10, 0.96, Popup);
         sampled = max(lerp(Luma(sampled).xxx, sampled, sat), 0.0);
         float panelTint = lerp(0.48, 0.68, smoothstep(0.18, 0.85, Luma(sampled)));
-        sampled = lerp(sampled, tint, lerp(lerp(0.38, 0.20, lq), panelTint, Popup));
+        float dockTint = lerp(0.38, 0.20, lq);
+        // Keep bright wallpaper legible under the translucent surface without
+        // making it too pale behind the app icons.
+        float clarity = lerp(0.075, 0.035, smoothstep(0.30, 0.85, Luma(sampled))) * polish;
+        sampled = lerp(sampled, tint, lerp(dockTint - clarity, panelTint, Popup));
         // Кадр с защищённым содержимым может вернуть чёрные пиксели.
         sampled = max(sampled, tint * (0.90 * PopupBackdrop));
         col = lerp(sampled, tint, Matte);
@@ -173,7 +184,7 @@ float4 PSMain(VSOutput input) : SV_Target0
     // ---- матовая кромка 1px: сверху ярче, снизу слабее ----
     float rim1 = 1.0 - smoothstep(0.0, 1.0 * dpi + 0.35, depth);
     float topness = saturate(-n.y * 0.5 + 0.5);         // 1 сверху, 0 снизу
-    float rimA = lerp(0.04, 0.14, topness);
+    float rimA = lerp(0.04, 0.14, topness) + polish * lerp(0.025, 0.055, topness);
     col = lerp(col, float3(1.0, 1.0, 1.0), rimA * rim1);
 
     // ---- блики жидкого стекла: дуга сверху-слева, слабее снизу-справа ----
@@ -186,11 +197,17 @@ float4 PSMain(VSOutput input) : SV_Target0
         float br = saturate(0.55 + 0.40 * (q.x + q.y));
         float facing = saturate(dot(n, L));
         float back = saturate(dot(n, -L));
-        float thin = 1.0 - smoothstep(0.2 * dpi, 1.35 * dpi, depth);
+        float thin = 1.0 - smoothstep(0.2 * dpi, (1.35 + 0.6 * polish) * dpi, depth);
         float specTL = pow(facing, 3.0) * lerp(0.30, 1.0, tl);
         float specBR = pow(back, 3.0) * lerp(0.25, 1.0, br);
-        float spec = thin * (0.33 * specTL + 0.11 * specBR) * lerp(1.0, 0.6, Popup);
+        float spec = thin * ((0.33 + 0.20 * polish) * specTL + (0.11 + 0.10 * polish) * specBR) * lerp(1.0, 0.6, Popup);
         col = lerp(col, float3(1.0, 1.0, 1.0), saturate(spec * lq));
+        // The narrow inner reflection suggests a thick polished glass bevel.
+        // Unlike bloom, it never spreads into the content or outside the panel.
+        float bevel = smoothstep(0.75 * dpi, 1.6 * dpi, depth) *
+                      (1.0 - smoothstep(1.6 * dpi, 3.8 * dpi, depth));
+        float reflection = bevel * polish * (0.09 * specTL + 0.06 * specBR);
+        col = lerp(col, float3(1.0, 1.0, 1.0), reflection);
 
         // мягкое пятно света вокруг курсора
         [branch]

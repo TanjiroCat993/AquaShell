@@ -6,6 +6,11 @@
 //! Claude из MSIX, и LOCALAPPDATA у него виртуализирован). В stdout хук ничего не пишет (stdout части
 //! хуков уходит обратно в Claude) и всегда выходит с кодом 0.
 //!
+//! В файле сессии только то, что нужно чёлке: состояние, событие, имя инструмента, короткое
+//! описание действия и время. Рабочую папку (cwd) и другие пути не пишем. По Stop файл остаётся
+//! («Готово» ещё 10 секунд), по SessionEnd удаляется. Папке island ставятся права только для
+//! текущего пользователя (без Everyone и без наследования от профиля).
+//!
 //! Чёлка следит за папкой через FindFirstChangeNotificationW: в покое поток спит, просыпается от
 //! изменения файлов, а пока что-то показано, ещё раз в секунду (таймеры «готово» и устаревания).
 
@@ -57,9 +62,72 @@ pub fn snapshot() -> Option<ClaudeActivity> {
     STATE.lock().ok()?.clone()
 }
 
-fn sessions_dir() -> Option<String> {
+/// Длина описания действия в файле сессии (в чёлке строка всё равно короткая).
+const DETAIL_MAX: usize = 60;
+
+fn island_dir() -> Option<String> {
     let home = std::env::var("USERPROFILE").ok().filter(|v| !v.is_empty())?;
-    Some(format!("{home}\\.claude\\island\\sessions"))
+    Some(format!("{home}\\.claude\\island"))
+}
+
+fn sessions_dir() -> Option<String> {
+    island_dir().map(|dir| format!("{dir}\\sessions"))
+}
+
+/// Права на папку island только для текущего пользователя: защищённый DACL с одной записью
+/// (полный доступ, наследуется вложенными папками и файлами). Everyone и права, унаследованные
+/// от профиля, убираются; SetNamedSecurityInfoW сам переносит новые права на уже лежащие файлы.
+pub(crate) fn restrict_to_user(dir: &str) -> Result<(), String> {
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows::Win32::Security::{
+        GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    };
+    let sid = crate::lockscreen::user_sid().ok_or("SID пользователя не прочитался")?;
+    let sddl: Vec<u16> = format!("D:P(A;OICI;FA;;;{sid})").encode_utf16().chain(Some(0)).collect();
+    let path: Vec<u16> = dir.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(sddl.as_ptr()), SDDL_REVISION_1, &mut sd, None)
+            .map_err(|e| format!("SDDL ({:#x})", e.code().0))?;
+        let mut present = windows::core::BOOL(0);
+        let mut defaulted = windows::core::BOOL(0);
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let result = match GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) {
+            Ok(()) if present.as_bool() && !dacl.is_null() => {
+                let code = SetNamedSecurityInfoW(
+                    PCWSTR(path.as_ptr()),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    None,
+                    None,
+                    Some(dacl as *const ACL),
+                    None,
+                );
+                if code == ERROR_SUCCESS {
+                    Ok(())
+                } else {
+                    Err(format!("SetNamedSecurityInfoW ({})", code.0))
+                }
+            }
+            _ => Err("DACL не собрался".to_string()),
+        };
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        result
+    }
+}
+
+/// Создать папку сессий; если папки island ещё не было, сразу закрыть её от других пользователей.
+fn ensure_dirs() -> Option<String> {
+    let island = island_dir()?;
+    let sessions = sessions_dir()?;
+    let fresh = !std::path::Path::new(&island).exists();
+    std::fs::create_dir_all(&sessions).ok()?;
+    if fresh {
+        let _ = restrict_to_user(&island);
+    }
+    Some(sessions)
 }
 
 fn now_ms() -> u64 {
@@ -85,8 +153,14 @@ fn hook(event_arg: Option<&str>) {
     let event = v.get("hook_event_name").str().map(str::to_string).or_else(|| event_arg.map(str::to_string)).unwrap_or_default();
     let sid: String = v.get("session_id").str().unwrap_or("default").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(80).collect();
     let sid = if sid.is_empty() { "default".to_string() } else { sid };
-    let Some(dir) = sessions_dir() else { return };
-    let _ = std::fs::create_dir_all(&dir);
+    if event == "SessionEnd" {
+        // Сессия закрыта: файл больше не нужен. По Stop не удаляем, иначе «Готово» пропадёт сразу.
+        if let Some(dir) = sessions_dir() {
+            let _ = std::fs::remove_file(format!("{dir}\\{sid}.json"));
+        }
+        return;
+    }
+    let Some(dir) = ensure_dirs() else { return };
     let path = format!("{dir}\\{sid}.json");
     let old = std::fs::read_to_string(&path).ok().and_then(|t| json::parse(&t));
     let old_started = old.as_ref().and_then(|o| o.get("started_at").num()).map(|n| n as u64);
@@ -112,7 +186,7 @@ fn hook(event_arg: Option<&str>) {
             }
             ("working", "Ждёт подтверждения".to_string(), old_started.unwrap_or(now))
         }
-        "Stop" | "SessionEnd" | "StopFailure" => {
+        "Stop" | "StopFailure" => {
             if old.is_none() {
                 return;
             }
@@ -120,20 +194,23 @@ fn hook(event_arg: Option<&str>) {
         }
         _ => return,
     };
-    let cwd = v.get("cwd").str().filter(|c| !c.is_empty()).or_else(|| old.as_ref().and_then(|o| o.get("cwd").str())).unwrap_or("");
-    let body = format!(
-        "{{\"state\":{},\"event\":{},\"tool\":{},\"detail\":{},\"started_at\":{started},\"updated_at\":{now},\"cwd\":{}}}",
-        json::esc(state),
-        json::esc(&event),
-        json::esc(&tool),
-        json::esc(&detail),
-        json::esc(cwd)
-    );
+    let body = session_body(state, &event, &tool, &detail, started, now);
     // атомарная замена: читатель никогда не видит полфайла
     let tmp = format!("{path}.{}.tmp", std::process::id());
     if std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, &path).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
+}
+
+/// JSON файла сессии: без cwd и путей, описание действия не длиннее DETAIL_MAX символов.
+fn session_body(state: &str, event: &str, tool: &str, detail: &str, started: u64, now: u64) -> String {
+    format!(
+        "{{\"state\":{},\"event\":{},\"tool\":{},\"detail\":{},\"started_at\":{started},\"updated_at\":{now}}}",
+        json::esc(state),
+        json::esc(event),
+        json::esc(&short(tool, 40)),
+        json::esc(&short(detail, DETAIL_MAX))
+    )
 }
 
 fn file_name(p: &str) -> String {
@@ -203,6 +280,13 @@ fn notify() {
 
 fn watch(dir: String) {
     let _ = std::fs::create_dir_all(&dir);
+    // Старые установки: папка создана до этой версии и наследует права профиля (там бывает Everyone).
+    if let Some(island) = island_dir() {
+        match restrict_to_user(&island) {
+            Ok(()) => crate::log("Claude: папка сессий доступна только текущему пользователю"),
+            Err(e) => crate::log(&format!("Claude: права папки сессий не поменялись: {e}")),
+        }
+    }
     let wdir: Vec<u16> = dir.encode_utf16().chain(Some(0)).collect();
     let change = unsafe { FindFirstChangeNotificationW(PCWSTR(wdir.as_ptr()), false, FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME) };
     let change = match change {
@@ -296,5 +380,46 @@ mod tests {
         assert_eq!(describe("Edit", &v), "Правит settings.rs");
         assert_eq!(describe("Grep", &Val::Null), "Ищет в файлах");
         assert_eq!(describe("Bash", &Val::Null), "Запускает команду");
+    }
+
+    #[test]
+    fn session_file_has_no_paths() {
+        let long = format!("Правит {}.rs", "очень_длинное_имя_файла_".repeat(8));
+        let body = session_body("working", "PreToolUse", "Edit", &long, 1, 2);
+        let v = json::parse(&body).unwrap();
+        assert!(v.get("cwd").str().is_none());
+        assert!(!body.contains("cwd"));
+        assert!(v.get("detail").str().unwrap().chars().count() <= DETAIL_MAX);
+        assert_eq!(v.get("state").str(), Some("working"));
+        assert_eq!(v.get("started_at").num(), Some(1.0));
+    }
+
+    #[test]
+    fn island_acl_only_current_user() {
+        use windows::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+        use windows::Win32::Security::{ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+        let root = std::env::temp_dir().join(format!("aqua-island-acl-{}", std::process::id()));
+        let file = root.join("sessions").join("t.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "{}").unwrap();
+        let result = restrict_to_user(root.to_str().unwrap());
+        // сколько записей в DACL (после смены прав: одна, текущий пользователь)
+        let aces = |p: &std::path::Path| unsafe {
+            let w: Vec<u16> = p.to_str().unwrap().encode_utf16().chain(Some(0)).collect();
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            let code = GetNamedSecurityInfoW(PCWSTR(w.as_ptr()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, None, None, Some(&mut dacl), None, &mut sd);
+            let n = (code == ERROR_SUCCESS && !dacl.is_null()).then(|| (*dacl).AceCount);
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+            n
+        };
+        let (dir_aces, file_aces) = (aces(&root), aces(&file));
+        // файл после смены прав по-прежнему читается и переписывается
+        let rw = std::fs::write(&file, "{\"a\":1}").is_ok() && std::fs::read_to_string(&file).is_ok();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(dir_aces, Some(1));
+        assert_eq!(file_aces, Some(1));
+        assert!(rw);
     }
 }

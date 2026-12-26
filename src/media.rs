@@ -114,6 +114,11 @@ pub struct Media {
 }
 
 impl Media {
+    #[cfg(test)]
+    pub(crate) fn empty_for_test() -> Media {
+        let (tx, _) = channel::<Request>();
+        Media { state: Arc::new(Mutex::new(MediaState::default())), tx }
+    }
     pub fn start(hwnd: HWND) -> Media {
         let state = Arc::new(Mutex::new(MediaState::default()));
         let (tx, rx) = channel::<Request>();

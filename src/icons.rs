@@ -33,6 +33,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ICONINFO, ICON_BIG, ICON_SMALL, ICON_SMALL2, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_GETICON,
 };
 
+#[path = "icon_palette.rs"]
+mod palette;
+pub use palette::{IconMode, IconLook, parse_rgb, rgb_hex, choose_custom_color, render as style_icon};
+
 /// Пиксели 32bpp premultiplied BGRA, сверху вниз, строка = w*4 байт.
 #[derive(Clone)]
 pub struct Icon {
@@ -849,6 +853,186 @@ fn dock_shape(mut ic: Icon) -> Icon {
     ic
 }
 
+// ---------------------------------------------------------------- «Квадратные значки» (как в macOS Tahoe)
+
+/// Настройка «Квадратные значки»: круглый значок (Discord, Telegram, Happ) или значок с прозрачными
+/// краями вписываем в скруглённый квадрат (суперэллипс) с подложкой. Квадраты на всю площадь
+/// и готовые скруглённые квадраты не трогаем. Форму определяем по альфе: углы, контур, кольцо внутри.
+/// Считается один раз при загрузке значка, результат хранит кеш вызывающего (кеш значков дока).
+/// Rounded-square mask for Windows shortcut .ico files, including already square art.
+pub fn system_squircle(ic: Icon) -> Icon {
+    let mut out = squarify(ic);
+    if out.w == out.h && out.w >= 16 && out.pixels.len() == (out.w * out.h * 4) as usize { mask_squircle(&mut out); }
+    out
+}
+
+pub fn squarify(ic: Icon) -> Icon {
+    if ic.w == 0 || ic.h == 0 || ic.pixels.len() < (ic.w * ic.h * 4) as usize {
+        return ic;
+    }
+    // неквадратную картинку сначала вписываем в квадрат с прозрачными полями
+    let ic = if ic.w == ic.h {
+        ic
+    } else {
+        match fit(ic.clone(), ic.w.max(ic.h)) {
+            Some(s) => s,
+            None => return ic,
+        }
+    };
+    let side = ic.w;
+    if side < 16 {
+        return ic;
+    }
+    let shape = classify_icon(&ic);
+    if matches!(shape, IconShape::Square | IconShape::Rounded) || fills_square(&ic) {
+        return ic;
+    }
+    let mut out = Icon { w: side, h: side, pixels: vec![0; (side * side * 4) as usize] };
+    // светлая или тёмная нейтральная подложка: нужна тонкая кромка
+    let mut rim = None;
+    match shape {
+        // край почти сплошной и одного цвета: продолжаем его до краёв квадрата
+        IconShape::ExtendEdges { bounds, color } => {
+            let art = crop_icon(&ic, bounds);
+            draw_centered(&mut out, &art, |_| color);
+        }
+        _ => {
+            let Some(cut @ (_, t, _, b)) = content_box(&ic) else { return ic };
+            let contour = alpha_box(&ic, CONTOUR_ALPHA).unwrap_or(cut);
+            let art = crop_icon(&ic, cut);
+            let art_side = art.w.max(art.h) as f32;
+            if let Some(fill) = round_fill(&ic, contour) {
+                // свой круглый фон: заливаем сквиркл его цветом (с вертикальным градиентом),
+                // край круга сливается с подложкой и остаётся только рисунок
+                let inner = ((side as f32 * 0.96).round() as u32).clamp(1, side);
+                let k = inner as f32 / art_side;
+                let cy = (t + b) as f32 / 2.0;
+                let half = side as f32 / 2.0;
+                let Some(art) = fit(art, inner) else { return ic };
+                draw_centered(&mut out, &art, |y| fill.at(cy + (y as f32 + 0.5 - half) / k));
+            } else {
+                // прозрачный рисунок без своего фона: нейтральная плитка, значок на 76% стороны
+                let (top, bottom) = tile_gradient(&art);
+                let inner = ((side as f32 * 0.76).round() as u32).clamp(1, side);
+                let Some(art) = fit(art, inner) else { return ic };
+                draw_centered(&mut out, &art, |y| {
+                    let t = y as f32 / (side - 1) as f32;
+                    [(top + (bottom - top) * t).round() as u8; 3]
+                });
+                rim = Some(top > 128.0);
+            }
+        }
+    }
+    if let Some(light) = rim {
+        squircle_rim(&mut out, light);
+    }
+    mask_squircle(&mut out);
+    out
+}
+
+/// Квадрат на всю площадь: все четыре угловых участка (1/16 стороны) почти сплошь непрозрачны.
+fn fills_square(ic: &Icon) -> bool {
+    let n = ic.w.min(ic.h);
+    let patch = (n / 16).max(2).min(n);
+    [(0, 0), (ic.w - patch, 0), (0, ic.h - patch), (ic.w - patch, ic.h - patch)].iter().all(|&(x0, y0)| {
+        let solid = (y0..y0 + patch)
+            .map(|y| (x0..x0 + patch).filter(|&x| icon_pixel(ic, x, y)[3] > CONTOUR_ALPHA).count())
+            .sum::<usize>();
+        solid * 4 >= (patch * patch) as usize * 3
+    })
+}
+
+/// Цвет подложки по вертикали: base + slope * y (y в пикселях исходной картинки).
+struct RoundFill {
+    base: [f32; 3],
+    slope: [f32; 3],
+}
+
+impl RoundFill {
+    fn at(&self, y: f32) -> [u8; 3] {
+        [0, 1, 2].map(|c| (self.base[c] + self.slope[c] * y).round().clamp(0.0, 255.0) as u8)
+    }
+}
+
+/// Значок на собственном круглом фоне: кольца на 80% и 88% вписанного эллипса почти целиком
+/// непрозрачны и одного цвета (допускаем плавный вертикальный градиент, как у Telegram).
+/// Возвращает цвет фона; None, если кольцо прозрачное (звезда, треугольник) или пёстрое (Chrome).
+fn round_fill(ic: &Icon, (l, t, r, b): IconBounds) -> Option<RoundFill> {
+    let (w, h) = ((r - l) as f32, (b - t) as f32);
+    if w.min(h) < 16.0 || (w - h).abs() > w.max(h) * 0.1 {
+        return None;
+    }
+    let (cx, cy) = ((l + r) as f32 / 2.0, (t + b) as f32 / 2.0);
+    const STEPS: usize = 96;
+    let mut samples: Vec<(f32, [f32; 3])> = Vec::with_capacity(STEPS * 2);
+    let mut total = 0usize;
+    for ring in [0.80f32, 0.88] {
+        for i in 0..STEPS {
+            let a = i as f32 * std::f32::consts::TAU / STEPS as f32;
+            let x = (cx + a.cos() * ring * w / 2.0).clamp(l as f32, (r - 1) as f32) as u32;
+            let y = (cy + a.sin() * ring * h / 2.0).clamp(t as f32, (b - 1) as f32) as u32;
+            total += 1;
+            let p = icon_pixel(ic, x, y);
+            if p[3] >= OPAQUE_ALPHA {
+                let alpha = f32::from(p[3]);
+                samples.push((y as f32, [p[0], p[1], p[2]].map(|c| f32::from(c.min(p[3])) * 255.0 / alpha)));
+            }
+        }
+    }
+    if samples.is_empty() || samples.len() * 100 < total * 90 {
+        return None;
+    }
+    // наименьшие квадраты по y для каждого канала
+    let n = samples.len() as f32;
+    let my = samples.iter().map(|s| s.0).sum::<f32>() / n;
+    let vy = samples.iter().map(|s| (s.0 - my).powi(2)).sum::<f32>().max(1e-3);
+    let mut base = [0f32; 3];
+    let mut slope = [0f32; 3];
+    for c in 0..3 {
+        let mc = samples.iter().map(|s| s.1[c]).sum::<f32>() / n;
+        let cov = samples.iter().map(|s| (s.0 - my) * (s.1[c] - mc)).sum::<f32>();
+        slope[c] = cov / vy;
+        base[c] = mc - slope[c] * my;
+    }
+    let fill = RoundFill { base, slope };
+    let close = samples
+        .iter()
+        .filter(|(y, col)| {
+            let want = fill.at(*y);
+            (0..3).all(|c| (col[c] - f32::from(want[c])).abs() <= 36.0)
+        })
+        .count();
+    (close * 100 >= samples.len() * 85).then_some(fill)
+}
+
+/// Тонкая кромка по краю сквиркла: светлую плитку слегка затемняем, тёмную слегка осветляем,
+/// чтобы подложка не сливалась со стеклом дока. Зовётся до mask_squircle, пиксели ещё непрозрачны.
+fn squircle_rim(ic: &mut Icon, light: bool) {
+    let half = ic.w as f32 / 2.0;
+    let width = (ic.w as f32 / 64.0).max(1.0);
+    let strength = if light { 0.10 } else { 0.14 };
+    for (y, row) in ic.pixels.chunks_exact_mut(ic.w as usize * 4).enumerate() {
+        let ay = ((y as f32 + 0.5 - half) / half).abs();
+        let y4 = ay.powi(4);
+        for (x, p) in row.chunks_exact_mut(4).enumerate() {
+            let ax = ((x as f32 + 0.5 - half) / half).abs();
+            let x4 = ax.powi(4);
+            let slope = 5.0 * x4.hypot(y4);
+            let distance = (1.0 - (ax * x4 + ay * y4)) * half / slope.max(0.001);
+            if !(0.0..width).contains(&distance) {
+                continue;
+            }
+            let k = strength * (1.0 - distance / width);
+            // после draw_centered альфа везде 255, осветляем к белому
+            for c in &mut p[..3] {
+                let v = f32::from(*c);
+                let nv = if light { v * (1.0 - k) } else { v + (255.0 - v) * k };
+                *c = nv.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
 /// Значок занимает малую часть картинки (оболочка кладёт 32/48 px в прозрачный квадрат 256):
 /// вырезаем квадрат вокруг содержимого с небольшим полем, иначе возвращаем как есть.
 fn unbox(ic: Icon) -> Icon {
@@ -1280,6 +1464,77 @@ fn package_logo_for_aumid(aumid: &str, size: u32) -> Option<Icon> {
     let (family, app) = aumid.trim().split_once('!')?;
     let root = package_root_of_family(family)?;
     package_logo(&root, Some(app), None, size)
+}
+
+/// Картинка из памяти (PNG/ICO/BMP, например логотип из уведомления) в плитке дока и исходная сторона в px.
+pub fn from_bytes(data: &[u8], size: u32) -> Option<(Icon, u32)> {
+    if size == 0 || data.is_empty() {
+        return None;
+    }
+    let ic = decode_png_bytes(data)?;
+    let side = ic.w.min(ic.h);
+    Some((fit_dock(ic, size)?, side))
+}
+
+/// IconUri из Software\Classes\AppUserModelId\<AUMID> (сначала HKCU, потом HKLM): так Windows сама
+/// находит значок уведомлений непакетных программ (Firefox, Gemini, системные Windows.SystemToast.*).
+fn registered_icon_uri(aumid: &str) -> Option<String> {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    if aumid.is_empty() || aumid.contains(['\\', '/']) {
+        return None;
+    }
+    let sub = wide(&format!("Software\\Classes\\AppUserModelId\\{aumid}"));
+    let val = wide("IconUri");
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        let mut data = [0u16; 1024];
+        let mut cb = (data.len() * 2) as u32;
+        // SAFETY: буфер фиксированного размера, строки с нулём на конце
+        let ok = unsafe { RegGetValueW(root, PCWSTR(sub.as_ptr()), PCWSTR(val.as_ptr()), RRF_RT_REG_SZ, None, Some(data.as_mut_ptr() as *mut c_void), Some(&mut cb)) }.is_ok();
+        if ok {
+            let len = data.iter().position(|&c| c == 0).unwrap_or(data.len());
+            let s = String::from_utf16_lossy(&data[..len]).trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+/// Значок по зарегистрированному IconUri AUMID: картинка на диске или «файл,номер» из ресурсов.
+/// ms-resource:// и прочие URI пакетов не читаем (для пакетов есть for_aumid).
+pub fn for_registered_aumid(aumid: &str, size: u32) -> Option<Icon> {
+    if size == 0 {
+        return None;
+    }
+    let uri = expand_env(&registered_icon_uri(aumid)?);
+    let uri = uri.strip_prefix("file:///").map(|s| s.replace('/', "\\")).unwrap_or(uri);
+    if uri.starts_with('@') || uri.contains("://") {
+        return None;
+    }
+    let exists = |f: &str| std::path::Path::new(f.trim().trim_matches('"')).is_file();
+    let ic = match parse_spec(&uri)? {
+        IconSpec::Res(f, i) if exists(&f) && i != 0 => from_resource(&f, i, size),
+        IconSpec::Res(f, _) if exists(&f) => for_path(&f, size),
+        IconSpec::File(f) if exists(&f) && is_res_file(&f) => for_path(&f, size),
+        IconSpec::File(f) if exists(&f) => read_icon_file(&f, size).and_then(|ic| fit_dock(ic, size)),
+        _ => None,
+    }?;
+    Some(sourced(ic, aumid, "IconUri из AppUserModelId"))
+}
+
+/// Общий значок «приложение» из оболочки (SIID_APPLICATION), когда своего не нашлось.
+pub fn generic_app(size: u32) -> Option<Icon> {
+    use windows::Win32::UI::Shell::{SHGetStockIconInfo, SHGSI_ICONLOCATION, SHSTOCKICONINFO, SIID_APPLICATION};
+    let mut info = SHSTOCKICONINFO { cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32, ..Default::default() };
+    // SAFETY: структура с верным cbSize, дескрипторов не получаем (только путь и номер)
+    unsafe { SHGetStockIconInfo(SIID_APPLICATION, SHGSI_ICONLOCATION, &mut info) }.ok()?;
+    let len = info.szPath.iter().position(|&c| c == 0).unwrap_or(info.szPath.len());
+    let path = String::from_utf16_lossy(&info.szPath[..len]);
+    if path.is_empty() {
+        return None;
+    }
+    from_resource(&expand_env(&path), info.iIcon, size)
 }
 
 // ---------------------------------------------------------------- свои иконки (icons.txt)
@@ -2295,5 +2550,42 @@ mod tests {
         let out = format!("{}\\icons_dock_before_after.png", env!("CARGO_MANIFEST_DIR"));
         assert!(save_png(&Icon { w, h, pixels: sheet }, &out));
         println!("PNG: {out}");
+    }
+
+    #[test]
+    fn squarify_fills_round_icons_and_keeps_squares() {
+        init();
+        // круг со своим фоном и белым знаком в середине: сквиркл цвета круга
+        let mut round = disc(128, (88, 101, 242));
+        for y in 54..74u32 {
+            for x in 54..74u32 {
+                let i = ((y * 128 + x) * 4) as usize;
+                round.pixels[i..i + 4].copy_from_slice(&[255; 4]);
+            }
+        }
+        let out = squarify(round);
+        assert_eq!((out.w, out.h), (128, 128));
+        assert_eq!(icon_pixel(&out, 0, 0), &[0; 4]);
+        let edge = icon_pixel(&out, 64, 2);
+        assert!(edge[3] == 255 && edge[0].abs_diff(242) <= 6 && edge[1].abs_diff(101) <= 6 && edge[2].abs_diff(88) <= 6, "{edge:?}");
+        assert!(icon_pixel(&out, 64, 64).iter().all(|&c| c >= 250));
+        assert!(premul_ok(&out));
+
+        // квадрат на всю площадь и готовый сквиркл не меняются
+        let square = synthetic_icon(96, |x, y| [x as u8, y as u8, 200, 255]);
+        assert_eq!(squarify(square.clone()).pixels, square.pixels);
+        let mut squircle = synthetic_icon(96, |_, _| [124, 64, 220, 255]);
+        mask_squircle(&mut squircle);
+        assert_eq!(squarify(squircle.clone()).pixels, squircle.pixels);
+
+        // тёмный крест без своего фона: светлая нейтральная плитка
+        let cross = synthetic_icon(96, |x, y| {
+            if (40..56).contains(&x) || (40..56).contains(&y) { [20, 20, 20, 255] } else { [0; 4] }
+        });
+        let out = squarify(cross);
+        assert_eq!(icon_pixel(&out, 0, 0), &[0; 4]);
+        let bg = icon_pixel(&out, 20, 6);
+        assert!(bg[3] == 255 && bg[..3].iter().all(|&c| c >= 225), "{bg:?}");
+        assert!(premul_ok(&out));
     }
 }

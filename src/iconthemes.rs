@@ -11,7 +11,12 @@
 //!   "apps": { "explorer.exe": "apps/finder.png", ... } }
 //! Ключи system, кроме первых пяти, необязательны: чего нет в наборе, того не трогаем. Особые папки меняются через их
 //! desktop.ini, «Этот компьютер» через HKCU CLSID (оба без прав администратора, до запуска runas), drive_system через HKLM DriveIcons.
+//! Необязательные ключи home и user: значок «Главная» (CLSID) и папки пользователя. Значки особых папок ставятся и в
+//! desktop.ini, и в CLSID панели навигации (HKCU Software\Classes\CLSID и Explorer\CLSID); все прежние значения в бэкапе.
 //! serde_json в зависимостях нет, поэтому ниже маленький разбор JSON.
+
+#[path = "icon_journal.rs"]
+mod journal;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -61,9 +66,10 @@ struct State {
     current: Option<Arc<Pack>>,
     list: Option<Vec<Arc<Pack>>>,
     gen: u64,
+    look: Option<crate::icons::IconLook>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { theme: String::new(), current: None, list: None, gen: 1 });
+static STATE: Mutex<State> = Mutex::new(State { theme: String::new(), current: None, list: None, gen: 1, look: None });
 
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -174,13 +180,23 @@ pub fn current_id() -> String {
 /// Настройки поменялись: перечитать выбранный набор. Номер поколения растёт, если набор другой.
 pub fn reload() {
     let id = current_id();
+    let look = crate::icons::IconLook::load();
     let mut s = state();
+    let mut changed = false;
     if s.theme != id {
-        s.theme = id.clone();
+        s.theme = id;
         s.current = None;
-        s.gen += 1;
+        changed = true;
     }
-    drop(s);
+    if s.look != Some(look) {
+        s.look = Some(look);
+        changed = true;
+    }
+    if changed { s.gen += 1; }
+}
+pub fn icon_look() -> crate::icons::IconLook {
+    let look = state().look;
+    look.unwrap_or_else(crate::icons::IconLook::load)
 }
 
 /// Номер поколения: меняется, когда выбрали другой набор или пересканировали папку.
@@ -272,7 +288,7 @@ pub fn intern(s: &str) -> &'static str {
 
 /// Запросить у системы применение системных иконок набора id: отдельный запуск с правами администратора.
 /// Блокирует, пока тот не закончится; вызывать из фонового потока. Ok(код выхода).
-pub fn apply_system_elevated(id: &str) -> Result<u32, String> {
+pub fn apply_system_elevated(id: &str, look: crate::icons::IconLook, square: bool) -> Result<u32, String> {
     use windows::core::HSTRING;
     use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
@@ -281,10 +297,11 @@ pub fn apply_system_elevated(id: &str) -> Result<u32, String> {
 
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let params = format!(
-        "--apply-icons \"{}\" \"{}\" \"{}\"",
+        "--apply-icons \"{}\" \"{}\" \"{}\" {} {} {}",
         id.replace('"', ""),
         packs_dir().to_string_lossy().trim_end_matches(['\\', '/']),
-        crate::icons::store_dir().to_string_lossy().trim_end_matches(['\\', '/'])
+        crate::icons::store_dir().to_string_lossy().trim_end_matches(['\\', '/']),
+        look.mode.key(), crate::icons::rgb_hex(look.accent), if square { "1" } else { "0" }
     );
     let file = HSTRING::from(exe.to_string_lossy().as_ref());
     let args = HSTRING::from(params.as_str());
@@ -316,22 +333,97 @@ pub fn apply_system_elevated(id: &str) -> Result<u32, String> {
 
 /// Применить набор в фоне: настройки уже записаны. Сначала часть без прав администратора
 /// (особые папки пользователя и «Этот компьютер»), потом системные иконки с повышением.
+static ICON_OPERATION: Mutex<()> = Mutex::new(());
+
+fn failure_message(e: &str) {
+    crate::log(&format!("иконки: {e}"));
+    use windows::core::HSTRING;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
+    let msg = HSTRING::from(format!("Не удалось полностью изменить иконки.\n\n{e}\n\nИсходные данные сохранены. Повторите после устранения причины."));
+    unsafe { let _ = MessageBoxW(None, &msg, windows::core::w!("AquaShell — Иконки"), MB_OK | MB_ICONWARNING); }
+}
+fn square_enabled() -> bool {
+    crate::setting("dock_square_icons").is_some_and(|s| s.trim() == "1")
+}
+fn system_scope() -> bool {
+    crate::setting("icon_appearance_scope").as_deref() == Some("system")
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+enum AppearanceAction { None, Restore, Apply }
+fn appearance_action(system:bool,explicit_scope_or_apply:bool)->AppearanceAction {
+    if system { AppearanceAction::Apply }
+    else if explicit_scope_or_apply { AppearanceAction::Restore }
+    else { AppearanceAction::None }
+}
+static ICON_REQUEST_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// App appearance is independent from Explorer folder/drive/recycle packs.
+/// Dock-only color/shape changes never queue shell work. Explicitly choosing
+/// dock-only restores only previously managed app shortcuts.
+pub fn sync_appearance_async(force_scope: bool) {
+    use std::sync::atomic::Ordering;
+    if appearance_action(system_scope(), force_scope)==AppearanceAction::None { return; }
+    let serial = ICON_REQUEST_SERIAL.fetch_add(1, Ordering::AcqRel) + 1;
+    std::thread::spawn(move || {
+        let _op = ICON_OPERATION.lock().unwrap_or_else(|e| e.into_inner());
+        if ICON_REQUEST_SERIAL.load(Ordering::Acquire) != serial { return; }
+        let action=appearance_action(system_scope(),force_scope);
+        if action==AppearanceAction::None{return;}
+        let data=crate::icons::store_dir();
+        let packs=scan(&packs_dir());
+        let result=if action==AppearanceAction::Restore {
+            journal::sync_shortcuts(false,None,crate::icons::IconLook::NORMAL,false,&data,&packs)
+        }else{
+            let id=current_id();let look=crate::icons::IconLook::load();let square=square_enabled();
+            let Some(pack)=packs.iter().find(|p|p.id==id)else{failure_message("Набор иконок не найден.");return;};
+            journal::sync_shortcuts(look.active(square)||!pack.apps.is_empty(),Some(pack),look,square,&data,&packs)
+        };
+        if let Err(e)=result {failure_message(&e)} else {refresh_icon_cache();}
+    });
+}
+/// An explicit icon pack selection applies its original, uncolored system-role
+/// artwork separately. Palette changes and scope switches never call this.
 pub fn apply_system_async(id: String) {
     std::thread::spawn(move || {
-        let packs = scan(&packs_dir());
-        match packs.iter().find(|p| p.id == id) {
-            Some(pack) => match write_user_part(pack, &crate::icons::store_dir()) {
-                Ok(()) => crate::log(&format!("иконки: папки пользователя набора {id} обработаны")),
-                Err(e) => crate::log(&format!("иконки: {e}")),
-            },
-            None => crate::log(&format!("иконки: набор {id} не найден, папки пользователя пропущены")),
+        let _op=ICON_OPERATION.lock().unwrap_or_else(|e|e.into_inner());
+        if current_id()!=id{return;}
+        let data=crate::icons::store_dir();let packs=scan(&packs_dir());
+        let Some(pack)=packs.iter().find(|p|p.id==id)else{failure_message("Набор иконок не найден.");return;};
+        let mut errors=Vec::new();
+        if let Err(e)=journal::apply_user(pack,&data,&packs){errors.push(e);}
+        if !pack.restore||journal::machine_needed(&data){
+            match apply_system_elevated(&id,crate::icons::IconLook::NORMAL,false){Ok(0)=>{},Ok(c)=>errors.push(format!("Системная часть вернула код {c}; журнал сохранён.")),Err(e)=>errors.push(e)}
         }
-        match apply_system_elevated(&id) {
-            Ok(0) => crate::log(&format!("иконки: системные иконки набора {id} применены")),
-            Ok(c) => crate::log(&format!("иконки: --apply-icons {id} завершился с кодом {c}")),
-            Err(e) => crate::log(&format!("иконки: {e}")),
-        }
+        if !errors.is_empty(){failure_message(&errors.join("; "));}
+        refresh_icon_cache();
+        drop(_op);
+        sync_appearance_async(false);
     });
+}
+fn restore_scopes() -> i32 {
+    let data = crate::icons::store_dir();
+    let packs = scan(&packs_dir());
+    let mut code = 0;
+    for result in [journal::restore_user(&data, &packs), journal::sync_shortcuts(false, None, crate::icons::IconLook::NORMAL, false, &data, &packs)] {
+        if let Err(e)=result { crate::log(&format!("иконки: восстановление: {e}")); code=4; }
+    }
+    if journal::machine_needed(&data) {
+        // Uninstall/rollback must never use the currently selected tint.
+        match apply_system_elevated(STANDARD, crate::icons::IconLook::NORMAL, false) {
+            Ok(0) => {}
+            Ok(4) => code=4,
+            Ok(c) => { crate::log(&format!("иконки: системный откат, код {c}")); code=5; }
+            Err(e) => { crate::log(&format!("иконки: системный откат: {e}")); code=5; }
+        }
+    }
+    refresh_icon_cache();
+    if code == 0 { crate::log("иконки: восстановлены; при необходимости войдите в Windows заново"); }
+    code
+}
+/// Headless restoration for same-user uninstall, prior to main singleton or UI.
+pub fn restore_cli() -> i32 {
+    let _op = ICON_OPERATION.lock().unwrap_or_else(|e| e.into_inner());
+    restore_scopes()
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -353,18 +445,6 @@ fn open_key_ro(root: HKEY, sub: &str) -> Option<HKEY> {
     rc.is_ok().then_some(hk)
 }
 
-fn key_exists(root: HKEY, sub: &str) -> bool {
-    match open_key_ro(root, sub) {
-        Some(hk) => {
-            unsafe {
-                let _ = RegCloseKey(hk);
-            }
-            true
-        }
-        None => false,
-    }
-}
-
 fn delete_key(root: HKEY, sub: &str) -> bool {
     let p = wide(sub);
     let rc = unsafe { RegDeleteKeyW(root, PCWSTR(p.as_ptr())) };
@@ -372,48 +452,12 @@ fn delete_key(root: HKEY, sub: &str) -> bool {
 }
 
 /// Значение строкой (без раскрытия %переменных%) и его тип (REG_SZ или REG_EXPAND_SZ).
-fn read_str(hk: HKEY, name: &str) -> Option<(String, REG_VALUE_TYPE)> {
-    let n = wide(name);
-    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
-    let mut ty = REG_VALUE_TYPE(0);
-    let mut len = 0u32;
-    unsafe {
-        if RegGetValueW(hk, PCWSTR::null(), PCWSTR(n.as_ptr()), flags, Some(&mut ty as *mut REG_VALUE_TYPE), None, Some(&mut len as *mut u32)).is_err() || len < 2 {
-            return None;
-        }
-        let mut buf = vec![0u8; len as usize];
-        let p = buf.as_mut_ptr() as *mut std::ffi::c_void;
-        if RegGetValueW(hk, PCWSTR::null(), PCWSTR(n.as_ptr()), flags, Some(&mut ty as *mut REG_VALUE_TYPE), Some(p), Some(&mut len as *mut u32)).is_err() {
-            return None;
-        }
-        let u: Vec<u16> = buf[..(len as usize).min(buf.len())].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        Some((String::from_utf16_lossy(&u).trim_end_matches('\0').to_string(), ty))
-    }
-}
-
-fn write_str(hk: HKEY, name: &str, value: &str, ty: REG_VALUE_TYPE) -> bool {
-    let n = wide(name);
-    let v = wide(value);
-    let bytes: Vec<u8> = v.iter().flat_map(|c| c.to_le_bytes()).collect();
-    unsafe { RegSetValueExW(hk, PCWSTR(n.as_ptr()), None, ty, Some(&bytes)).is_ok() }
-}
-
 fn delete_value(hk: HKEY, name: &str) -> bool {
     let n = wide(name);
     let rc = unsafe { RegDeleteValueW(hk, PCWSTR(n.as_ptr())) };
     // значения и так нет: тоже хорошо
     rc.is_ok() || rc == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND
 }
-
-/// Значения реестра, которые трогает AquaShell всегда: (HKLM или HKCU, ключ, имя значения).
-const TARGETS: [(bool, &str, &str); 6] = [
-    (true, SHELL_ICONS, "3"),
-    (true, SHELL_ICONS, "4"),
-    (true, SHELL_ICONS, "8"),
-    (false, TRASH_ICON, ""),
-    (false, TRASH_ICON, "empty"),
-    (false, TRASH_ICON, "full"),
-];
 
 fn root_of(hklm: bool) -> HKEY {
     if hklm {
@@ -447,6 +491,7 @@ fn backup_path(data_dir: &Path) -> PathBuf {
     data_dir.join(BACKUP_FILE)
 }
 
+#[cfg(test)]
 fn read_backup(data_dir: &Path) -> Vec<String> {
     std::fs::read_to_string(backup_path(data_dir))
         .unwrap_or_default()
@@ -458,6 +503,7 @@ fn read_backup(data_dir: &Path) -> Vec<String> {
 }
 
 /// Дописать записи (id, строка), которых в бэкапе ещё нет. Строка начинается с id и «|».
+#[cfg(test)]
 fn backup_missing(data_dir: &Path, entries: &[(String, String)]) -> Result<(), String> {
     let file = backup_path(data_dir);
     let existing = std::fs::read_to_string(&file).unwrap_or_default();
@@ -484,112 +530,58 @@ fn backup_missing(data_dir: &Path, entries: &[(String, String)]) -> Result<(), S
     std::fs::write(&file, out).map_err(|e| format!("бэкап {} не записался: {e}", file.display()))
 }
 
-/// Запись о значении реестра: (id, строка). Ключ не создаётся.
-fn value_entry(hklm: bool, sub: &str, name: &str) -> (String, String) {
-    let id = format!("{}|{}|{}", hive_name(hklm), sub, name);
-    let cur = open_key_ro(root_of(hklm), sub).and_then(|hk| {
-        let r = read_str(hk, name);
-        unsafe {
-            let _ = RegCloseKey(hk);
-        }
-        r
-    });
-    let line = match cur {
-        Some((v, ty)) => format!("{id}|{}|{v}", if ty == REG_EXPAND_SZ { "EXPAND" } else { "SZ" }),
-        None => format!("{id}|нет"),
-    };
-    (id, line)
-}
-
-/// Запись о существовании ключа.
-fn key_entry(hklm: bool, sub: &str) -> (String, String) {
-    let id = format!("KEY|{}|{}", hive_name(hklm), sub);
-    let line = format!("{id}|{}", key_exists(root_of(hklm), sub) as u8);
-    (id, line)
-}
-
-/// Прежнее значение: None (записи нет), Some(None) (значения не было), Some(Some((данные, тип))).
-fn backup_value(lines: &[String], hklm: bool, sub: &str, name: &str) -> Option<Option<(String, REG_VALUE_TYPE)>> {
-    let pre = format!("{}|{}|{}|", hive_name(hklm), sub, name);
-    let l = lines.iter().find(|l| l.starts_with(&pre))?;
-    let rest = &l[pre.len()..];
-    if rest == "нет" {
-        return Some(None);
-    }
-    let (ty, v) = rest.split_once('|')?;
-    Some(Some((v.to_string(), if ty == "EXPAND" { REG_EXPAND_SZ } else { REG_SZ })))
-}
-
 fn backup_key_existed(lines: &[String], hklm: bool, sub: &str) -> Option<bool> {
     let pre = format!("KEY|{}|{}|", hive_name(hklm), sub);
-    lines.iter().find(|l| l.starts_with(&pre)).map(|l| l[pre.len()..].trim() == "1")
+    let mut found = lines.iter().filter(|l| l.starts_with(&pre));
+    let val = &found.next()?[pre.len()..];
+    if found.next().is_some() { return None; }
+    match val.trim() { "0" => Some(false), "1" => Some(true), _ => None }
 }
 
-// ---------------- значение по умолчанию подключа (Этот компьютер, диск системы) ----------------
-
-/// Записать значение по умолчанию ключа tracked.last(). tracked: цепочка ключей от родителя к последнему,
-/// для каждого запоминаем, был ли он до нас.
-fn reg_default_apply(hklm: bool, tracked: &[String], value: &str, data_dir: &Path) -> Result<(), String> {
-    let last = tracked.last().ok_or("пустая цепочка ключей")?;
-    let mut entries: Vec<(String, String)> = tracked.iter().map(|s| key_entry(hklm, s)).collect();
-    entries.push(value_entry(hklm, last, ""));
-    backup_missing(data_dir, &entries)?;
-    let hk = open_key(root_of(hklm), last).ok_or_else(|| format!("нет доступа к {}\\{last}", hive_name(hklm)))?;
-    let ok = write_str(hk, "", value, REG_SZ);
-    unsafe {
-        let _ = RegCloseKey(hk);
-    }
-    if ok {
-        Ok(())
-    } else {
-        Err(format!("значение {}\\{last} не записалось", hive_name(hklm)))
-    }
-}
-
-/// Вернуть прежнее. Ok(false): в бэкапе ничего про этот ключ нет, значит мы его не трогали.
-fn reg_default_restore(hklm: bool, tracked: &[String], lines: &[String]) -> Result<bool, String> {
-    let last = tracked.last().ok_or("пустая цепочка ключей")?;
-    let Some(last_existed) = backup_key_existed(lines, hklm, last) else { return Ok(false) };
-    let mut ok = true;
-    if last_existed {
-        if let Some(prev) = backup_value(lines, hklm, last, "") {
-            match open_key(root_of(hklm), last) {
-                Some(hk) => {
-                    ok &= match &prev {
-                        Some((v, ty)) => write_str(hk, "", v, *ty),
-                        None => delete_value(hk, ""),
-                    };
-                    unsafe {
-                        let _ = RegCloseKey(hk);
-                    }
-                }
-                None => ok = false,
-            }
-        }
-    }
-    // созданные нами ключи убираем от последнего к родителю (RegDeleteKey не удаляет непустые)
-    for sub in tracked.iter().rev() {
-        if backup_key_existed(lines, hklm, sub) == Some(false) && !delete_key(root_of(hklm), sub) {
-            ok = false;
-        }
-    }
-    if ok {
-        Ok(true)
-    } else {
-        Err(format!("откат {}\\{last} не удался", hive_name(hklm)))
-    }
-}
-
-fn this_pc_tracked() -> Vec<String> {
-    let parent = THIS_PC_ICON.trim_end_matches(r"\DefaultIcon").to_string();
-    vec![parent, THIS_PC_ICON.to_string()]
-}
-
-fn system_drive_tracked() -> Vec<String> {
+fn system_letter() -> char {
     let sd = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
-    let letter = sd.trim().chars().next().filter(|c| c.is_ascii_alphabetic()).map(|c| c.to_ascii_uppercase()).unwrap_or('C');
+    sd.trim().chars().next().filter(|c| c.is_ascii_alphabetic()).map(|c| c.to_ascii_uppercase()).unwrap_or('C')
+}
+
+fn drive_tracked(letter: char) -> Vec<String> {
     let parent = format!(r"{DRIVE_ICONS}\{letter}");
     vec![DRIVE_ICONS.to_string(), parent.clone(), format!(r"{parent}\DefaultIcon")]
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetThreadErrorMode(new_mode: u32, old_mode: *mut u32) -> i32;
+}
+
+/// Виртуальный диск Google Диска: метка «Google Drive» или файловая система GoogleDriveFS. Его значок не трогаем.
+fn is_google_drive(letter: char) -> bool {
+    use windows::Win32::Storage::FileSystem::GetVolumeInformationW;
+    let root = wide(&format!("{letter}:\\"));
+    let mut label = [0u16; 261];
+    let mut fs = [0u16; 261];
+    // пустой картридер или дисковод: без системного окна «Вставьте диск» (только этот поток, режим возвращаем)
+    let ok = unsafe {
+        let mut old = 0u32;
+        SetThreadErrorMode(0x0001 | 0x8000, &mut old);
+        let ok = GetVolumeInformationW(PCWSTR(root.as_ptr()), Some(&mut label), None, None, None, Some(&mut fs)).is_ok();
+        SetThreadErrorMode(old, std::ptr::null_mut());
+        ok
+    };
+    if !ok {
+        return false;
+    }
+    let to_s = |b: &[u16]| String::from_utf16_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]).to_lowercase();
+    let (l, f) = (to_s(&label), to_s(&fs));
+    l.starts_with("google drive") || l.starts_with("google диск") || f.contains("googledrive")
+}
+
+/// Какие буквы сейчас заняты (бит 0 = A).
+fn mounted_mask() -> u32 {
+    unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() }
+}
+
+fn letter_mounted(letter: char) -> bool {
+    mounted_mask() & (1u32 << (letter as u32 - 'A' as u32)) != 0
 }
 
 // ---------------- desktop.ini особых папок ----------------
@@ -805,6 +797,7 @@ fn ini_restore(text: &str, saved: &IniSaved) -> String {
     out.join("\n")
 }
 
+#[cfg(test)]
 fn esc(s: &str) -> String {
     s.replace('%', "%25").replace('|', "%7C").replace('\r', "%0D").replace('\n', "%0A")
 }
@@ -813,6 +806,7 @@ fn unesc(s: &str) -> String {
     s.replace("%0A", "\n").replace("%0D", "\r").replace("%7C", "|").replace("%25", "%")
 }
 
+#[cfg(test)]
 fn ini_entry(key: &str, dir: &Path, existed: bool, enc: IniEnc, saved: &IniSaved) -> (String, String) {
     let id = format!("INI|{key}");
     let mut line = format!("{id}|{}|{}|{}|{}", esc(&dir.to_string_lossy()), existed as u8, enc.name(), saved.added_section as u8);
@@ -836,6 +830,7 @@ fn parse_ini_entry(line: &str) -> Option<(bool, IniSaved)> {
     Some((existed, saved))
 }
 
+#[cfg(test)]
 fn set_attrs(path: &Path, attrs: u32) {
     use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_FLAGS_AND_ATTRIBUTES};
     let p = wide(&path.to_string_lossy());
@@ -850,6 +845,7 @@ const ATTR_SYSTEM: u32 = 0x4;
 const ATTR_ARCHIVE: u32 = 0x20;
 
 /// Записать desktop.ini: скрытый+системный файл так просто не перезаписать, снимаем атрибуты и возвращаем.
+#[cfg(test)]
 fn write_ini_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::os::windows::fs::MetadataExt;
     let orig = std::fs::metadata(path).ok().map(|m| m.file_attributes());
@@ -863,6 +859,7 @@ fn write_ini_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 /// Папке нужен ReadOnly или System, иначе Проводник не читает desktop.ini.
+#[cfg(test)]
 fn ensure_folder_attr(dir: &Path) {
     use std::os::windows::fs::MetadataExt;
     if let Ok(m) = std::fs::metadata(dir) {
@@ -874,6 +871,7 @@ fn ensure_folder_attr(dir: &Path) {
 }
 
 /// Поставить иконку на особую папку через её desktop.ini.
+#[cfg(test)]
 fn apply_folder_icon(key: &str, dir: &Path, ico: &Path, data_dir: &Path) -> Result<(), String> {
     let ini = dir.join("desktop.ini");
     let old = if ini.exists() { Some(std::fs::read(&ini).map_err(|e| format!("{}: {e}", ini.display()))?) } else { None };
@@ -892,6 +890,7 @@ fn apply_folder_icon(key: &str, dir: &Path, ico: &Path, data_dir: &Path) -> Resu
 }
 
 /// Вернуть desktop.ini как был. Ok(false): мы эту папку не трогали или менять нечего.
+#[cfg(test)]
 fn restore_folder_icon(key: &str, dir: &Path, lines: &[String]) -> Result<bool, String> {
     let pre = format!("INI|{key}|");
     let Some(l) = lines.iter().find(|l| l.starts_with(&pre)) else { return Ok(false) };
@@ -919,6 +918,25 @@ fn restore_folder_icon(key: &str, dir: &Path, lines: &[String]) -> Result<bool, 
 /// Особые папки пользователя: ключ system в pack.json.
 const USER_FOLDERS: [&str; 6] = ["desktop", "documents", "downloads", "pictures", "music", "videos"];
 
+/// Значки в панели навигации Проводника, диалогах и «Быстром доступе» берутся не из desktop.ini, а из CLSID
+/// специальных папок: ключ system в pack.json -> CLSID. «home» (Главная) в стандартных наборах необязателен.
+const NAV_CLSIDS: [(&str, &str); 7] = [
+    ("desktop", "{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}"),
+    ("documents", "{D3162B92-9365-467A-956B-92703ACA08AF}"),
+    ("downloads", "{374DE290-123F-4565-9164-39C4925E467B}"),
+    ("pictures", "{24AD3AD4-A569-4530-98E1-AB02F9417AA8}"),
+    ("music", "{3DFDF296-DBEC-4FB4-81D1-6A3438BCF4DE}"),
+    ("videos", "{F86FA3AB-70D2-4FC7-9C99-FCBF05467F3A}"),
+    ("home", "{F874310E-B6B7-47DC-BC84-B9E6B38F5903}"),
+];
+
+/// Ветки HKCU, где лежит DefaultIcon этого CLSID: общая для классов и личная для Проводника (как у корзины).
+/// Обе без прав администратора. Цепочка: родитель CLSID, затем его DefaultIcon (для отката созданных ключей).
+fn nav_tracked(classes: bool, clsid: &str) -> Vec<String> {
+    let base = if classes { r"Software\Classes\CLSID" } else { r"Software\Microsoft\Windows\CurrentVersion\Explorer\CLSID" };
+    vec![format!(r"{base}\{clsid}"), format!(r"{base}\{clsid}\DefaultIcon")]
+}
+
 fn known_folder(key: &str) -> Option<PathBuf> {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::*;
@@ -929,6 +947,7 @@ fn known_folder(key: &str) -> Option<PathBuf> {
         "pictures" => &FOLDERID_Pictures,
         "music" => &FOLDERID_Music,
         "videos" => &FOLDERID_Videos,
+        "user" => &FOLDERID_Profile,
         _ => return None,
     };
     unsafe {
@@ -939,176 +958,81 @@ fn known_folder(key: &str) -> Option<PathBuf> {
     }
 }
 
-/// Часть применения без прав администратора: desktop.ini особых папок и «Этот компьютер» в HKCU.
-/// Стандартный набор откатывает всё, что есть в бэкапе. Ключ, которого нет в наборе, не трогаем.
-pub fn write_user_part(pack: &Pack, data_dir: &Path) -> Result<(), String> {
-    use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_FLUSH, SHCNF_IDLIST, SHCNF_PATHW};
-    let restore = pack.restore || pack.system.is_empty();
-    let lines = read_backup(data_dir);
-    let mut failed: Vec<String> = Vec::new();
-    let mut changed: Vec<PathBuf> = Vec::new();
-    let mut assoc = false;
+// ---------------- значки новых дисков (без прав администратора) ----------------
 
-    for key in USER_FOLDERS {
-        let want = pack.system.get(key);
-        if !restore && want.is_none() {
-            continue;
-        }
-        let Some(dir) = known_folder(key) else {
-            if want.is_some() {
-                failed.push(format!("{key}: путь папки не получен"));
-            }
-            continue;
-        };
-        let r = match want {
-            Some(ico) if !restore => apply_folder_icon(key, &dir, ico, data_dir).map(|_| true),
-            _ => restore_folder_icon(key, &dir, &lines),
-        };
-        match r {
-            Ok(true) => changed.push(dir),
-            Ok(false) => {}
-            Err(e) => failed.push(format!("{key}: {e}")),
-        }
-    }
-
-    let tracked = this_pc_tracked();
-    if restore {
-        match reg_default_restore(false, &tracked, &lines) {
-            Ok(true) => assoc = true,
-            Ok(false) => {}
-            Err(e) => failed.push(format!("this_pc: {e}")),
-        }
-    } else if let Some(ico) = pack.system.get("this_pc") {
-        match reg_default_apply(false, &tracked, &format!("{},0", ico.to_string_lossy()), data_dir) {
-            Ok(()) => assoc = true,
-            Err(e) => failed.push(format!("this_pc: {e}")),
-        }
-    }
-
+/// Ключ существует и в нём нет ни значений, ни подключей.
+fn key_empty(root: HKEY, sub: &str) -> bool {
+    let Some(hk) = open_key_ro(root, sub) else { return false };
+    let (mut keys, mut values) = (0u32, 0u32);
+    let rc = unsafe { RegQueryInfoKeyW(hk, None, None, None, Some(&mut keys), None, None, Some(&mut values), None, None, None, None) };
     unsafe {
-        for dir in &changed {
-            let w = wide(&dir.to_string_lossy());
-            SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSH, Some(w.as_ptr() as *const std::ffi::c_void), None);
-        }
-        if assoc || !changed.is_empty() {
-            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH, None, None);
-        }
+        let _ = RegCloseKey(hk);
     }
-    if failed.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("не записалось: {}", failed.join("; ")))
-    }
+    rc.is_ok() && keys == 0 && values == 0
 }
 
-/// Записать системные иконки набора в реестр. Нужны права администратора (HKLM).
-/// Ключи, которых в наборе нет (и стандартный набор целиком), возвращают значения Windows.
-/// Иконку системного диска (drive_system) трогаем только если она есть в наборе или это откат.
-pub fn write_registry(pack: &Pack, data_dir: &Path) -> Result<(), String> {
-    let restore = pack.restore || pack.system.is_empty();
-    let mut entries: Vec<(String, String)> = TARGETS.iter().map(|(hklm, sub, name)| value_entry(*hklm, sub, name)).collect();
-    let drive = system_drive_tracked();
-    let drive_ico = if restore { None } else { pack.system.get("drive_system") };
-    if drive_ico.is_some() {
-        entries.extend(drive.iter().map(|s| key_entry(true, s)));
-        entries.push(value_entry(true, drive.last().map(String::as_str).unwrap_or(""), ""));
-    }
-    if let Err(e) = backup_missing(data_dir, &entries) {
-        crate::log(&format!("иконки: {e}"));
-    }
-    let ico = |k: &str| -> Option<String> { if restore { None } else { pack.system.get(k).map(|p| format!("{},0", p.to_string_lossy())) } };
-    let mut failed: Vec<String> = Vec::new();
-
-    // Проводник: Shell Icons. Другие значения (например 29 от Winaero) не трогаем.
-    match open_key(HKEY_LOCAL_MACHINE, SHELL_ICONS) {
-        Some(hk) => {
-            for (name, key) in [("3", "folder"), ("4", "folder_open"), ("8", "drive")] {
-                let ok = match ico(key) {
-                    Some(v) => write_str(hk, name, &v, REG_SZ),
-                    None => delete_value(hk, name),
-                };
-                if !ok {
-                    failed.push(format!("Shell Icons\\{name}"));
-                }
-            }
-            unsafe {
-                let _ = RegCloseKey(hk);
-            }
-        }
-        None => failed.push("доступ к HKLM Shell Icons (нужны права администратора)".into()),
-    }
-
-    // Иконка системного диска: DriveIcons\<буква>\DefaultIcon
-    if restore {
-        if let Err(e) = reg_default_restore(true, &drive, &read_backup(data_dir)) {
-            failed.push(format!("DriveIcons: {e}"));
-        }
-    } else if let Some(p) = drive_ico {
-        if let Err(e) = reg_default_apply(true, &drive, &format!("{},0", p.to_string_lossy()), data_dir) {
-            failed.push(format!("DriveIcons: {e}"));
-        }
-    }
-
-    // Корзина: по умолчанию и empty = пустая, full = полная
-    match open_key(HKEY_CURRENT_USER, TRASH_ICON) {
-        Some(hk) => {
-            let empty = ico("trash_empty");
-            let full = ico("trash_full");
-            let std_empty = r"%SystemRoot%\System32\imageres.dll,-55";
-            let std_full = r"%SystemRoot%\System32\imageres.dll,-54";
-            let (e_val, e_ty) = empty.as_deref().map(|v| (v, REG_SZ)).unwrap_or((std_empty, REG_EXPAND_SZ));
-            let (f_val, f_ty) = full.as_deref().map(|v| (v, REG_SZ)).unwrap_or((std_full, REG_EXPAND_SZ));
-            for (name, v, ty) in [("", e_val, e_ty), ("empty", e_val, e_ty), ("full", f_val, f_ty)] {
-                if !write_str(hk, name, v, ty) {
-                    failed.push(format!("Корзина\\{}", if name.is_empty() { "(по умолчанию)" } else { name }));
-                }
-            }
-            unsafe {
-                let _ = RegCloseKey(hk);
-            }
-        }
-        None => failed.push("ключ Корзины в HKCU".into()),
-    }
-
-    notify_shell();
-    if failed.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("не записалось: {}", failed.join(", ")))
-    }
+fn user_drive_key(letter: char) -> String {
+    format!(r"Software\Classes\Applications\Explorer.exe\Drives\{letter}\DefaultIcon")
 }
 
-/// Сообщить Проводнику об изменении иконок и обновить их кэш. Проводник не перезапускаем.
-fn notify_shell() {
+pub fn start_drive_watch() {
+    // The generic Shell Icons drive entry applies to new drives. Avoid silent
+    // unjournalled per-letter writes from a background loop.
+    std::thread::spawn(|| {
+        let mut last = mounted_mask();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let now = mounted_mask();
+            if now != last {
+                use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+                unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None); }
+                last = now;
+            }
+        }
+    });
+}
+
+pub fn refresh_icon_cache() {
     use std::os::windows::process::CommandExt;
     use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_FLUSH, SHCNF_IDLIST};
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH, None, None) };
     // 0x08000000 = CREATE_NO_WINDOW
-    let _ = std::process::Command::new("ie4uinit.exe").arg("-show").creation_flags(0x0800_0000).status();
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let tool = PathBuf::from(root).join("System32").join("ie4uinit.exe");
+        let _ = std::process::Command::new(&tool).arg("-ClearIconCache").creation_flags(0x0800_0000).status();
+        let _ = std::process::Command::new(&tool).arg("-show").creation_flags(0x0800_0000).status();
+    }
+    // Do not change the Shell Icon Size merely to force cache invalidation.
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH, None, None) };
+    crate::log("иконки: кэш значков Проводника сброшен");
 }
 
-/// Разбор командной строки `--apply-icons <id> [папка наборов] [папка данных]`. Возвращает код выхода процесса.
 pub fn apply_cli(args: &[String]) -> i32 {
     let Some(id) = args.first().map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && !s.starts_with("--")) else {
         crate::log("иконки: --apply-icons без id набора");
         return 2;
     };
-    let dir = args.get(1).map(|s| s.trim()).filter(|s| !s.is_empty() && !s.starts_with("--")).map(PathBuf::from).unwrap_or_else(packs_dir);
-    let data = args.get(2).map(|s| s.trim()).filter(|s| !s.is_empty() && !s.starts_with("--")).map(PathBuf::from).unwrap_or_else(crate::icons::store_dir);
+    let dir = packs_dir();
+    let data = crate::icons::store_dir();
+    // Reject a runas prompt answered by a different Windows account (or arbitrary
+    // caller-selected journal paths). Only this user's own settings and icon packs are used.
+    if args.get(1).map(PathBuf::from).as_ref() != Some(&dir)
+        || args.get(2).map(PathBuf::from).as_ref() != Some(&data)
+        || !matches!(args.len(), 3 | 6) {
+        crate::log("иконки: неверный пользователь или путь журнала помощника");
+        return 5;
+    }
+    if args.len()==6 {
+        let Some(_mode)=crate::icons::IconMode::parse(&args[3]) else {return 2};
+        let Some(_accent)=crate::icons::parse_rgb(&args[4]) else {return 2};
+        if !matches!(args[5].as_str(),"0"|"1"){return 2;}
+    }
     let packs = scan(&dir);
-    let Some(pack) = packs.iter().find(|p| p.id == id) else {
-        crate::log(&format!("иконки: набор {id} не найден в {}", dir.display()));
-        return 3;
-    };
-    match write_registry(pack, &data) {
-        Ok(()) => {
-            crate::log(&format!("иконки: набор {id} записан в реестр"));
-            0
-        }
-        Err(e) => {
-            crate::log(&format!("иконки: {e}"));
-            4
-        }
+    let Some(pack) = packs.iter().find(|p| p.id == id) else { return 3 };
+    match if pack.restore { journal::restore_machine(&data, &packs) }
+          else { journal::apply_machine(pack, &data, &packs) } {
+        Ok(()) => 0,
+        Err(e) => { crate::log(&format!("иконки: {e}")); 4 }
     }
 }
 
@@ -1347,6 +1271,16 @@ mod tests {
         assert!(restore_folder_icon("pictures", &dir2, &read_backup(&data)).unwrap());
         assert!(!dir2.join("desktop.ini").exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dock_only_color_changes_never_invoke_system_writers() {
+        // Scope gating occurs before any write, journal open, cache materialization
+        // or runas helper. Re-evaluated again after acquiring the worker lock.
+        assert_eq!(appearance_action(false,false),AppearanceAction::None);
+        assert_eq!(appearance_action(false,true),AppearanceAction::Restore);
+        assert_eq!(appearance_action(true,false),AppearanceAction::Apply);
+        assert_eq!(appearance_action(true,true),AppearanceAction::Apply);
     }
 
     #[test]

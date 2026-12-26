@@ -4,3 +4,12 @@
 *.exe
 *.pdb
 *.log
+
+# Local package/verification artifacts
+/installer/out/
+/installer/obj/
+/preview-tint/
+*.log
+/png/
+/preview/
+/aboutpc.png

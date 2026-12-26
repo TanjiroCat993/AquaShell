@@ -44,3 +44,8 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 ## Лицензия
 
 MIT, см. [LICENSE](LICENSE). Проект не связан с Apple. macOS, Dynamic Island и Liquid Glass упоминаются только для описания стиля.
+
+
+## Версия 0.9.1
+
+См. [изменения](RELEASE-0.9.1.md), [установку](installer/README-install.md), [описание обновлений](UPDATE_RELEASES.md) и [контракт локальных статусов](docs/AGENT_STATUS.md).
