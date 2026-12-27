@@ -171,6 +171,7 @@ struct Entry {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Cmd {
     About,
+    AquaSettings,
     SysSettings,
     TaskMgr,
     Sleep,
@@ -398,6 +399,7 @@ enum Deferred {
     Nudge(i32),
     /// окно «Об этом ПК» (создаёт окно и активирует его: вне заимствования)
     About,
+    AquaSettings,
     /// колесо над значком звука: дельта WM_MOUSEWHEEL как есть (ccenter копит её и шагает)
     Wheel(i32),
     /// правый клик по значку звука: микшер приложений (правый край, низ строки)
@@ -456,6 +458,11 @@ fn run_deferred_inner() {
                     Deferred::CloseMixer => crate::mixer::dismiss(),
                     Deferred::Nudge(d) => crate::ccenter::volume_nudge(d),
                     Deferred::About => crate::aboutpc::open(),
+                    Deferred::AquaSettings => {
+                        if let Ok(module) = unsafe { GetModuleHandleW(None) } {
+                            crate::settings::open(module.into(), crate::settings::SECTION_NOTCH);
+                        }
+                    }
                     Deferred::Wheel(d) => crate::ccenter::volume_wheel(d),
                     Deferred::Mixer(x, y) => crate::mixer::open(x, y),
                 }
@@ -2071,12 +2078,8 @@ impl Bars {
             return;
         }
         self.sh.sur51_at = Some(Instant::now());
-        let label = if crate::plugins::enabled("surround") && crate::surround::is_running() {
-            match crate::surround::status().filter(|st| st.playing()) {
-                Some(st) if st.source_71() => "7.1",
-                Some(_) => "5.1",
-                None => "",
-            }
+        let label = if crate::plugins::enabled("surround") {
+            crate::surround::active_layout().unwrap_or("")
         } else {
             ""
         };
@@ -2204,10 +2207,11 @@ impl Bars {
         self.sync_pills();
     }
 
-    fn logo_menu(&self) -> MB {
+    fn logo_menu() -> MB {
         let mut m = MB::default();
         m.item("Об этом ПК", Action::Do(Cmd::About));
         m.sep();
+        m.item("Настройки AquaShell…", Action::Do(Cmd::AquaSettings));
         m.item("Параметры Windows…", Action::Do(Cmd::SysSettings));
         m.item("Диспетчер задач", Action::Do(Cmd::TaskMgr));
         m.sep();
@@ -2397,7 +2401,7 @@ impl Bars {
         }
         match kind {
             Kind::Logo => {
-                let mb = self.logo_menu();
+                let mb = Self::logo_menu();
                 self.show_mb(bar, kind, mb, None);
             }
             Kind::App => {
@@ -2570,6 +2574,7 @@ impl Bars {
         unsafe {
             match c {
                 Cmd::About => defer(Deferred::About),
+                Cmd::AquaSettings => defer(Deferred::AquaSettings),
                 Cmd::SysSettings => crate::winlist::launch("ms-settings:", ""),
                 Cmd::TaskMgr => crate::winlist::launch("taskmgr.exe", ""),
                 Cmd::NewFinder => crate::winlist::launch("explorer.exe", ""),
@@ -3503,6 +3508,13 @@ impl Bar {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn qa27_logo_settings_is_available_without_settings_window() {
+        let menu = Bars::logo_menu();
+        assert!(menu.items.iter().zip(&menu.actions).zip(&menu.extras).any(|((item, action), extra)| {
+            item.text == "Настройки AquaShell…" && matches!(action, Action::Do(Cmd::AquaSettings)) && !extra.disabled
+        }));
+    }
     use windows::core::{GUID, HSTRING};
     use windows::Win32::Graphics::Direct3D11::*;
     use windows::Win32::Graphics::Imaging::*;

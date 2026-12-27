@@ -29,6 +29,11 @@ internal static class Spec {
     public static string ParseRun(object v) {
         string s=v as string; if(String.IsNullOrWhiteSpace(s)) return null;
         s=s.Trim();
+        const string startup=" --startup";
+        if(s.EndsWith(startup,StringComparison.Ordinal)) {
+            s=s.Substring(0,s.Length-startup.Length);
+            if(!s.StartsWith("\"")||!s.EndsWith("\""))return null;
+        }
         if(s.StartsWith("\"")) { if(s.Length<2||!s.EndsWith("\"")||s.Substring(1,s.Length-2).Contains("\"")) return null; s=s.Substring(1,s.Length-2); }
         if(!Path.IsPathRooted(s)||!Eq(Path.GetFileName(s),"aqua_shell.exe")) return null;
         try { return Path.GetFullPath(s); } catch { return null; }
@@ -308,7 +313,7 @@ internal sealed class WindowsHost : IHost {
     public void SetMetadata(Layout l,string version,bool auto,long bytes) {
         Validate(l,true,auto);
         var old=Spec.ParseRun(Read(Spec.RunKey,"AquaShell"));
-        if(auto)Set(Spec.RunKey,"AquaShell",Spec.Quote(l.App),RegistryValueKind.String);
+        if(auto)Set(Spec.RunKey,"AquaShell",Spec.Quote(l.App)+" --startup",RegistryValueKind.String);
         else if(old!=null)Remove(Spec.RunKey,"AquaShell");
         CreateLink(l);
         var data=BuildArpData(l,version,bytes);

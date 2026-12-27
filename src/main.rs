@@ -92,6 +92,7 @@ fn apply_settings_if_changed() {
         iconpick::reload_settings();
         notify::reload_settings();
         trafficlights::reload_settings();
+        cursorfind::reload_settings();
     }
 }
 
@@ -201,6 +202,24 @@ pub fn set_ui_size(v: f32) {
     set_setting("size", &v.to_string());
 }
 
+/// A manually repeated, unadorned launch is how Explorer/Start shortcuts open
+/// settings. Explicit service/installer/probe/restart/startup invocations never
+/// activate another window.
+fn duplicate_opens_settings(args:&[String])->bool{
+    matches!(args,[ _ ]) || matches!(args,[ _, flag ] if flag=="--settings")
+}
+
+#[cfg(test)]
+#[test]
+fn qa27_only_interactive_duplicate_reopens_settings(){
+    let args=|flag:Option<&str>|std::iter::once("aqua_shell.exe".to_owned()).chain(flag.map(str::to_owned)).collect::<Vec<_>>();
+    assert!(duplicate_opens_settings(&args(None)));
+    assert!(duplicate_opens_settings(&args(Some("--settings"))));
+    for flag in ["--startup","--restart","--probe","--installer-probe","--native-banner-guard","--agent-status","--lock-preview"]{
+        assert!(!duplicate_opens_settings(&args(Some(flag))));
+    }
+}
+
 fn main() -> Result<()> {
     // Packager checks this exact contract without creating settings, registry or UI.
     if std::env::args().nth(1).as_deref() == Some("--installer-probe") {
@@ -267,7 +286,8 @@ fn main() -> Result<()> {
     unsafe {
         // один экземпляр
         // после перезапуска старый процесс ещё жив пару сотен мс: подождём его
-        let restart = std::env::args().any(|a| a == "--restart");
+        let restart = args.iter().any(|a| a == "--restart");
+        let open_on_duplicate=duplicate_opens_settings(&args);
         let mut tries = 0;
         let _m = loop {
             let m = CreateMutexW(None, true, w!("Local\\AquaShellIsland"))?;
@@ -282,13 +302,20 @@ fn main() -> Result<()> {
                 // (такой «зомби» не убивается и держит мьютекс до перезагрузки). Ждём 3 с,
                 // вдруг другой экземпляр только запускается, и если окна так и нет, работаем без мьютекса.
                 let alive = (0..30).any(|_| {
-                    if FindWindowW(w!("AquaShellIsland"), PCWSTR::null()).is_ok_and(|h| !h.0.is_null()) {
+                    if let Ok(h)=FindWindowW(w!("AquaShellIslandHub"),PCWSTR::null()){
+                        if h.0.is_null(){return false}
+                        if open_on_duplicate{
+                            let mut pid=0u32;
+                            GetWindowThreadProcessId(h,Some(&mut pid));
+                            if pid!=0{let _=AllowSetForegroundWindow(pid);}
+                            let _=PostMessageW(Some(h),island::WM_APP_OPEN_SETTINGS,WPARAM(0),LPARAM(0));
+                        }
                         return true;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(100));
                     false
                 });
-                if alive {
+                if alive || open_on_duplicate {
                     return Ok(());
                 }
                 log("запуск: прежний процесс завис при выходе и держит мьютекс, запускаюсь без него");
@@ -321,6 +348,9 @@ fn main() -> Result<()> {
         shotguard::start();
         plugins::start();
         ccenter::prewarm();
+        if args.get(1).is_some_and(|a|a=="--settings"){
+            settings::open(hinst,settings::SECTION_NOTCH);
+        }
 
         let mut msg = MSG::default();
         'outer: loop {

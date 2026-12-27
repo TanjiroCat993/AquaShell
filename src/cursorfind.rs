@@ -30,6 +30,7 @@ const MAX_SCALE: f32 = 4.0;
 const RELEASE_MS: u64 = 250;
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static DIAGNOSTIC_ENABLED: AtomicBool = AtomicBool::new(false);
 static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug)]
@@ -850,6 +851,65 @@ unsafe fn begin_show(overlay: &mut Option<Overlay>, skin: &mut Skin, live: HCURS
     hide_real_cursor().then_some(base)
 }
 
+// Read-only diagnostics for unexpected confinement. A clipped cursor is a
+// desktop-wide state, not evidence that the foreground window owns the clip.
+// Never call ClipCursor to release another application's confinement.
+fn clip_is_restricted(clip: RECT, desktop: RECT) -> bool {
+    clip.right > clip.left && clip.bottom > clip.top
+        && (clip.left > desktop.left || clip.top > desktop.top
+            || clip.right < desktop.right || clip.bottom < desktop.bottom)
+}
+
+fn report_cursor_clip(previous: &mut Option<RECT>) {
+    unsafe {
+        let mut clip = RECT::default();
+        if GetClipCursor(&mut clip).is_err() {
+            return;
+        }
+        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let desktop = RECT { left: x, top: y, right: x + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            bottom: y + GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+        if !clip_is_restricted(clip, desktop) {
+            if previous.take().is_some() {
+                crate::log("Cursor diagnostic: confinement cleared");
+            }
+            return;
+        }
+        if *previous == Some(clip) {
+            return;
+        }
+        *previous = Some(clip);
+        let fg = GetForegroundWindow();
+        let mut pid = 0;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        let mut class = [0u16; 128];
+        let n = GetClassNameW(fg, &mut class).max(0) as usize;
+        let mut bounds = RECT::default();
+        let bounds = if GetWindowRect(fg, &mut bounds).is_ok() { Some(bounds) } else { None };
+        let mut gui = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        let capture = if GetGUIThreadInfo(0, &mut gui).is_ok() {
+            let mut capture_pid = 0;
+            if !gui.hwndCapture.0.is_null() {
+                GetWindowThreadProcessId(gui.hwndCapture, Some(&mut capture_pid));
+            }
+            capture_pid
+        } else { 0 };
+        crate::log(&format!("Cursor diagnostic: restricted rect={clip:?}, desktop={desktop:?}, foreground PID={pid} class={} bounds={bounds:?}, capture PID={capture}; owner of clip unknown",
+            String::from_utf16_lossy(&class[..n])));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn qa27_cursor_clip_detects_restriction_on_multi_monitor_desktop() {
+    let full = RECT { left: -1920, top: 0, right: 1920, bottom: 1080 };
+    assert!(!clip_is_restricted(full, full));
+    assert!(clip_is_restricted(RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, full));
+    assert!(clip_is_restricted(RECT { left: 100, top: 100, right: 150, bottom: 200 }, full));
+    assert!(!clip_is_restricted(RECT::default(), full));
+}
+
 fn run() {
     let _guard = CursorGuard;
     let ticker = Ticker::new();
@@ -871,6 +931,8 @@ fn run() {
     let mut last_frame = Instant::now();
     let mut frames = 0u32;
     let mut last_pos = POINT::default();
+    let mut clip_checked = Instant::now() - Duration::from_secs(2);
+    let mut previous_clip = None;
 
     while !SHUTDOWN.load(Ordering::Acquire) {
         ticker.wait();
@@ -881,6 +943,12 @@ fn run() {
         let t_ms = now.duration_since(start).as_millis() as u64;
         let dt = now.duration_since(last_frame).as_secs_f32().min(0.05);
         last_frame = now;
+        if !DIAGNOSTIC_ENABLED.load(Ordering::Relaxed) {
+            previous_clip = None;
+        } else if now.duration_since(clip_checked) >= Duration::from_secs(1) {
+            clip_checked = now;
+            report_cursor_clip(&mut previous_clip);
+        }
 
         if !active && now.duration_since(skin_checked) > Duration::from_secs(3) {
             skin_checked = now;
@@ -1007,7 +1075,12 @@ unsafe fn release(overlay: &mut Option<Overlay>, active: &mut bool, scale: &mut 
     *vel = 0.0;
 }
 
+pub fn reload_settings() {
+    DIAGNOSTIC_ENABLED.store(crate::setting("cursor_diagnostics").as_deref() == Some("1"), Ordering::Relaxed);
+}
+
 pub fn start() {
+    reload_settings();
     SHUTDOWN.store(false, Ordering::Release);
     let _ = std::thread::Builder::new().name("cursorfind".into()).spawn(|| {
         let r = std::panic::catch_unwind(run);

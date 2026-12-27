@@ -99,6 +99,7 @@ pub struct DockGlass {
     backdrop_rtv: ID3D11RenderTargetView,
     sample_bounds: Cell<[f32; 4]>,
     wall: RefCell<Option<WallCache>>,
+    live_frame: Cell<Option<Instant>>,
 }
 
 fn compile_src(entry: PCSTR, target: PCSTR) -> std::result::Result<ID3DBlob, String> {
@@ -256,6 +257,7 @@ impl DockGlass {
                 backdrop_rtv: backdrop_rtv.ok_or_else(missing)?,
                 sample_bounds: Cell::new([0.0, 0.0, w as f32, h as f32]),
                 wall: RefCell::new(None),
+                live_frame: Cell::new(None),
             })
         }
     }
@@ -266,6 +268,10 @@ impl DockGlass {
     }
 
     pub(crate) fn draw_popup(&self, g: &Gfx, p: &DockParams, style: GlassStyle, mix: f32) {
+        if style != GlassStyle::Plain && (mix <= 0.001 || !live_backdrop_fresh(self.live_frame.get(), Instant::now())) {
+            self.draw_popup_translucent(g, p, style);
+            return;
+        }
         let (liquid, matte, mix, opacity) = match style {
             GlassStyle::Liquid => (p.liquid.clamp(0.82, 1.0), 0.11, mix, p.opacity),
             GlassStyle::Frosted => (0.0, 0.32, mix, p.opacity),
@@ -282,6 +288,13 @@ impl DockGlass {
             _pad2: [1.0 - (1.0 - matte) * mix, 1.0],
             ..*p
         };
+        self.draw(g, &params);
+    }
+
+    /// Actual DirectComposition transparency: the real desktop behind the panel
+    /// stays current even when it is animated. Do not sample one-shot screen captures.
+    pub(crate) fn draw_popup_translucent(&self, g: &Gfx, p: &DockParams, style: GlassStyle) {
+        let params = translucent_popup_params(p, style);
         self.draw(g, &params);
     }
 
@@ -318,6 +331,7 @@ impl DockGlass {
     }
 
     fn upload_backdrop(&self, ctx: &ID3D11DeviceContext, px: &[u32]) {
+        self.live_frame.set(None);
         if px.len() < (self.w * self.h) as usize {
             return;
         }
@@ -534,6 +548,19 @@ fn with_screen_pixels<T>(rect: RECT, rop: windows::Win32::Graphics::Gdi::ROP_COD
 }
 
 const POPUP_FADE: Duration = Duration::from_millis(180);
+const LIVE_MAX_AGE: Duration = Duration::from_millis(900);
+
+fn live_backdrop_fresh(frame: Option<Instant>, now: Instant) -> bool {
+    frame.is_some_and(|t| now.saturating_duration_since(t) < LIVE_MAX_AGE)
+}
+
+fn translucent_popup_params(p: &DockParams, style: GlassStyle) -> DockParams {
+    match style {
+        GlassStyle::Liquid => DockParams { liquid: 1.0, _pad: 0.0, _pad2: [1.0, 2.0], ..*p },
+        GlassStyle::Frosted => DockParams { liquid: 0.0, _pad: 0.0, _pad2: [1.0, 2.0], ..*p },
+        GlassStyle::Plain => DockParams { liquid: 0.0, opacity: p.opacity * 0.96, _pad: 1.0, _pad2: [1.0, 1.0], ..*p },
+    }
+}
 
 enum PopupSource {
     Capture(Backdrop),
@@ -632,6 +659,7 @@ impl PopupBackdrop {
                 (&frame.texture, capture.mon, frame.size)
             }
             PopupSource::Screen { texture, bounds } => {
+                glass.live_frame.set(None);
                 (texture, *bounds, [bounds.right - bounds.left, bounds.bottom - bounds.top])
             }
             PopupSource::Wallpaper(mon) => {
@@ -720,6 +748,8 @@ pub struct Backdrop {
     last_copy: Option<Instant>,
     /// уже ждёт отложенный будильник
     waking: Arc<AtomicBool>,
+    expiry_waking: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
 }
 
 impl Backdrop {
@@ -766,6 +796,8 @@ impl Backdrop {
                 min_interval: Cell::new(Duration::ZERO),
                 last_copy: None,
                 waking: Arc::new(AtomicBool::new(false)),
+                expiry_waking: Arc::new(AtomicBool::new(false)),
+                alive: Arc::new(AtomicBool::new(true)),
             };
             if let Err(e) = b.session.SetIsBorderRequired(false) {
                 if popup {
@@ -806,6 +838,11 @@ impl Backdrop {
 
     fn pull_after(&mut self, g: &Gfx, glass: &DockGlass, win_x: i32, win_y: i32, after: Option<i64>) -> bool {
         self.pending.store(false, Ordering::Release);
+        let expired = glass.live_frame.get().is_some_and(|t| t.elapsed() >= LIVE_MAX_AGE);
+        if expired { glass.live_frame.set(None); }
+        if let Some(t) = glass.live_frame.get() {
+            self.wake_expiry(LIVE_MAX_AGE.saturating_sub(t.elapsed()));
+        }
         if FREEZE_BACKDROP.load(Ordering::Acquire) {
             // подложка заморожена: кадры забираем и выбрасываем, чтобы пул не переполнился
             if let Some(old) = self.held.take() {
@@ -814,7 +851,7 @@ impl Backdrop {
             while let Ok(f) = self.pool.TryGetNextFrame() {
                 let _ = f.Close();
             }
-            return false;
+            return expired;
         }
         // оставляем только самый свежий кадр
         while let Ok(f) = self.pool.TryGetNextFrame() {
@@ -822,30 +859,33 @@ impl Backdrop {
                 let _ = old.Close();
             }
         }
-        if self.held.is_none() {
-            return false;
-        }
+        if self.held.is_none() { return expired; }
         let iv = self.min_interval.get();
         if !iv.is_zero() {
             if let Some(t) = self.last_copy {
                 let el = t.elapsed();
                 if el < iv {
                     self.wake_later(iv - el);
-                    return false;
+                    return expired;
                 }
             }
         }
-        let Some(frame) = self.held.take() else { return false };
-        if after.is_some_and(|after| {
-            let (Ok(time), Some(now)) = (frame.SystemRelativeTime(), qpc_100ns()) else { return true };
-            time.duration < after || time.duration > now || now - time.duration > 7_500_000
-        }) {
+        let Some(frame) = self.held.take() else { return expired };
+        let timely = match (frame.SystemRelativeTime(), qpc_100ns()) {
+            (Ok(time), Some(now)) => time.duration <= now && now - time.duration <= 7_500_000 &&
+                after.is_none_or(|after| time.duration >= after),
+            _ => false,
+        };
+        if !timely {
             let _ = frame.Close();
-            return false;
+            return expired;
         }
         match self.copy_frame(g, glass, &frame, win_x, win_y) {
             Ok(Some((texture, size))) => {
-                self.last_copy = Some(Instant::now());
+                let copied = Instant::now();
+                self.last_copy = Some(copied);
+                glass.live_frame.set(Some(copied));
+                self.wake_expiry(LIVE_MAX_AGE);
                 if after.is_some() {
                     self.last_frame = Some(CapturedFrame { frame, texture, size });
                 } else {
@@ -858,7 +898,7 @@ impl Backdrop {
                 if let Err(e) = result {
                     crate::log(&format!("dock: кадр фона не скопирован: {e}"));
                 }
-                false
+                expired || glass.live_frame.take().is_some()
             }
         }
     }
@@ -906,6 +946,20 @@ impl Backdrop {
         }
     }
 
+    fn wake_expiry(&self, after: Duration) {
+        if self.expiry_waking.swap(true, Ordering::AcqRel) { return; }
+        let waking = self.expiry_waking.clone();
+        let alive = self.alive.clone();
+        let h = self.hwnd;
+        if std::thread::Builder::new().name("aqua-backdrop-expiry".into()).spawn(move || {
+            std::thread::sleep(after + Duration::from_millis(2));
+            waking.store(false, Ordering::Release);
+            if alive.load(Ordering::Acquire) {
+                unsafe { let _ = PostMessageW(Some(HWND(h as *mut _)), WM_APP_BACKDROP, WPARAM(0), LPARAM(0)); }
+            }
+        }).is_err() { self.expiry_waking.store(false, Ordering::Release); }
+    }
+
     pub fn stop(self) {
         // окно снова видно на скриншотах (режим с обоями)
         unsafe {
@@ -917,6 +971,7 @@ impl Backdrop {
 
 impl Drop for Backdrop {
     fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
         if let Some(f) = self.held.take() {
             let _ = f.Close();
         }
@@ -1158,6 +1213,40 @@ mod tests {
     }
 
     /// Обои основного монитора под полосой внизу экрана: не падает; если обои есть, сохраняет превью.
+    #[test]
+    fn qa27_popup_capture_freshness() {
+        let start = Instant::now();
+        assert!(!live_backdrop_fresh(None, start));
+        assert!(live_backdrop_fresh(Some(start), start));
+        assert!(live_backdrop_fresh(Some(start), start + LIVE_MAX_AGE - Duration::from_millis(1)));
+        assert!(!live_backdrop_fresh(Some(start), start + LIVE_MAX_AGE));
+        assert!(!live_backdrop_fresh(Some(start), start + Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn qa27_popup_fallback_independent_of_old_image() {
+        let (d3d, ctx) = warp();
+        let glass = DockGlass::with_device(&d3d, W, H).expect("DockGlass");
+        let p = DockParams {
+            view_size: [W as f32, H as f32], panel_center: [200.0, 54.0],
+            panel_half: [176.0, 32.0], radius: 22.0, dpi: 1.0,
+            mouse: [-1.0, -1.0], opacity: 1.0, liquid: 1.0, ..Default::default()
+        };
+        let liquid = translucent_popup_params(&p, GlassStyle::Liquid);
+        let frosted = translucent_popup_params(&p, GlassStyle::Frosted);
+        glass.upload_backdrop(&ctx, &vec![0xffff_0000; (W * H) as usize]);
+        let a = render(&glass, &d3d, &ctx, &liquid);
+        let f = render(&glass, &d3d, &ctx, &frosted);
+        glass.upload_backdrop(&ctx, &vec![0xff00_ffff; (W * H) as usize]);
+        assert_eq!(a, render(&glass, &d3d, &ctx, &liquid), "liquid does not replay old pixels");
+        assert_eq!(f, render(&glass, &d3d, &ctx, &frosted), "frosted does not replay old pixels");
+        let center = px(&a, 200, 54);
+        assert!((0.72..0.80).contains(&center[3]), "liquid body is gently tinted");
+        assert!(px(&f, 200, 54)[3] > 0.92, "frosted body remains more matte");
+        assert!(px(&a, 200, 23)[3] > center[3], "bevel denser than body");
+        assert!(px(&a, 2, 2)[3] < 0.01, "no visible window rectangle");
+    }
+
     #[test]
     fn dock_wallpaper_smoke() {
         use windows::Win32::Foundation::POINT;

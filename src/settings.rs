@@ -276,6 +276,9 @@ enum Id {
     TrafficLights,
     TrafficLightsAll,
     WallpaperGuard,
+    WallpaperGallery,
+    WallpaperMine,
+    WallpaperWindows,
     UpdateCheck,
     UpdateCheckNow,
     UpdateInstall,
@@ -306,6 +309,7 @@ enum Id {
     OpenFolder,
     Restart,
     Exit,
+    CursorDiagnostics,
     BannerRestart,
 }
 const N_ID: usize = Id::BannerRestart as usize + 1;
@@ -317,7 +321,7 @@ const ALL: [Id; N_ID] = {
         DockMode, DockSpacing, DockMargin, DockHideMode, DockHideAnim, DockHideDelay, DockMinAnim, DockMinAnimMs, DockLabels, DockBounce, DockDots, DockRunning, DockLock, DockSquareIcons, DockPreview, DockPreviewSize, DockPreviewDelay,
         DockReserve, DockReservePx, DockHideTaskbar, DockVisible, DockLiquid, Accent, GlassMode, GlassWindowsVisible,
         GlassMenus, GlassPreview, GlassSettings, GlassAbout, GlassCalendar, GlassSound, GlassCcenter, GlassMixer, GlassNotify, GlassDialog,
-        TrafficLights, TrafficLightsAll, WallpaperGuard, UpdateCheck, UpdateCheckNow, UpdateInstall, IconAppearance, IconScope, IconAccentSource, IconCustomColor, IconApplyScope, IconPack0, IconPack1, IconPack2, IconPack3, IconPack4, IconPack5, IconPack6, IconPack7, Lockscreen, LockSounds, StartupSound, VolumeTick, LockscreenPreview, PluginSurround, PluginClaude, PluginDiscord, PluginOpenSurround, PluginMixer, PluginOpenFolder, OpenFolder, Restart, Exit, BannerRestart,
+        TrafficLights, TrafficLightsAll, WallpaperGuard, WallpaperGallery, WallpaperMine, WallpaperWindows, UpdateCheck, UpdateCheckNow, UpdateInstall, IconAppearance, IconScope, IconAccentSource, IconCustomColor, IconApplyScope, IconPack0, IconPack1, IconPack2, IconPack3, IconPack4, IconPack5, IconPack6, IconPack7, Lockscreen, LockSounds, StartupSound, VolumeTick, LockscreenPreview, PluginSurround, PluginClaude, PluginDiscord, PluginOpenSurround, PluginMixer, PluginOpenFolder, OpenFolder, Restart, Exit, CursorDiagnostics, BannerRestart,
     ]
 };
 
@@ -384,7 +388,7 @@ const ICON_APPEARANCES: [Opt; 4] = [
 ];
 const ICON_SCOPES: [Opt; 2] = [
     opt("dock", "Только док — не менять Windows", "Только док"),
-    opt("system", "Док и Windows — ярлыки и системные значки", "Док и Windows"),
+    opt("system", "Док и личные ярлыки приложений Windows", "Док и ярлыки"),
 ];
 const ICON_ACCENT_SOURCES: [Opt; 2] = [
     opt("windows", "Акцентный цвет Windows", "Windows"),
@@ -523,6 +527,7 @@ fn spec(id: Id) -> Spec {
         GlassDialog => ch("glass_dialog", &GLASS_STYLES, 0),
         TrafficLights => tg("traffic_lights", true),
         TrafficLightsAll => tg("traffic_lights_all", true),
+        CursorDiagnostics => tg("cursor_diagnostics", false),
         // выкл только при "0": так читает wallguard.rs
         WallpaperGuard => tg("wallpaper_guard", true),
         UpdateCheck => tg("update_check", true),
@@ -534,7 +539,7 @@ fn spec(id: Id) -> Spec {
         LockSounds => tg(crate::lockscreen::LOCK_SOUNDS, true),
         StartupSound => tg(crate::lockscreen::STARTUP_SOUND, true),
         VolumeTick => tg(crate::sound::VOLUME_TICK, true),
-        PluginDiscord | PluginOpenSurround | PluginOpenFolder | LockscreenPreview | UpdateCheckNow | UpdateInstall | OpenFolder | Restart | Exit | BannerRestart | IconPack0 | IconPack1 | IconPack2 | IconPack3 | IconPack4 | IconPack5 | IconPack6 | IconPack7 => Spec { key: "", kind: Kind::Action, restart: false },
+        WallpaperGallery | WallpaperMine | WallpaperWindows | PluginDiscord | PluginOpenSurround | PluginOpenFolder | LockscreenPreview | UpdateCheckNow | UpdateInstall | OpenFolder | Restart | Exit | BannerRestart | IconPack0 | IconPack1 | IconPack2 | IconPack3 | IconPack4 | IconPack5 | IconPack6 | IconPack7 => Spec { key: "", kind: Kind::Action, restart: false },
     }
 }
 
@@ -915,7 +920,7 @@ fn autostart_set(on: bool) {
         let ok = if on {
             match std::env::current_exe() {
                 Ok(exe) => {
-                    let val = format!("\"{}\"", exe.display());
+                    let val = format!("\"{}\" --startup", exe.display());
                     reg(&["add", RUN_KEY, "/v", "AquaShell", "/t", "REG_SZ", "/d", &val, "/f"])
                 }
                 Err(_) => false,
@@ -1040,7 +1045,7 @@ fn row_glyph(ctl: Ctl) -> Option<u16> {
         IconApplyScope => 0xE72C,
         GlassWindowsVisible => 0xE722,
         Lockscreen => 0xE72E,
-        WallpaperGuard => 0xE91B,
+        WallpaperGuard | WallpaperGallery | WallpaperMine | WallpaperWindows => 0xE91B,
         UpdateCheck => 0xE895,
         UpdateCheckNow | Restart => 0xE72C,
         UpdateInstall => 0xE896,
@@ -1207,18 +1212,18 @@ fn layout(section: usize) -> Lay {
             b.row("Акцент тонировки", Some("Использовать цвет Windows или задать свой"), Ctl::Drop(IconAccentSource));
             let color = store_get("icon_custom_color").as_deref().and_then(crate::icons::parse_rgb).map(crate::icons::rgb_hex).unwrap_or_else(|| "#2472EA".into());
             b.row("Свой оттенок", Some(crate::iconthemes::intern(&format!("Сохранённый цвет: {color}"))), Ctl::Button(IconCustomColor, "Выбрать цвет…", Tone::Plain));
-            b.row("Обновить значки", Some("Только док: вернуть прежние значки Windows. Док и Windows: применить выбранный цвет."), Ctl::Button(IconApplyScope, "Применить", Tone::Plain));
+            b.row("Обновить значки", Some("Возвращает или обновляет только личные ярлыки приложений; папки и диски не перекрашиваются."), Ctl::Button(IconApplyScope, "Применить", Tone::Plain));
             b.end();
-            b.note("Смена цвета Windows обновляет док. Для системных ярлыков нажмите Применить; может потребоваться повторный вход в Windows.");
-            b.card(Some("Наборы значков"));
+            b.note("Смена цвета Windows обновляет док. Для личных ярлыков приложений нажмите Применить; папки, диски и корзина не тонируются.");
+            b.card(Some("Наборы формы значков (без тонировки)"));
             for (slot, p) in packs.iter().take(crate::iconthemes::MAX_PACKS).enumerate() {
                 let id = ALL[Id::IconPack0.idx() + slot];
                 let cap = if p.author.is_empty() { String::new() } else { format!("Автор: {}", p.author) };
                 b.row(crate::iconthemes::intern(&p.name), Some(crate::iconthemes::intern(&cap)), Ctl::Pack(id));
             }
             b.end();
-            b.note("Чтобы вернуть исходные системные значки, выберите «Только док» и нажмите Применить. Исходные данные сохраняются.");
-            b.note("Область Док и Windows: личные ярлыки, меню Пуск, закреплённые ярлыки и поддерживаемые папки, диски, корзина. Иконки внутри EXE и окон Windows не меняются.");
+            b.note("Чтобы вернуть исходные значки папок, дисков и корзины, выберите стандартный набор. Прежние значки личных ярлыков возвращаются отдельно через «Только док».");
+            b.note("Форма набора применяется к поддерживаемым системным значкам независимо от цвета приложений. Иконки внутри EXE и окон Windows не меняются.");
             if packs.len() <= 1 {
                 b.note("Других наборов нет: положите папки с pack.json в dev-tools\\icon-packs");
             }
@@ -1270,12 +1275,18 @@ fn layout(section: usize) -> Lay {
             b.row("Экран блокировки в стиле macOS", None, Ctl::Toggle(Lockscreen));
             b.row("Звуки блокировки и входа", None, Ctl::Toggle(LockSounds));
             b.row("Звук при входе в систему", None, Ctl::Toggle(StartupSound));
-            b.row("Проверить экран блокировки", Some("Посмотреть, как он выглядит"), Ctl::Button(LockscreenPreview, LOCKSCREEN_PREVIEW, Tone::Plain));
+            b.row("Проверить экран блокировки", Some("Без блокировки Windows"), Ctl::Button(LockscreenPreview, LOCKSCREEN_PREVIEW, Tone::Plain));
+            b.note("Ctrl+Win+Q (резерв Ctrl+Alt+Q) — оформление AquaShell. Win+L — настоящая блокировка Windows.");
             b.end();
         }
         SECTION_WALLPAPER => {
             b.card(None);
             b.row("Хранить мои обои", Some("Если Windows сама сменит обои на стандартные, AquaShell вернёт ваши"), Ctl::Toggle(WallpaperGuard));
+            b.end();
+            b.card(Some("Коллекция AquaShell"));
+            b.row("Оригинальные обои", Some("Три собственных абстрактных пейзажа, сохраняются локально"), Ctl::Button(WallpaperGallery, "Открыть", Tone::Plain));
+            b.row("Мои обои", Some("Открыть папку Wallpapers в системной папке Изображения; выбрать фон вручную"), Ctl::Button(WallpaperMine, "Открыть", Tone::Plain));
+            b.row("Своя фотография", Some("Выбрать изображение в настройках Windows"), Ctl::Button(WallpaperWindows, "Выбрать", Tone::Plain));
             b.end();
         }
         SECTION_LIGHTS => {
@@ -1319,6 +1330,7 @@ fn layout(section: usize) -> Lay {
         _ => {
             b.card(None);
             b.row("Версия", None, Ctl::Value(VERSION));
+            b.row("Диагностика ограничения мыши", Some("По желанию: только локальный журнал изменений границ и PID. Без заголовков окон."), Ctl::Toggle(CursorDiagnostics));
             b.row("Файл настроек", Some("%LOCALAPPDATA%\\AquaShell"), Ctl::Link(OpenFolder, "Открыть папку"));
             b.end();
             b.card(Some("Управление"));
@@ -2803,6 +2815,9 @@ impl St {
                 Id::Restart | Id::BannerRestart => self.close(After::Restart, post),
                 Id::Exit => self.close(After::Quit, post),
                 Id::OpenFolder => post.open_folder = true,
+                Id::WallpaperGallery => crate::wallguard::open_gallery(),
+                Id::WallpaperMine => crate::wallguard::open_my_wallpapers(),
+                Id::WallpaperWindows => crate::wallguard::open_windows_background(),
                 Id::IconCustomColor => post.choose_icon_color = true,
                 Id::IconApplyScope => post.apply_icon_scope = true,
                 Id::PluginOpenFolder => crate::plugins::open_dir(),
@@ -4535,7 +4550,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 // ---------------- тесты ----------------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use windows::core::{GUID, HSTRING};
     use windows::Win32::Graphics::Direct3D11::*;
@@ -4550,6 +4565,80 @@ mod tests {
         TEST_PATH.with(|t| *t.borrow_mut() = Some(p.clone()));
         p
     }
+
+    // Smoke only on a private desktop created by the external QA harness.
+    // The test itself neither creates nor switches the interactive desktop.
+    pub(crate) fn require_private_settings_desktop() {
+        use std::ffi::c_void;
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetThreadDesktop(thread_id: u32) -> HANDLE;
+            fn GetUserObjectInformationW(object: HANDLE, index: i32, data: *mut c_void,
+                bytes: u32, needed: *mut u32) -> windows::core::BOOL;
+        }
+        let expected = std::env::var("AQUA_QA_DESKTOP").expect("private QA desktop opt-in required");
+        assert!(expected.starts_with("AquaShellQA-") && expected.len() > "AquaShellQA-".len());
+        unsafe {
+            let desktop = GetThreadDesktop(GetCurrentThreadId());
+            assert!(!desktop.is_invalid(), "failed to get thread desktop");
+            let mut name = [0u16; 256];
+            let mut needed = 0u32;
+            assert!(GetUserObjectInformationW(desktop, 2, name.as_mut_ptr().cast(),
+                (name.len() * 2) as u32, &mut needed).as_bool(),
+                "failed to get desktop UOI_NAME");
+            let end = name.iter().position(|u| *u == 0).expect("desktop name must terminate");
+            let actual = String::from_utf16(&name[..end]).expect("valid desktop name");
+            assert_eq!(actual, expected, "refusing to open settings outside the private desktop");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an externally prepared private AquaShellQA desktop"]
+    fn qa27_private_settings_reopen() {
+        require_private_settings_desktop();
+        assert!(!is_open(), "unexpected prior settings state");
+        let path = temp_store("qa27_private_settings_reopen");
+        // Test store and plain style prevent live backdrop/WGC and real setting writes.
+        std::fs::write(&path, "glass_mode=plain\nglass_settings=plain\n").expect("test store");
+        assert!(!GlassAppearance::load("settings").live());
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                kill_now();
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path);
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let hinst: HINSTANCE = GetModuleHandleW(None).expect("module").into();
+            let check = |section| -> HWND {
+                assert!(is_open(), "settings did not open on private desktop");
+                STATE.with(|slot| {
+                    let state = slot.borrow();
+                    let st = state.as_ref().expect("settings state");
+                    assert_eq!(st.section, section);
+                    assert!(IsWindow(Some(st.hwnd)).as_bool());
+                    assert!(IsWindowVisible(st.hwnd).as_bool(), "settings window invisible");
+                    assert!(!st.closing);
+                    assert!(!st.backdrop_pending, "live capture must remain disabled");
+                    st.hwnd
+                })
+            };
+            open(hinst, SECTION_DOCK);
+            let first = check(SECTION_DOCK);
+            kill_now();
+            assert!(!is_open());
+            assert!(!IsWindow(Some(first)).as_bool(), "first window must be destroyed");
+            // Reenter the exported path used by the application's settings actions.
+            open(hinst, SECTION_ICONS);
+            let _second = check(SECTION_ICONS);
+            kill_now();
+            assert!(!is_open());
+        }
+    }
+
 
     fn notified() -> u32 {
         TEST_NOTIFY.with(|n| n.get())

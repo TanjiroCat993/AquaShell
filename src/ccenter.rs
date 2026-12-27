@@ -270,6 +270,8 @@ static AUDIO_DIRTY: AtomicBool = AtomicBool::new(false);
 static DEVICES_DIRTY: AtomicBool = AtomicBool::new(false);
 
 fn mark_audio_dirty() {
+    crate::surround::invalidate_endpoint();
+    crate::mixer::post_audio();
     AUDIO_DIRTY.store(true, Ordering::Release);
     DEVICES_DIRTY.store(true, Ordering::Release);
 }
@@ -367,6 +369,8 @@ impl IMMNotificationClient_Impl for DevCb_Impl {
         Ok(())
     }
     fn OnPropertyValueChanged(&self, _id: &PCWSTR, _key: &PROPERTYKEY) -> Result<()> {
+        crate::surround::invalidate_endpoint();
+        post_panel(WM_CC_AUDIO);
         Ok(())
     }
 }
@@ -642,6 +646,7 @@ fn output_devices() -> Vec<Device> {
 /// Вызов идёт в службу звука (RPC), поэтому в отдельном потоке: зависшая служба не заморозит UI.
 fn set_default_device(id: &str) {
     let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+    let switch = crate::surround::begin_endpoint_change();
     let spawned = std::thread::Builder::new().name("cc-default-device".into()).spawn(move || {
         unsafe {
             let init = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -663,10 +668,13 @@ fn set_default_device(id: &str) {
                 CoUninitialize();
             }
         }
+        drop(switch);
         mark_audio_dirty();
         post_panel(WM_CC_AUDIO);
     });
     if let Err(e) = spawned {
+        mark_audio_dirty();
+        post_panel(WM_CC_AUDIO);
         crate::log(&format!("ccenter: поток смены устройства не запустился: {e}"));
     }
 }
@@ -1568,7 +1576,7 @@ fn spk_text(db: f32) -> String {
 /// и движок работает. Как секция в mixer.rs: громкость колонок можно менять и на паузе, а меню
 /// не мигает вместе с высотой окна, когда трек кончился или встал на паузу.
 fn speakers_wanted(kind: Kind) -> bool {
-    kind == Kind::Volume && crate::plugins::enabled("surround") && crate::plugins::show_mixer() && crate::surround::is_running()
+    kind == Kind::Volume && crate::plugins::enabled("surround") && crate::plugins::show_mixer() && crate::surround::active_status().is_some()
 }
 
 fn shift_y(rc: D2D_RECT_F, dy: f32) -> D2D_RECT_F {
@@ -1959,10 +1967,8 @@ pub(crate) fn panel_frame_dt(last: Option<Instant>, now: Instant) -> f32 {
 /// Подпись метки, пока Surround играет (плагин включён, движок отдаёт звук): «5.1» или «7.1 → 5.1».
 /// None: Surround не играет.
 fn surround_badge() -> Option<&'static str> {
-    if !(crate::plugins::enabled("surround") && crate::surround::is_running()) {
-        return None;
-    }
-    crate::surround::status().filter(|status| status.playing()).map(|status| status.mode_label())
+    if !crate::plugins::enabled("surround") { return None; }
+    crate::surround::active_layout()
 }
 
 /// Ширина метки Surround: под «5.1» прежние 24 px, под «7.1 → 5.1» шире.
@@ -2228,6 +2234,7 @@ struct St {
     spk_hold: [Option<Instant>; N_SPK],
     /// ещё не записано в speakers.ini
     spk_dirty: [bool; N_SPK],
+    spk_generation: u64,
     spk_retries: [u8; N_SPK],
     spk_wheel: [WheelAcc; N_SPK],
     /// взяли ручку колонки не по центру: на сколько px сдвинуть курсор, чтобы значение не прыгнуло
@@ -2317,6 +2324,7 @@ impl St {
             spk_t: [Spring::unit(spk_to_t(0.0), 0.16, 0.95); N_SPK],
             spk_hold: [None; N_SPK],
             spk_dirty: [false; N_SPK],
+            spk_generation: crate::surround::endpoint_generation(),
             spk_retries: [0; N_SPK],
             spk_wheel: [WheelAcc::new(); N_SPK],
             spk_grab: 0.0,
@@ -2385,10 +2393,41 @@ impl St {
         self.spk_height.snap(if self.spk_open { V_SPK_LIST } else { 0.0 });
     }
 
+    /// Discard commands belonging to a former device (including away/back).
+    fn cancel_spk_pending(&mut self) {
+        self.spk_dirty = [false; N_SPK];
+        self.spk_hold = [None; N_SPK];
+        self.spk_retries = [0; N_SPK];
+        self.spk_generation = crate::surround::endpoint_generation();
+        let mut captured = false;
+        if let Some(h @ Hit::Speaker(_)) = self.drag {
+            self.drag = None;
+            self.press[h.idx()].snap(0.0);
+            captured = true;
+        }
+        if let Some(h @ Hit::Speaker(_)) = self.pressed {
+            self.pressed = None;
+            self.press[h.idx()].snap(0.0);
+            captured = true;
+        }
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), T_SPK_FLUSH);
+            if captured && GetCapture() == self.hwnd { let _ = ReleaseCapture(); }
+        }
+        self.need_frame = true;
+    }
+
+    fn spk_generation_changed(&mut self) -> bool {
+        if crate::surround::generation_current(self.spk_generation) { return false; }
+        self.cancel_spk_pending();
+        true
+    }
+
     /// Перечитать громкость колонок из статуса движка. Колонку, которую сейчас тянут или только что
     /// записали, не трогаем: движок подхватывает speakers.ini с задержкой. snap: без анимации (открытие).
     fn read_spk(&mut self, snap: bool) {
-        let Some(status) = crate::surround::status() else { return };
+        let snap = self.spk_generation_changed() || snap;
+        let Some(status) = crate::surround::active_status() else { return };
         for (i, id) in SPK_IDS.iter().enumerate() {
             let Some(c) = status.channels.iter().find(|c| c.id == *id) else { continue };
             let db = if c.trim_db.is_finite() { c.trim_db.round().clamp(SPK_MIN, SPK_MAX) } else { 0.0 };
@@ -2412,7 +2451,7 @@ impl St {
     /// Громкость колонки i (целые дБ): на ползунке сразу, в speakers.ini через SPK_FLUSH_MS после
     /// последнего движения (таймер перезапускается на каждом шаге).
     fn set_spk_db(&mut self, i: usize, db: f32) {
-        if i >= N_SPK {
+        if i >= N_SPK || self.spk_generation_changed() || crate::surround::active_status().is_none() {
             return;
         }
         let db = db.round().clamp(SPK_MIN, SPK_MAX);
@@ -2432,12 +2471,18 @@ impl St {
 
     /// Дописать накопленные громкости колонок в speakers.ini; не вышло: повтор (до 5 раз).
     fn flush_spk(&mut self) {
+        if self.spk_generation_changed() { return; }
         let mut retry = false;
         for i in 0..N_SPK {
             if !self.spk_dirty[i] {
                 continue;
             }
-            if crate::surround::set_trim(SPK_IDS[i], self.spk_db[i]) {
+            let write = crate::surround::set_trim_current(SPK_IDS[i], self.spk_db[i], self.spk_generation);
+            if write == crate::surround::TrimWrite::Stale {
+                self.cancel_spk_pending();
+                return;
+            }
+            if write == crate::surround::TrimWrite::Written {
                 self.spk_dirty[i] = false;
                 self.spk_hold[i] = Some(Instant::now());
             } else {
@@ -2467,10 +2512,12 @@ impl St {
         if self.kind != Kind::Volume || self.closing {
             return false;
         }
+        self.spk_generation_changed();
         let want = speakers_wanted(self.kind);
-        // пока колонку тянут или запись ещё не ушла, меню не прячем (Surround мог мигнуть паузой)
-        let busy = matches!(self.drag, Some(Hit::Speaker(_))) || self.spk_dirty.iter().any(|d| *d);
-        if want == self.spk || (!want && busy) {
+        if !want && self.spk {
+            self.cancel_spk_pending();
+        }
+        if want == self.spk {
             if self.spk {
                 self.read_spk(false);
             }
@@ -2749,8 +2796,11 @@ impl St {
                 if let Some(d) = self.devices.get(i) {
                     if !d.default {
                         post.set_default = Some(d.id.clone());
-                        for (k, d) in self.devices.iter_mut().enumerate() {
-                            d.default = k == i;
+                        self.cancel_spk_pending();
+                        // Wait for the real eConsole notification/refresh; no optimistic checkmark.
+                        if self.spk {
+                            self.spk = false;
+                            post.rebuild = true;
                         }
                     }
                 }
@@ -3561,6 +3611,12 @@ impl St {
             WM_CC_AUDIO => {
                 if self.refresh_audio() {
                     post.rebuild = true;
+                }
+                if self.sync_spk() { post.rebuild = true; }
+                let badge = surround_badge();
+                if self.surround_badge != badge {
+                    self.surround_badge = badge;
+                    self.need_frame = true;
                 }
                 Some(LRESULT(0))
             }

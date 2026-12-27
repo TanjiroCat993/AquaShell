@@ -13,3 +13,6 @@
 /png/
 /preview/
 /aboutpc.png
+/integration-checks/
+/installer/dist-*/
+/installer/out-qa*/

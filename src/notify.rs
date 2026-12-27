@@ -297,56 +297,34 @@ struct PanelGlass {
 }
 
 impl PanelGlass {
-    fn new(g: &Gfx, hwnd: HWND, style: GlassStyle, capture_screen: bool) -> Self {
-        let backdrop = if style == GlassStyle::Plain {
-            None
-        } else {
-            Self::capture(g, hwnd, capture_screen)
-        };
+    fn new(g: &Gfx, _hwnd: HWND, style: GlassStyle, _capture_screen: bool) -> Self {
+        let backdrop = if style == GlassStyle::Plain { None } else { Self::create_surface(g) };
         Self { style, backdrop }
     }
 
-    fn capture(g: &Gfx, hwnd: HWND, capture_screen: bool) -> Option<DockGlass> {
-        let mut win = RECT::default();
-        unsafe { GetWindowRect(hwnd, &mut win).ok()? };
-        let glass = match DockGlass::new(g) {
-            Ok(glass) => glass,
-            Err(e) => {
-                crate::log(&format!("Уведомления и диалоги: стекло недоступно: {e}"));
-                return None;
-            }
-        };
-        if capture_screen && glass.backdrop_from_screen(g, win.left, win.top) {
-            return Some(glass);
-        }
-        let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-        let (mon, _) = crate::ccenter::monitor_info(hmon);
-        // Если обои недоступны, DockGlass подставляет тёмный градиент.
-        let _ = glass.backdrop_from_wallpaper(g, mon, win);
-        Some(glass)
+    fn create_surface(g: &Gfx) -> Option<DockGlass> {
+        // A notification host can survive many banners and desktop changes.
+        // Never sample the screen or wallpaper and replay it on later cards.
+        DockGlass::new(g).inspect_err(|e| crate::log(&format!("Уведомления и диалоги: стекло недоступно: {e}"))).ok()
     }
 
-    fn reload(&mut self, g: &Gfx, hwnd: HWND, style: GlassStyle) -> bool {
-        if self.style == style {
-            return false;
-        }
+    fn reload(&mut self, g: &Gfx, _hwnd: HWND, style: GlassStyle) -> bool {
+        if self.style == style { return false; }
         self.style = style;
         if style == GlassStyle::Plain {
             self.backdrop = None;
         } else if self.backdrop.is_none() {
-            // Окно уже видно, поэтому прямой снимок захватил бы его содержимое.
-            self.backdrop = Self::capture(g, hwnd, false);
+            self.backdrop = Self::create_surface(g);
         }
         true
     }
-
     fn active(&self) -> bool {
         self.style != GlassStyle::Plain && self.backdrop.is_some()
     }
 
     fn draw(&self, g: &Gfx, p: &DockParams) {
         if let Some(glass) = &self.backdrop {
-            glass.draw_popup(g, p, self.style, 1.0);
+            glass.draw_popup_translucent(g, p, self.style);
         }
     }
 

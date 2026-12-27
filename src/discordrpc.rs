@@ -10,6 +10,9 @@
 //! discord_client_secret (если Discord откажет в обмене без секрета) и discord_http_proxy
 //! (HTTP-прокси вида 127.0.0.1:10870 для запросов к discord.com).
 
+//! Локальные OAuth-токены и секрет защищаются DPAPI текущего пользователя.
+//! Старые открытые значения мигрируют атомарно; при ошибке не используются.
+
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -49,7 +52,40 @@ pub enum Link {
     /// ждём подтверждения в окне Discord
     Waiting,
     Denied,
+    AuthFailed(AuthIssue),
     Ready,
+}
+
+/// Actionable OAuth failures. A partner-scope restriction is not a user refusal.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AuthIssue {
+    InvalidRedirectSetting,
+    MissingRedirect,
+    UnregisteredRedirect,
+    ScopeNotApproved,
+    InvalidClient,
+    Cancelled,
+    TimedOut,
+    Network,
+    TokenExchange,
+    Other,
+}
+
+impl AuthIssue {
+    fn label(self) -> &'static str {
+        match self {
+            Self::InvalidRedirectSetting => "Проверьте redirect URI",
+            Self::MissingRedirect => "Не указан redirect URI",
+            Self::UnregisteredRedirect => "Добавьте OAuth2 Redirect",
+            Self::ScopeNotApproved => "Discord не разрешил RPC-права",
+            Self::InvalidClient => "Проверьте Application ID",
+            Self::Cancelled => "Доступ отклонён пользователем",
+            Self::TimedOut => "Подтверждение не получено",
+            Self::Network => "Нет связи с discord.com",
+            Self::TokenExchange => "Ошибка обмена OAuth2",
+            Self::Other => "Ошибка авторизации Discord",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -103,6 +139,7 @@ pub fn status_text() -> &'static str {
         Link::Ready => "Подключено",
         Link::NoDiscord => "Discord не запущен",
         Link::Denied => "Отказано",
+        Link::AuthFailed(issue) => issue.label(),
         Link::Waiting => "Подтвердите доступ в окне Discord",
         Link::Off | Link::NeedAuth => "Не подключено",
     }
@@ -196,6 +233,7 @@ enum End {
 }
 
 fn run(rx: Receiver<Cmd>) {
+    migrate_plaintext();
     let mut next_try = Instant::now();
     let mut last_open: Option<Instant> = None;
     let mut want_auth = false;
@@ -209,7 +247,7 @@ fn run(rx: Receiver<Cmd>) {
             match rx.recv_timeout(next_try - now) {
                 Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => return,
                 Ok(Cmd::Connect) | Ok(Cmd::Reload) => {
-                    if matches!(snapshot().link, Link::Denied) {
+                    if matches!(snapshot().link, Link::Denied | Link::AuthFailed(_)) {
                         set_link(Link::NeedAuth);
                     }
                     // нажатие кнопки помним до подключения
@@ -247,13 +285,13 @@ fn run(rx: Receiver<Cmd>) {
                 return;
             }
             End::Reload | End::Closed => {
-                if snapshot().link != Link::Denied {
+                if !matches!(snapshot().link, Link::Denied | Link::AuthFailed(_)) {
                     set_link(Link::NoDiscord);
                 }
                 next_try = last_open.map(|t| t + RECONNECT_GAP).unwrap_or(now).max(now + Duration::from_secs(1));
             }
             End::BadId => {
-                set_link(Link::Denied);
+                set_link(Link::AuthFailed(AuthIssue::InvalidClient));
                 next_try = now + Duration::from_secs(3600);
             }
         }
@@ -302,13 +340,13 @@ fn session(c: &mut Conn, id: &str, rx: &Receiver<Cmd>, want_auth: &mut bool) -> 
                         tok.save(id);
                         authed = c.authenticate(&tok.access).is_ok();
                         if !authed {
-                            set_link(Link::Denied);
+                            set_link(Link::AuthFailed(AuthIssue::TokenExchange));
                         }
                     }
-                    Err(AuthErr::Denied) => set_link(Link::Denied),
+                    Err(AuthErr::Failure(issue)) => set_link(Link::AuthFailed(issue)),
                     Err(AuthErr::Io) => return End::Closed,
                 }
-            } else if !matches!(snapshot().link, Link::Denied | Link::NeedAuth) {
+            } else if !matches!(snapshot().link, Link::Denied | Link::AuthFailed(_) | Link::NeedAuth) {
                 set_link(Link::NeedAuth);
             }
         }
@@ -571,7 +609,7 @@ impl Conn {
     fn authenticate(&mut self, token: &str) -> Result<(), RpcErr> {
         let r = self.request("AUTHENTICATE", &format!("{{\"access_token\":{}}}", json::esc(token)), None, Duration::from_secs(10));
         if let Err(e) = &r {
-            crate::log(&format!("Discord RPC: AUTHENTICATE не прошёл: {}", e.text()));
+            crate::log(&format!("Discord RPC: AUTHENTICATE не прошёл: {}", redact(e.text(), &[token])));
         }
         r.map(|_| ())
     }
@@ -715,41 +753,102 @@ impl Conn {
 // ---------------- авторизация ----------------
 
 enum AuthErr {
-    Denied,
+    Failure(AuthIssue),
     Io,
 }
 
+const DEFAULT_REDIRECT: &str = "http://localhost";
+
+/// OAuth redirect must be supplied exactly as registered. Plain HTTP is only
+/// accepted on a loopback host; no fragment, userinfo, control or whitespace.
+fn validated_redirect(configured: Option<&str>) -> Result<String, AuthIssue> {
+    let uri = configured.unwrap_or(DEFAULT_REDIRECT).trim();
+    let uri = if uri.is_empty() { DEFAULT_REDIRECT } else { uri };
+    let invalid = AuthIssue::InvalidRedirectSetting;
+    if uri.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\' || c == '#') || !uri.is_ascii() {
+        return Err(invalid);
+    }
+    let (scheme, tail) = uri.split_once("://").ok_or(invalid)?;
+    let authority = tail.split(['/', '?']).next().ok_or(invalid)?;
+    if authority.is_empty() || authority.contains('@') { return Err(invalid); }
+    let (host, port) = if let Some(after) = authority.strip_prefix('[') {
+        let (host, rest) = after.split_once(']').ok_or(invalid)?;
+        if rest.is_empty() { (host, None) } else { (host, Some(rest.strip_prefix(':').ok_or(invalid)?)) }
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+    if host.is_empty() || port.is_some_and(|p| !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().ok().filter(|n| *n > 0).is_none()) { return Err(invalid); }
+    let loopback = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1";
+    let host_ok = if authority.starts_with('[') {
+        host.parse::<std::net::Ipv6Addr>().is_ok()
+    } else {
+        host.split('.').all(|label| !label.is_empty() && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !label.starts_with('-') && !label.ends_with('-'))
+    };
+    if !host_ok || (!(scheme == "https") && !(scheme == "http" && loopback)) { return Err(invalid); }
+    Ok(uri.to_string())
+}
+
+fn classify_oauth_error(msg: &str) -> AuthIssue {
+    let low = msg.to_ascii_lowercase();
+    let redirect = low.contains("redirect_uri") || low.contains("redirect uri") || low.contains("redirect url") || low.contains("redirect_uri_mismatch");
+    if redirect && low.contains("missing") { return AuthIssue::MissingRedirect; }
+    if redirect { return AuthIssue::UnregisteredRedirect; }
+    if low.contains("access_denied") || low.contains("user denied") || low.contains("user rejected") || low.contains("cancel") || low.contains("closed") {
+        return AuthIssue::Cancelled;
+    }
+    if low.contains("invalid_scope") || low.contains("approved partner") || low.contains("rpc permission")
+        || (low.contains("scope") && ["invalid", "not allowed", "not approved", "unauthorized", "not authorized", "permission"].iter().any(|word| low.contains(*word))) {
+        return AuthIssue::ScopeNotApproved;
+    }
+    if low.contains("invalid_client") || low.contains("invalid client") { return AuthIssue::InvalidClient; }
+    AuthIssue::Other
+}
+
+fn authorization_args(id: &str, scopes: &[&str], challenge: &str, redirect: &str) -> String {
+    let list = scopes.iter().map(|s| json::esc(s)).collect::<Vec<_>>().join(",");
+    format!("{{\"client_id\":{},\"scopes\":[{list}],\"redirect_uri\":{},\"code_challenge\":{},\"code_challenge_method\":\"S256\"}}",
+        json::esc(id), json::esc(redirect), json::esc(challenge))
+}
+
 fn authorize(c: &mut Conn, id: &str) -> Result<Token, AuthErr> {
+    // Snapshot once: a settings change during consent cannot change the URI
+    // or verifier sent for this authorization code.
+    let redirect = validated_redirect(crate::setting(REDIRECT_KEY).as_deref()).map_err(AuthErr::Failure)?;
     let scope_sets: [&[&str]; 2] = [&["rpc", "rpc.voice.read", "rpc.voice.write"], &["rpc", "rpc.voice.read"]];
-    for scopes in scope_sets {
+    for (attempt, scopes) in scope_sets.iter().enumerate() {
         let verifier = b64url(&random_bytes(32));
         let challenge = b64url(&sha256(verifier.as_bytes()));
-        let list = scopes.iter().map(|s| json::esc(s)).collect::<Vec<_>>().join(",");
-        let args = format!("{{\"client_id\":{},\"scopes\":[{list}],\"code_challenge\":{},\"code_challenge_method\":\"S256\"}}", json::esc(id), json::esc(&challenge));
+        let args = authorization_args(id, scopes, &challenge, &redirect);
         match c.request("AUTHORIZE", &args, None, Duration::from_secs(180)) {
             Ok(d) => {
-                let Some(code) = d.get("code").str() else {
+                let Some(code) = d.get("code").str().filter(|v| !v.is_empty()) else {
                     crate::log("Discord RPC: AUTHORIZE без кода");
-                    return Err(AuthErr::Denied);
+                    return Err(AuthErr::Failure(AuthIssue::Other));
                 };
-                return exchange_code(id, code, &verifier).ok_or(AuthErr::Denied);
+                return exchange_code(id, code, &verifier, &redirect).map_err(AuthErr::Failure);
             }
             Err(RpcErr::Rpc(code, msg)) => {
-                crate::log(&format!("Discord RPC: AUTHORIZE отклонён ({code}: {msg})"));
-                let low = msg.to_lowercase();
-                if low.contains("denied") || low.contains("cancel") || low.contains("closed") {
-                    return Err(AuthErr::Denied);
+                let issue = classify_oauth_error(&msg);
+                crate::log(&format!("Discord RPC: AUTHORIZE ({code}): {}", issue.label()));
+                // Only an explicit scope failure is eligible for the existing
+                // read-only fallback. Never retry a rejected/cancelled dialog.
+                if issue == AuthIssue::ScopeNotApproved && attempt + 1 < scope_sets.len() {
+                    continue;
                 }
-                // права на управление не дали: пробуем только чтение
+                return Err(AuthErr::Failure(issue));
             }
             Err(RpcErr::Timeout) => {
-                crate::log("Discord RPC: окно подтверждения в Discord не дождалось ответа");
-                return Err(AuthErr::Denied);
+                crate::log("Discord RPC: окно подтверждения не дождалось ответа");
+                return Err(AuthErr::Failure(AuthIssue::TimedOut));
             }
             Err(_) => return Err(AuthErr::Io),
         }
     }
-    Err(AuthErr::Denied)
+    Err(AuthErr::Failure(AuthIssue::ScopeNotApproved))
 }
 
 struct Token {
@@ -765,9 +864,44 @@ fn token_path() -> String {
     format!("{dir}\\discord_token.txt")
 }
 
+/// Read encrypted tokens or migrate a legacy plaintext file atomically.
+/// Fail closed if DPAPI or migration fails; do not remove the previous file.
+fn read_token_file_at(path: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    if raw.trim().is_empty() { return None; }
+    if dpapi::is_protected(&raw) {
+        return dpapi::unprotect(&raw);
+    }
+    if !write_token_file_at(path, &raw) {
+        return None;
+    }
+    Some(raw)
+}
+
+fn read_token_file() -> Option<String> {
+    read_token_file_at(std::path::Path::new(&token_path()))
+}
+
+fn write_token_file_at(path: &std::path::Path, body: &str) -> bool {
+    let Some(sealed) = dpapi::protect(body) else { return false; };
+    crate::atomic_file::replace(path, format!("{sealed}\n").as_bytes()).is_ok()
+}
+
+fn write_token_file(body: &str) -> bool {
+    let written = write_token_file_at(std::path::Path::new(&token_path()), body);
+    if !written { crate::log("Discord RPC: токен не сохранён (DPAPI/запись)"); }
+    written
+}
+
+/// При запуске: открытые секреты из старых версий сразу шифруем, даже если Discord не запущен.
+fn migrate_plaintext() {
+    let _ = read_token_file();
+    let _ = secret();
+}
+
 impl Token {
     fn load(id: &str) -> Option<Token> {
-        let text = std::fs::read_to_string(token_path()).ok()?;
+        let text = read_token_file()?;
         let get = |k: &str| text.lines().find_map(|l| l.split_once('=').filter(|(kk, _)| kk.trim() == k).map(|(_, v)| v.trim().to_string()));
         if get("client").as_deref() != Some(id) {
             return None;
@@ -777,11 +911,7 @@ impl Token {
 
     fn save(&self, id: &str) {
         let body = format!("client={id}\naccess={}\nrefresh={}\nexpires={}\n", self.access, self.refresh, self.expires);
-        let path = token_path();
-        let tmp = format!("{path}.tmp");
-        if std::fs::write(&tmp, body).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+        write_token_file(&body);
     }
 
     fn from_response(v: &json::Val) -> Option<Token> {
@@ -797,12 +927,98 @@ fn unix_secs() -> u64 {
 }
 
 fn secret() -> Option<String> {
-    crate::setting(SECRET_KEY).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    let raw = crate::setting(SECRET_KEY).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())?;
+    if dpapi::is_protected(&raw) {
+        let plain = dpapi::unprotect(&raw).filter(|v| !v.trim().is_empty());
+        if plain.is_none() {
+            crate::log("Discord RPC: secret не расшифровался, задайте его заново");
+        }
+        return plain.map(|v| v.trim().to_string());
+    }
+    let sealed = dpapi::protect(&raw)?;
+    let saved = crate::update_setting(SECRET_KEY, &sealed, |text| crate::setting_in(text, SECRET_KEY) == Some(raw.as_str()));
+    if !matches!(saved, Ok(true)) {
+        // Setting changed or could not be saved: never use the plaintext snapshot.
+        return None;
+    }
+    crate::log("Discord RPC: прежний secret зашифрован DPAPI");
+    Some(raw)
 }
 
-fn exchange_code(id: &str, code: &str, verifier: &str) -> Option<Token> {
-    let redirect = crate::setting(REDIRECT_KEY).filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "http://localhost".into());
-    let mut form = vec![("grant_type", "authorization_code".to_string()), ("code", code.to_string()), ("redirect_uri", redirect), ("client_id", id.to_string()), ("code_verifier", verifier.to_string())];
+fn redact(mut text: String, secrets: &[&str]) -> String {
+    for s in secrets.iter().map(|s| s.trim()).filter(|s| s.len() >= 4) {
+        text = text.replace(s, "***");
+    }
+    text
+}
+
+/// Секреты Discord на диске: DPAPI текущего пользователя Windows (CryptProtectData без окон),
+/// в тексте «dpapi1:<hex>». Расшифровать может только эта учётная запись на этом ПК.
+pub(crate) mod dpapi {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
+
+    pub const PREFIX: &str = "dpapi1:";
+    /// Своя дополнительная энтропия: блок AquaShell не подходит для чужих вызовов DPAPI «как есть».
+    const ENTROPY: &[u8] = b"AquaShell.discord.v1";
+
+    pub fn is_protected(text: &str) -> bool {
+        text.trim_start().starts_with(PREFIX)
+    }
+
+    fn blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
+        CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 }
+    }
+
+    /// Забрать результат DPAPI, затереть его и освободить (LocalFree).
+    unsafe fn take(out: CRYPT_INTEGER_BLOB) -> Vec<u8> {
+        if out.pbData.is_null() {
+            return Vec::new();
+        }
+        let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        std::ptr::write_bytes(out.pbData, 0, out.cbData as usize);
+        let _ = LocalFree(Some(HLOCAL(out.pbData.cast())));
+        bytes
+    }
+
+    pub fn protect(plain: &str) -> Option<String> {
+        let input = blob(plain.as_bytes());
+        let entropy = blob(ENTROPY);
+        let mut out = CRYPT_INTEGER_BLOB::default();
+        unsafe {
+            CryptProtectData(&input, PCWSTR::null(), Some(&entropy as *const _), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out).ok()?;
+            let sealed = take(out);
+            Some(format!("{PREFIX}{}", sealed.iter().map(|b| format!("{b:02x}")).collect::<String>()))
+        }
+    }
+
+    pub fn unprotect(text: &str) -> Option<String> {
+        let hex = text.trim().strip_prefix(PREFIX)?;
+        if hex.len() % 2 != 0 || !hex.is_ascii() {
+            return None;
+        }
+        let data = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok()).collect::<Option<Vec<u8>>>()?;
+        let input = blob(&data);
+        let entropy = blob(ENTROPY);
+        let mut out = CRYPT_INTEGER_BLOB::default();
+        unsafe {
+            CryptUnprotectData(&input, None, Some(&entropy as *const _), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out).ok()?;
+            let mut plain = take(out);
+            let text = String::from_utf8(plain.clone()).ok();
+            plain.fill(0);
+            text
+        }
+    }
+}
+
+fn exchange_form(id: &str, code: &str, verifier: &str, redirect: &str) -> Vec<(&'static str, String)> {
+    vec![("grant_type", "authorization_code".to_string()), ("code", code.to_string()), ("redirect_uri", redirect.to_string()),
+        ("client_id", id.to_string()), ("code_verifier", verifier.to_string())]
+}
+
+fn exchange_code(id: &str, code: &str, verifier: &str, redirect: &str) -> Result<Token, AuthIssue> {
+    let mut form = exchange_form(id, code, verifier, redirect);
     if let Some(s) = secret() {
         form.push(("client_secret", s));
     }
@@ -814,25 +1030,26 @@ fn refresh_token(id: &str, refresh: &str) -> Option<Token> {
     if let Some(s) = secret() {
         form.push(("client_secret", s));
     }
-    token_request(&form, "обновление токена")
+    token_request(&form, "обновление токена").ok()
 }
 
-fn token_request(form: &[(&str, String)], what: &str) -> Option<Token> {
+fn token_request(form: &[(&str, String)], what: &str) -> Result<Token, AuthIssue> {
     let body = form.iter().map(|(k, v)| format!("{k}={}", form_enc(v))).collect::<Vec<_>>().join("&");
-    let (status, text) = match http::post_form("discord.com", "/api/oauth2/token", &body) {
-        Some(r) => r,
-        None => {
-            crate::log(&format!("Discord RPC: {what}: discord.com недоступен (если он заблокирован, задайте discord_http_proxy в settings.txt)"));
-            return None;
-        }
-    };
+    let (status, text) = http::post_form("discord.com", "/api/oauth2/token", &body)
+        .ok_or_else(|| {
+            crate::log(&format!("Discord RPC: {what}: discord.com недоступен"));
+            AuthIssue::Network
+        })?;
     let v = json::parse(&text).unwrap_or(json::Val::Null);
     if status != 200 {
-        // в лог только код ошибки, без тела ответа
-        crate::log(&format!("Discord RPC: {what}: HTTP {status}, {} {}", v.get("error").str().unwrap_or(""), v.get("error_description").str().unwrap_or("")));
-        return None;
+        let reason = format!("{} {}", v.get("error").str().unwrap_or(""), v.get("error_description").str().unwrap_or(""));
+        let issue = classify_oauth_error(&reason);
+        let issue = if issue == AuthIssue::Other { AuthIssue::TokenExchange } else { issue };
+        // Log only a fixed classification, never server-supplied strings or secrets.
+        crate::log(&format!("Discord RPC: {what}: HTTP {status}, {}", issue.label()));
+        return Err(issue);
     }
-    Token::from_response(&v)
+    Token::from_response(&v).ok_or(AuthIssue::TokenExchange)
 }
 
 fn form_enc(s: &str) -> String {
@@ -1294,6 +1511,53 @@ mod tests {
         assert_eq!(v.get("data").get("mute").bool(), Some(true));
         assert_eq!(v.get("data").get("s").str(), Some("a\"bд"));
         assert_eq!(json::esc("a\"\\\n"), "\"a\\\"\\\\\\n\"");
+    }
+
+    #[test]
+    fn qa27_discord_redirect_and_pkce_are_shared() {
+        let redirect = validated_redirect(Some(" http://localhost:4567/callback ")).unwrap();
+        assert_eq!(redirect, "http://localhost:4567/callback");
+        assert_eq!(validated_redirect(None).unwrap(), "http://localhost");
+        assert_eq!(validated_redirect(Some("https://example.test/return")).unwrap(), "https://example.test/return");
+        for bad in ["http://example.test", "https://", "https://user@localhost", "http://localhost:0", "http://localhost:99999", "http://localhost.evil.test", "https://example.test/#bad", "https://example.test/hi there"] {
+            assert_eq!(validated_redirect(Some(bad)), Err(AuthIssue::InvalidRedirectSetting), "{bad}");
+        }
+        let args = json::parse(&authorization_args("123", &["rpc", "rpc.voice.read"], "test-challenge", &redirect)).unwrap();
+        let form = exchange_form("123", "test-code", "test-verifier", &redirect);
+        assert_eq!(args.get("redirect_uri").str(), Some(redirect.as_str()));
+        assert_eq!(form.iter().find(|(k, _)| *k == "redirect_uri").map(|(_, v)| v.as_str()), Some(redirect.as_str()));
+        assert_eq!(args.get("code_challenge_method").str(), Some("S256"));
+        assert_eq!(form.iter().find(|(k, _)| *k == "code_verifier").map(|(_, v)| v.as_str()), Some("test-verifier"));
+    }
+
+    #[test]
+    fn qa27_discord_auth_failures_are_distinct() {
+        assert_eq!(classify_oauth_error("OAuth2 invalid_request Missing redirect_uri"), AuthIssue::MissingRedirect);
+        assert_eq!(classify_oauth_error("Invalid OAuth2 redirect_uri"), AuthIssue::UnregisteredRedirect);
+        assert_eq!(classify_oauth_error("invalid_scope rpc.voice.read"), AuthIssue::ScopeNotApproved);
+        assert_eq!(classify_oauth_error("User denied requested scopes"), AuthIssue::Cancelled);
+        assert_eq!(classify_oauth_error("invalid_client"), AuthIssue::InvalidClient);
+        assert_eq!(classify_oauth_error("unexpected"), AuthIssue::Other);
+    }
+
+    #[test]
+    fn qa27_discord_dpapi_synthetic_migration() {
+        // A temporary synthetic fixture, never the application's real token path.
+        let path = std::env::temp_dir().join(format!("aquashell-qa27-oauth-{}-{}.txt", std::process::id(), NONCE.fetch_add(1, Ordering::Relaxed)));
+        let fixture = "client=123\naccess=synthetic-fixture-only\n";
+        let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(&path).unwrap();
+        use std::io::Write;
+        file.write_all(fixture.as_bytes()).unwrap();
+        drop(file);
+        let migrated = read_token_file_at(&path);
+        let sealed = std::fs::read_to_string(&path).unwrap();
+        let reloaded = read_token_file_at(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(migrated.as_deref(), Some(fixture));
+        assert!(dpapi::is_protected(&sealed));
+        assert!(!sealed.contains("synthetic-fixture-only"));
+        assert_eq!(reloaded.as_deref(), Some(fixture));
+        assert!(dpapi::unprotect("dpapi1:zz").is_none());
     }
 
     #[test]

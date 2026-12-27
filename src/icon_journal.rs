@@ -235,12 +235,48 @@ fn below_without_reparse(p:&Path,root:&Path)->bool{
     }
     true
 }
+/// Only immediate children of the user's real desktop. Never chase directory
+/// links, public Desktop, or arbitrary deeper trees. Missing paths are accepted
+/// for harmless restoration of records whose folders were later deleted.
+fn desktop_child_path(root:&Path, dir:&Path)->bool{
+    root.is_absolute() && dir.parent()==Some(root) &&
+        dir.file_name().is_some() && dir.strip_prefix(root).ok().is_some_and(|p|{
+            p.components().count()==1 && p.components().all(|c|matches!(c,std::path::Component::Normal(_)))
+        })
+}
+fn desktop_root_attrs_valid(root:&Path,attrs:Option<u32>)->bool{
+    root.is_absolute() && !root.to_string_lossy().starts_with(r"\\") &&
+        attrs.is_some_and(|a|a&ATTR_DIRECTORY!=0 && a&ATTR_REPARSE==0)
+}
+fn desktop_root_available(root:&Path)->bool{
+    desktop_root_attrs_valid(root,at_path(root).ok().flatten().map(|m|m.file_attributes()))
+}
+fn allowed_desktop_dir(dir:&Path)->bool{
+    known_folder("desktop").is_some_and(|root|{
+        desktop_root_available(&root) && desktop_child_path(&root,dir)
+            && match at_path(dir){Ok(None)=>true,Ok(Some(m))=>m.is_dir(),Err(_)=>false}
+
+    })
+}
+/// Do not theme arbitrary folders that already have customized icon metadata;
+/// unsupported encoding is also a reason to leave the directory untouched.
+fn desktop_folder_ini(old:&Value,resource:&str)->Option<Vec<u8>>{
+    let (enc,text)=match old{
+        None=>(IniEnc::Utf16Le,String::new()),
+        Some(v)=>decode_ini(&v.bytes)?,
+    };
+    if text.lines().any(is_icon_key){return None}
+    let (next,_)=ini_apply(&text,resource);
+    encode_ini(enc,&next)
+}
 fn allowed(scope:Scope,t:&Target)->bool{
     if let Target::File(p)|Target::Attr(p)=t{if p.to_str().is_none(){return false}}
     match t {
         Target::Reg(k,n)=>reg_targets(scope).iter().any(|v|match v {Target::Reg(w,m)=>w.eq_ignore_ascii_case(k)&&m.eq_ignore_ascii_case(n),_=>false}),
-        Target::File(p) if scope==Scope::User=>folder_roots().iter().any(|root|root.join("desktop.ini")==*p && at_path(p).is_ok()),
-        Target::Attr(p) if scope==Scope::User=>folder_roots().contains(p) && at_path(p).is_ok(),
+        Target::File(p) if scope==Scope::User=>at_path(p).is_ok() &&
+            (folder_roots().iter().any(|root|root.join("desktop.ini")==*p) ||
+                p.file_name().is_some_and(|n|n=="desktop.ini") && p.parent().is_some_and(allowed_desktop_dir)),
+        Target::Attr(p) if scope==Scope::User=>at_path(p).is_ok() && (folder_roots().contains(p) || allowed_desktop_dir(p)),
         Target::File(p) if scope==Scope::Shortcuts=>p.extension().and_then(|x|x.to_str()).is_some_and(|x|x.eq_ignore_ascii_case("lnk")) && shortcuts_roots().iter().any(|root|below_without_reparse(p,root)),
         _=>false,
     }
@@ -606,6 +642,32 @@ fn apply_pack(scope:Scope,pack:&Pack,data:&Path,packs:&[Pack])->Result<(),String
                     plan_add(&j,&mut out,Target::Attr(dir),Some(Snap{kind:folder.kind|ATTR_READONLY,bytes:vec![]}))?;
                 }
             }
+            // Explorer's desktop view may ignore Shell Icons registry defaults.
+            // Set the ORIGINAL pack's generic folder image on ordinary, visible,
+            // direct user-created directories, with the same durable journal as
+            // the standard known folders. Do not recurse or override distinct
+            // user icons, and do not touch junctions.
+            if let (Some(root),Some(icon))=(known_folder("desktop"),pack.system.get("folder")){
+                let resource=safe_icon_ref(icon).ok_or("invalid desktop folder icon")?;
+                if desktop_root_available(&root){
+                    if let Ok(children)=std::fs::read_dir(&root){
+                        for child in children.flatten(){
+                            let dir=child.path();
+                            if !allowed_desktop_dir(&dir) || folder_roots().contains(&dir){continue}
+                            let Ok(Some(folder))=attrs_value(&dir)else{continue};
+                            if folder.kind&(ATTR_HIDDEN|ATTR_SYSTEM)!=0{continue}
+                            let file=dir.join("desktop.ini");
+                            let Ok(old)=file_value(&file)else{continue};
+                            let Some(bytes)=desktop_folder_ini(&old,&resource)else{continue};
+                            let attrs=old.as_ref().map(|s|s.kind).unwrap_or(ATTR_ARCHIVE)|ATTR_HIDDEN|ATTR_SYSTEM;
+                            plan_add(&j,&mut out,Target::File(file),Some(Snap{kind:attrs,bytes}))?;
+                            if folder.kind&(ATTR_READONLY|ATTR_SYSTEM)==0{
+                                plan_add(&j,&mut out,Target::Attr(dir),Some(Snap{kind:folder.kind|ATTR_READONLY,bytes:vec![]}))?;
+                            }
+                        }
+                    }
+                }
+            }
         }
         Scope::Shortcuts=>return Err("wrong icon scope".into())
     }
@@ -779,6 +841,37 @@ pub(super) fn machine_needed(data:&Path)->bool{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn qa27_desktop_folder_theme_preserves_custom_icons(){
+        let resource=r"C:\pack\folder.ico,0";
+        let txt="[.ShellClassInfo]\r\nLocalizedResourceName=Projects\r\n";
+        let old=Some(Snap{kind:ATTR_ARCHIVE,bytes:encode_ini(IniEnc::Utf16Le,txt).unwrap()});
+        let (_,next)=decode_ini(&desktop_folder_ini(&old,resource).unwrap()).unwrap();
+        assert!(next.contains("LocalizedResourceName=Projects"));
+        assert!(next.contains(&format!("IconResource={resource}")));
+        for custom in ["IconResource=C:\\custom.ico,0","IconFile=custom.ico","iconIndex=7"]{
+            let original=Some(Snap{kind:ATTR_ARCHIVE,bytes:encode_ini(IniEnc::Utf16Le,&format!("[.ShellClassInfo]\r\n{custom}\r\n")).unwrap()});
+            assert!(desktop_folder_ini(&original,resource).is_none());
+        }
+        let no_ini=desktop_folder_ini(&None,resource).unwrap();
+        assert!(decode_ini(&no_ini).unwrap().1.contains(resource));
+    }
+    #[test]fn qa27_desktop_root_rejects_junction_or_missing(){
+        let local=Path::new(r"C:\Users\example\Desktop");
+        assert!(desktop_root_attrs_valid(local,Some(ATTR_DIRECTORY)));
+        assert!(!desktop_root_attrs_valid(local,None));
+        assert!(!desktop_root_attrs_valid(local,Some(ATTR_DIRECTORY|ATTR_REPARSE)));
+        assert!(!desktop_root_attrs_valid(local,Some(ATTR_ARCHIVE)));
+        assert!(!desktop_root_attrs_valid(Path::new(r"\\server\share\Desktop"),Some(ATTR_DIRECTORY)));
+        assert!(!desktop_root_attrs_valid(Path::new("Desktop"),Some(ATTR_DIRECTORY)));
+    }
+    #[test]fn qa27_desktop_folder_targets_are_only_direct_children(){
+        let root=Path::new(r"C:\Users\example\Desktop");
+        assert!(desktop_child_path(root,&root.join("Projects")));
+        assert!(!desktop_child_path(root,root));
+        assert!(!desktop_child_path(root,&root.join("Projects").join("Private")));
+        assert!(!desktop_child_path(root,&root.join("..").join("Documents")));
+        assert!(!desktop_child_path(root,Path::new(r"C:\Users\Public\Desktop\Projects")));
+    }
     #[test]fn journal_roundtrip_exact_types_and_binary(){
         let a=Entry{target:Target::Reg(SHELL_ICONS.into(),"3".into()),before:Some(Snap{kind:3,bytes:vec![0,1,2,255]}),after:str_snap(r"C:\a|b.ico,0",REG_SZ.0),key_new:false,unknown:false};
         let b=Entry{target:Target::Reg(drive_tracked('C')[2].clone(),"".into()),before:None,after:str_snap("новая",REG_SZ.0),key_new:true,unknown:false};

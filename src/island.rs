@@ -67,6 +67,7 @@ const WM_MOUSELEAVE_: u32 = 0x02A3;
 /// события окон (склеенные), просьба перечитать настройки
 const WM_APP_WINEV: u32 = 0x8000 + 41;
 const WM_APP_RELOAD: u32 = 0x8000 + 42;
+pub const WM_APP_OPEN_SETTINGS: u32 = 0x8000 + 92;
 
 // таймеры окна чёлки
 const T_TRANSIENT: usize = 3;
@@ -444,6 +445,7 @@ const LOST_VOLUME: u8 = 2;
 const LOST_WINEV: u8 = 4;
 const LOST_RELOAD: u8 = 8;
 const LOST_CALL: u8 = 16;
+const LOST_SETTINGS: u8 = 32;
 
 fn defer(a: Act) {
     DEFER.with(|d| d.borrow_mut().push(a));
@@ -2508,6 +2510,10 @@ impl Island {
                 }
                 Some(LRESULT(0))
             }
+            WM_APP_OPEN_SETTINGS => {
+                if !self.quitting {defer(Act::OpenSettings(self.hinst));}
+                Some(LRESULT(0))
+            }
             WM_APP_RELOAD => {
                 self.reload();
                 Some(LRESULT(0))
@@ -3089,6 +3095,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_APP_WINEV => LOST_WINEV,
             WM_APP_RELOAD => LOST_RELOAD,
             WM_APP_CALL => LOST_CALL,
+            WM_APP_OPEN_SETTINGS => LOST_SETTINGS,
             _ => 0,
         };
         if bit != 0 {
@@ -3277,7 +3284,7 @@ pub fn frame() {
     run_deferred();
     let lost = LOST.with(|l| l.replace(0));
     with_isl(|i| {
-        for (bit, msg) in [(LOST_MEDIA, WM_APP_MEDIA), (LOST_VOLUME, WM_APP_VOLUME), (LOST_WINEV, WM_APP_WINEV), (LOST_RELOAD, WM_APP_RELOAD), (LOST_CALL, WM_APP_CALL)] {
+        for (bit, msg) in [(LOST_MEDIA, WM_APP_MEDIA), (LOST_VOLUME, WM_APP_VOLUME), (LOST_WINEV, WM_APP_WINEV), (LOST_RELOAD, WM_APP_RELOAD), (LOST_CALL, WM_APP_CALL), (LOST_SETTINGS, WM_APP_OPEN_SETTINGS)] {
             if lost & bit != 0 {
                 i.on_hub(msg, WPARAM(0), LPARAM(0));
             }
@@ -3346,7 +3353,7 @@ fn set_autostart(on: bool) {
     let ok = if on {
         match std::env::current_exe() {
             Ok(exe) => {
-                let val = format!("\"{}\"", exe.display());
+                let val = format!("\"{}\" --startup", exe.display());
                 reg(&["add", RUN_KEY, "/v", "AquaShell", "/t", "REG_SZ", "/d", &val, "/f"])
             }
             Err(_) => false,

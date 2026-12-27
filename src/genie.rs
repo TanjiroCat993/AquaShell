@@ -1483,12 +1483,46 @@ enum Deferred {
     Minimize { hwnd: isize, capture_after: bool },
 }
 
+// Keep the animation below the visible dock windows, not just at an arbitrary
+// position in the TOPMOST band. The dock may independently raise itself while
+// a minimize animation is running. Anchoring below it makes the icon the
+// consistent foreground, including for a dock on another monitor.
+fn is_dock_anchor(visible: bool, topmost: bool, own_process: bool, class: &str) -> bool {
+    visible && topmost && own_process && class == "AquaShellDock"
+}
+
+fn genie_z_anchor() -> HWND {
+    unsafe {
+        let own = GetCurrentProcessId();
+        let mut next = GetTopWindow(None).ok();
+        let mut anchor = HWND_TOPMOST;
+        for _ in 0..2048 {
+            let Some(h) = next.filter(|h| !h.0.is_null()) else { break };
+            next = GetWindow(h, GW_HWNDNEXT).ok();
+            let topmost = GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+            if !topmost {
+                break;
+            }
+            if pid_of(h.0 as isize) != own || !IsWindowVisible(h).as_bool() {
+                continue;
+            }
+            let mut class = [0u16; 64];
+            let n = GetClassNameW(h, &mut class).max(0) as usize;
+            if is_dock_anchor(true, topmost, true, &String::from_utf16_lossy(&class[..n])) {
+                // The last matching dock is the lowest one in z-order.
+                anchor = h;
+            }
+        }
+        anchor
+    }
+}
+
 fn apply(overlay: HWND, acts: Vec<Deferred>) {
     for a in acts {
         unsafe {
             match a {
                 Deferred::Show((x, y, w, h)) => {
-                    if let Err(e) = SetWindowPos(overlay, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW) {
+                    if let Err(e) = SetWindowPos(overlay, Some(genie_z_anchor()), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER) {
                         crate::log(&format!("джинн: приёмник кадра не показан: {e}"));
                     }
                 }
@@ -2232,6 +2266,72 @@ mod tests {
         // SPI не прочитался: ничего не пишем
         assert_eq!(prev_to_save(None, None), None);
         assert_eq!(prev_to_save(None, Some(1)), None);
+    }
+
+    #[test]
+    fn qa27_dock_z_anchor_only_matches_own_visible_topmost_docks() {
+        assert!(is_dock_anchor(true, true, true, "AquaShellDock"));
+        assert!(!is_dock_anchor(false, true, true, "AquaShellDock"));
+        assert!(!is_dock_anchor(true, false, true, "AquaShellDock"));
+        assert!(!is_dock_anchor(true, true, false, "AquaShellDock"));
+        assert!(!is_dock_anchor(true, true, true, "AquaShellGenie"));
+    }
+
+    #[test]
+    #[ignore = "requires an externally prepared private AquaShellQA desktop"]
+    fn qa27_private_genie_zorder() {
+        crate::settings::tests::require_private_settings_desktop();
+        unsafe extern "system" fn qa_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        struct QaWindows(Vec<HWND>);
+        impl Drop for QaWindows {
+            fn drop(&mut self) {
+                for hwnd in self.0.drain(..).rev() {
+                    unsafe { let _ = DestroyWindow(hwnd); }
+                }
+            }
+        }
+        unsafe {
+            let hinst: HINSTANCE = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)
+                .expect("QA module").into();
+            let dock_class = w!("AquaShellDock");
+            let overlay_class = w!("AquaShellQAGenieZOrder");
+            for class in [dock_class, overlay_class] {
+                let wc = WNDCLASSW { lpfnWndProc: Some(qa_proc), hInstance: hinst,
+                    lpszClassName: class, ..Default::default() };
+                assert_ne!(RegisterClassW(&wc), 0, "register fresh test-only class");
+            }
+            let mut windows = QaWindows(Vec::new());
+            let mut make = |class: windows::core::PCWSTR, x: i32| {
+                let h = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    class, w!(""), WS_POPUP, x, 20, 100, 100,
+                    None, None, Some(hinst), None).expect("QA window");
+                windows.0.push(h);
+                SetWindowPos(h, Some(HWND_TOPMOST), x, 20, 100, 100,
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE).expect("show QA window");
+                assert!(IsWindowVisible(h).as_bool());
+                h
+            };
+            let dock_a = make(dock_class, 10);
+            let dock_b = make(dock_class, 40);
+            let overlay = make(overlay_class, 20);
+            // Before the actual animation entry, the independently raised overlay is highest.
+            assert_eq!(genie_z_anchor(), dock_a);
+            apply(overlay, vec![Deferred::Show((20, 20, 100, 100))]);
+            let mut order = Vec::new();
+            let mut next = GetTopWindow(None).ok();
+            for _ in 0..2048 {
+                let Some(hwnd) = next.filter(|h| !h.0.is_null()) else { break };
+                order.push(hwnd);
+                next = GetWindow(hwnd, GW_HWNDNEXT).ok();
+            }
+            let rank = |hwnd| order.iter().position(|h| *h == hwnd).expect("QA window in z-order");
+            assert!(rank(dock_a) < rank(overlay), "first dock must be above Genie");
+            assert!(rank(dock_b) < rank(overlay), "second dock must be above Genie");
+            apply(overlay, vec![Deferred::Hide]);
+            assert!(!IsWindowVisible(overlay).as_bool());
+        }
     }
 
     #[test]

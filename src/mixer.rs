@@ -288,7 +288,7 @@ fn exe_path(pid: u32) -> String {
 
 /// Секция Surround нужна: плагин включён, колонки в микшере не отключены в настройках, движок работает.
 fn sec_wanted() -> bool {
-    crate::plugins::enabled("surround") && crate::plugins::show_mixer() && crate::surround::is_running()
+    crate::plugins::enabled("surround") && crate::plugins::show_mixer() && crate::surround::active_status().is_some()
 }
 
 fn process_parents() -> HashMap<u32, u32> {
@@ -688,6 +688,7 @@ struct St {
     trim: [f32; N_CH],
     trim_hold: [Option<Instant>; N_CH],
     trim_dirty: [bool; N_CH],
+    trim_generation: u64,
     trim_retries: [u8; N_CH],
     trim_wheel: [WheelAcc; N_CH],
     /// живой уровень колонок 0..1 для индикаторов
@@ -780,6 +781,7 @@ impl St {
             trim: [0.0; N_CH],
             trim_hold: [None; N_CH],
             trim_dirty: [false; N_CH],
+            trim_generation: crate::surround::endpoint_generation(),
             trim_retries: [0; N_CH],
             trim_wheel: std::array::from_fn(|_| WheelAcc::new()),
             lvl: [Spring::unit(0.0, 0.20, 0.95); N_CH],
@@ -915,9 +917,39 @@ impl St {
 
     // ---------------- секция Surround ----------------
 
+    fn cancel_trim_pending(&mut self) {
+        self.trim_dirty = [false; N_CH];
+        self.trim_hold = [None; N_CH];
+        self.trim_retries = [0; N_CH];
+        self.trim_generation = crate::surround::endpoint_generation();
+        let mut captured = false;
+        if let Some(h @ Hit::Trim(_)) = self.drag {
+            self.drag = None;
+            self.press[h.idx()].snap(0.0);
+            captured = true;
+        }
+        if let Some(h @ Hit::Trim(_)) = self.pressed {
+            self.pressed = None;
+            self.press[h.idx()].snap(0.0);
+            captured = true;
+        }
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), T_FLUSH);
+            if captured && GetCapture() == self.hwnd { let _ = ReleaseCapture(); }
+        }
+        self.need_frame = true;
+    }
+
+    fn trim_generation_changed(&mut self) -> bool {
+        if crate::surround::generation_current(self.trim_generation) { return false; }
+        self.cancel_trim_pending();
+        true
+    }
+
     /// Перечитать статус Surround: уровни колонок и их громкость (если её сейчас не меняем мы).
     fn read_sur(&mut self) {
-        let st = crate::surround::status();
+        self.trim_generation_changed();
+        let st = crate::surround::active_status();
         if let Some(s) = &st {
             for (i, id) in CH_IDS.iter().enumerate() {
                 let Some(c) = s.channels.iter().find(|c| c.id == *id) else { continue };
@@ -948,6 +980,7 @@ impl St {
     }
 
     fn hide_sur(&mut self, post: &mut Post) {
+        self.cancel_trim_pending();
         self.sec = false;
         self.sur = None;
         self.sync_sur_timer();
@@ -978,7 +1011,7 @@ impl St {
 
     /// Записать громкость колонки i (целые дБ): на ползунке сразу, в speakers.ini после паузы.
     fn set_trim_db(&mut self, i: usize, db: f32) {
-        if i >= N_CH {
+        if i >= N_CH || self.trim_generation_changed() || crate::surround::active_status().is_none() {
             return;
         }
         let db = db.round().clamp(TRIM_MIN, TRIM_MAX);
@@ -997,12 +1030,18 @@ impl St {
 
     /// Дописать накопленные громкости колонок в speakers.ini.
     fn flush_trims(&mut self) {
+        if self.trim_generation_changed() { return; }
         let mut retry = false;
         for i in 0..N_CH {
             if !self.trim_dirty[i] || self.trim_retries[i] > 5 {
                 continue;
             }
-            if crate::surround::set_trim(CH_IDS[i], self.trim[i]) {
+            let write = crate::surround::set_trim_current(CH_IDS[i], self.trim[i], self.trim_generation);
+            if write == crate::surround::TrimWrite::Stale {
+                self.cancel_trim_pending();
+                return;
+            }
+            if write == crate::surround::TrimWrite::Written {
                 self.trim_dirty[i] = false;
                 self.trim_hold[i] = Some(Instant::now());
             } else {
@@ -1010,6 +1049,8 @@ impl St {
                 if self.trim_retries[i] <= 5 {
                     retry = true;
                 } else {
+                    self.trim_dirty[i] = false;
+                    self.trim_hold[i] = None;
                     crate::log("микшер: громкость колонки Surround не записалась");
                 }
             }
@@ -1026,7 +1067,7 @@ impl St {
     /// Строка состояния под заголовком секции.
     fn sur_status_text(&self) -> String {
         let Some(s) = &self.sur else { return "Нет связи с Surround".to_string() };
-        let fmt = if s.output == "pcm" { "PCM 5.1" } else { "Dolby Digital 5.1" };
+        let fmt = match s.output.as_str() { "pcm" => "PCM", "ac3" => "Dolby Digital 5.1", _ => "Формат неизвестен" };
         match s.state.as_str() {
             "paused" => "Пауза: выбрано другое устройство".to_string(),
             "waiting" => "Ждёт устройство вывода".to_string(),
@@ -1298,7 +1339,7 @@ impl St {
         let f = &res.f;
         self.separator(res, SEC_TOP - 4.0, lw);
         // источник 7.1: «Surround 7.1 → 5.1» (кнопка панели начинается с x = 184)
-        let title = if self.sur.as_ref().is_some_and(|s| s.source_71()) { "Surround 7.1 → 5.1" } else { "Surround 5.1" };
+        let title = "Surround51";
         res.text(title, &f.label, rect(16.0, SEC_TOP, 180.0, SEC_TOP + 20.0), white(0.55));
         // кнопка «Панель Surround»
         let pr = sec_panel_rect();
@@ -1545,6 +1586,7 @@ impl St {
             }
             WM_MX_AUDIO => {
                 self.refresh_master();
+                if self.trim_generation_changed() && self.poll_sur(post) { post.rebuild = true; }
                 Some(LRESULT(0))
             }
             WM_MX_META => {

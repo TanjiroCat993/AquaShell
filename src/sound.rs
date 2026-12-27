@@ -159,6 +159,11 @@ pub fn parse_browser_title(raw: &str) -> Option<(String, String)> {
                 }
             }
             let title = title.trim().trim_end_matches(['-', '—', '|', '–', '·']).trim();
+            if source == "Яндекс Музыка" && crate::media::generic_yandex_title(title, source) {
+                // A browser that does not publish track metadata can only tell us
+                // which player is open. Do not invent a title from its tab caption.
+                return Some((String::new(), source.to_string()));
+            }
             if title.is_empty() {
                 return Some((source.to_string(), String::new()));
             }
@@ -207,7 +212,13 @@ pub fn detect(last_exe: Option<&str>) -> Option<Found> {
         let peak = *audible.get(exe.as_str()).unwrap_or(&0.0);
         let Some(wins) = titles.get(&exe) else { continue };
         if BROWSERS.contains(&exe.as_str()) {
-            if let Some((title, source)) = wins.iter().find_map(|w| parse_browser_title(w)) {
+            // Prefer a concrete track caption over a generic player landing page.
+            let mut parsed = wins.iter().filter_map(|w| parse_browser_title(w));
+            let first = parsed.next();
+            let best = if first.as_ref().is_some_and(|(title, _)| title.is_empty()) {
+                parsed.find(|(title, _)| !title.is_empty()).or(first)
+            } else { first };
+            if let Some((title, source)) = best {
                 return Some(Found { title, source, exe, audible: peak > 0.0005 });
             }
         } else if let Some((_, player)) = PLAYERS.iter().find(|(e, _)| *e == exe) {
@@ -299,6 +310,12 @@ pub fn volume_tick_request() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qa27_yandex_browser_generic_fallback() {
+        assert_eq!(parse_browser_title("Поиск музыки, подкастов, аудио — Яндекс Музыка — Яндекс Браузер"), Some(("".into(), "Яндекс Музыка".into())));
+        assert_eq!(parse_browser_title("Тестовый трек — Яндекс Музыка — Яндекс Браузер"), Some(("Тестовый трек".into(), "Яндекс Музыка".into())));
+    }
 
     #[test]
     fn yandex_youtube() {

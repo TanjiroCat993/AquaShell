@@ -114,9 +114,14 @@ float4 PSMain(VSOutput input) : SV_Target0
     float2 p = px - PanelCenter;
     float lq = saturate(Liquid);
     float op = saturate(Opacity);
-    // Only the dock's Liquid Glass transition gets the polish. All established
-    // popup styles (and the fully matte/reduced-transparency path) stay intact.
+    // The dock transition gets its existing polish; the shared popup layer
+    // receives separate optical treatment.
     float polish = lq * (1.0 - saturate(PopupBackdrop)) * (1.0 - saturate(Matte));
+    // Popup glass gets its own optical treatment. Do not copy sharp wallpaper
+    // detail into windows: a soft transmitted field plus a sharper, bent bevel.
+    float popupGlass = lq * saturate(PopupBackdrop) * saturate(1.0 - Matte);
+    bool translucent = PopupBackdrop > 1.5;
+    float optic = max(polish, max(popupGlass * 0.9, translucent ? lq : 0.0));
 
     float sd = PanelSDF(p, h, r);
     float aa = clamp(fwidth(sd), 0.75, 1.5);
@@ -146,18 +151,19 @@ float4 PSMain(VSOutput input) : SV_Target0
     // Reveal more of the backdrop's texture when the glass transitions in.
     // The blurred disk still uses the same 13 texture samples.
     lvl -= 0.62 * polish;
+    lvl += 0.50 * popupGlass; // retain diffuse transmission in content-heavy cards
 
     // ---- линза у краёв: выборка смещается внутрь вдоль нормали ----
-    float band = min((lerp(11.0, 7.0, Popup) + 2.5 * polish) * dpi, minHalf * 0.8);
+    float band = min((lerp(11.0, 7.0, Popup) + 2.5 * optic) * dpi, minHalf * 0.8);
     float edge = 1.0 - smoothstep(0.0, band, depth);
     float2 avail = min(px - SampleBounds.xy, SampleBounds.zw - px);
     float edgeSafe = smoothstep(0.0, 7.0 * dpi, min(avail.x, avail.y));
     // A broad, tapered bevel gives a visible bend to straight wallpaper lines.
-    float bend = (lerp(6.0, 2.8, Popup) * lq + 6.5 * polish) * dpi;
+    float bend = (lerp(6.0, 2.8, Popup) * lq + 6.5 * optic) * dpi;
     float3 tint = float3(28.0, 28.0, 32.0) / 255.0;
     float3 col = tint;
     [branch]
-    if (Matte < 1.0)
+    if (Matte < 1.0 && !translucent)
     {
         float3 sampled = BlurredBackdrop(px - n * (bend * edge * edgeSafe), lvl);
         float sat = lerp(1.10, 0.96, Popup);
@@ -168,6 +174,9 @@ float4 PSMain(VSOutput input) : SV_Target0
         // making it too pale behind the app icons.
         float clarity = lerp(0.075, 0.035, smoothstep(0.30, 0.85, Luma(sampled))) * polish;
         sampled = lerp(sampled, tint, lerp(dockTint - clarity, panelTint, Popup));
+        // Limit wallpaper saturation on larger content surfaces; the edge bends
+        // a real sampled backdrop where it is available without an extra tap.
+        sampled = lerp(sampled, Luma(sampled).xxx, 0.12 * popupGlass);
         // Кадр с защищённым содержимым может вернуть чёрные пиксели.
         sampled = max(sampled, tint * (0.90 * PopupBackdrop));
         col = lerp(sampled, tint, Matte);
@@ -175,7 +184,7 @@ float4 PSMain(VSOutput input) : SV_Target0
 
     // лёгкий объём: верх панели чуть светлее (свет сверху)
     float yN = clamp(p.y / h.y, -1.0, 1.0);
-    col += lerp(0.028, 0.012, Popup) * saturate(-yN);
+    col += (lerp(0.028, 0.012, Popup) + 0.018 * optic) * saturate(-yN);
 
     // ---- внутренняя тень у краёв (стекло толстое у кромки) ----
     float inner = 1.0 - smoothstep(0.0, 4.0 * dpi, depth);
@@ -184,7 +193,7 @@ float4 PSMain(VSOutput input) : SV_Target0
     // ---- матовая кромка 1px: сверху ярче, снизу слабее ----
     float rim1 = 1.0 - smoothstep(0.0, 1.0 * dpi + 0.35, depth);
     float topness = saturate(-n.y * 0.5 + 0.5);         // 1 сверху, 0 снизу
-    float rimA = lerp(0.04, 0.14, topness) + polish * lerp(0.025, 0.055, topness);
+    float rimA = lerp(0.04, 0.14, topness) + optic * lerp(0.025, 0.055, topness);
     col = lerp(col, float3(1.0, 1.0, 1.0), rimA * rim1);
 
     // ---- блики жидкого стекла: дуга сверху-слева, слабее снизу-справа ----
@@ -197,16 +206,16 @@ float4 PSMain(VSOutput input) : SV_Target0
         float br = saturate(0.55 + 0.40 * (q.x + q.y));
         float facing = saturate(dot(n, L));
         float back = saturate(dot(n, -L));
-        float thin = 1.0 - smoothstep(0.2 * dpi, (1.35 + 0.6 * polish) * dpi, depth);
+        float thin = 1.0 - smoothstep(0.2 * dpi, (1.35 + 0.6 * optic) * dpi, depth);
         float specTL = pow(facing, 3.0) * lerp(0.30, 1.0, tl);
         float specBR = pow(back, 3.0) * lerp(0.25, 1.0, br);
-        float spec = thin * ((0.33 + 0.20 * polish) * specTL + (0.11 + 0.10 * polish) * specBR) * lerp(1.0, 0.6, Popup);
+        float spec = thin * ((0.33 + 0.20 * optic) * specTL + (0.11 + 0.10 * optic) * specBR) * lerp(1.0, 0.6, Popup);
         col = lerp(col, float3(1.0, 1.0, 1.0), saturate(spec * lq));
         // The narrow inner reflection suggests a thick polished glass bevel.
         // Unlike bloom, it never spreads into the content or outside the panel.
         float bevel = smoothstep(0.75 * dpi, 1.6 * dpi, depth) *
                       (1.0 - smoothstep(1.6 * dpi, 3.8 * dpi, depth));
-        float reflection = bevel * polish * (0.09 * specTL + 0.06 * specBR);
+        float reflection = bevel * optic * (0.09 * specTL + 0.06 * specBR);
         col = lerp(col, float3(1.0, 1.0, 1.0), reflection);
 
         // мягкое пятно света вокруг курсора
@@ -222,6 +231,9 @@ float4 PSMain(VSOutput input) : SV_Target0
     col = saturate(col);
 
     // premultiplied: панель поверх своей тени
-    float a = cov + (1.0 - cov) * shadowA;
-    return float4(col * cov, a) * op;
+    // No reliable capture: use actual composition alpha rather than a wallpaper
+    // screenshot. It is an honest translucent fallback, not simulated refraction.
+    float bodyAlpha = translucent ? lerp(lerp(0.95, 0.76, lq), 0.98, edge) : 1.0;
+    float a = cov * bodyAlpha + (1.0 - cov) * shadowA;
+    return float4(col * cov * bodyAlpha, a) * op;
 }

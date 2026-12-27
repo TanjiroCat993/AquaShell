@@ -225,15 +225,15 @@ impl Media {
                         }
                         {
                             ns.title = title;
-                            ns.artist = props.Artist().map(|h| h.to_string_lossy()).unwrap_or_default();
+                            ns.artist = if ns.title.is_empty() { "Яндекс Музыка".into() } else { props.Artist().map(|h| h.to_string_lossy()).unwrap_or_default() };
                             let key = format!("{}\u{1}{}\u{1}{}", ns.app, ns.title, ns.artist);
                             if !same || key != last_cover_key {
                                 last_cover_key = key;
                                 cover_gen += 1;
-                                ns.cover = props
+                                ns.cover = if ns.title.is_empty() { None } else { props
                                     .Thumbnail()
                                     .ok()
-                                    .and_then(|r| read_cover(&r, cover_gen).ok());
+                                    .and_then(|r| read_cover(&r, cover_gen).ok()) };
                             } else {
                                 ns.cover = st.lock().unwrap().cover.clone();
                             }
@@ -383,7 +383,20 @@ fn log_sessions(list: &[Session]) {
     }
 }
 
-/// Сначала играющие сессии, при равенстве сохраняем показанную. Пустая карточка не перекрывает музыку.
+/// A generic Yandex Music landing-page caption is not track metadata. Keep it
+/// recognizable and distinct from a real title, even when the browser is playing.
+pub(crate) fn generic_yandex_title(title: &str, source: &str) -> bool {
+    let title = title.trim().to_lowercase();
+    let source = source.to_lowercase();
+    let known = title.contains("яндекс музыка") || title.contains("yandex music")
+        || source.contains("яндекс музыка") || source.contains("yandex music") || source.contains("yandexmusic") || source.contains("yandex.music");
+    let plain = title.trim_matches(|c: char| c.is_whitespace() || ".!—-|".contains(c));
+    let search_caption = plain.starts_with("поиск музыки") && (plain.contains("подкаст") || plain.contains("аудио"));
+    (known && (search_caption || matches!(plain, "" | "яндекс музыка" | "yandex music"))) || search_caption
+}
+
+/// Real playing metadata wins over a generic playing caption. Among valid
+/// tracks keep the same session if possible, then the Windows current session.
 fn pick_session(mgr: &GlobalSystemMediaTransportControlsSessionManager, previous: Option<&Session>)
     -> Option<(Session, GlobalSystemMediaTransportControlsSessionMediaProperties, String, String, bool)>
 {
@@ -403,11 +416,22 @@ fn pick_session(mgr: &GlobalSystemMediaTransportControlsSessionManager, previous
         Some((priority, s, app))
     }).collect();
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    candidates.into_iter().find_map(|((playing, ..), s, app)| {
-        let props = s.TryGetMediaPropertiesAsync().and_then(|op| op.join()).ok()?;
-        let title = props.Title().ok()?.to_string_lossy();
-        (!title.trim().is_empty()).then_some((s, props, app, title, playing))
-    })
+    let mut generic_fallback = None;
+    for ((playing, ..), s, app) in candidates {
+        if generic_fallback.as_ref().is_some_and(|(_, _, _, _, was_playing)| *was_playing && !playing) {
+            break;
+        }
+        let Ok(props) = s.TryGetMediaPropertiesAsync().and_then(|op| op.join()) else { continue };
+        let Ok(title) = props.Title().map(|t| t.to_string_lossy()) else { continue };
+        if generic_yandex_title(&title, &app) {
+            if generic_fallback.is_none() {
+                generic_fallback = Some((s, props, app, String::new(), playing));
+            }
+        } else if !title.trim().is_empty() {
+            return Some((s, props, app, title, playing));
+        }
+    }
+    generic_fallback
 }
 
 fn filetime_age_secs(universal_time_100ns: i64) -> f64 {
@@ -470,6 +494,15 @@ fn _h(s: &str) -> HSTRING {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qa27_yandex_generic_caption_is_not_track() {
+        assert!(generic_yandex_title("Поиск музыки, подкастов, аудио — Яндекс Музыка", "browser.exe"));
+        assert!(generic_yandex_title("Яндекс Музыка", "browser.exe"));
+        assert!(generic_yandex_title("", "Yandex.Music"));
+        assert!(!generic_yandex_title("Синтетический тестовый трек", "Yandex.Music"));
+        assert!(!generic_yandex_title("Трек", "Spotify.exe"));
+    }
 
     #[test]
     fn media_discord_is_not_music() {

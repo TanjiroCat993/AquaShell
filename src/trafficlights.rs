@@ -62,7 +62,7 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetDoubleClickTime, IsWindowEnabled, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetCapture, GetDoubleClickTime, IsWindowEnabled, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -1083,6 +1083,9 @@ unsafe fn hide(t: &mut Target) {
     t.pressed = None;
     t.drag = None;
     t.tracking = false;
+    if GetCapture() == t.overlay {
+        let _ = ReleaseCapture();
+    }
 }
 
 /// Ставит накладку в z-порядке сразу над целью.
@@ -2098,7 +2101,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         }
         WM_LBUTTONUP => {
             let action = with_state(|s| release(s, hwnd, point(lp))).flatten();
-            let _ = ReleaseCapture();
+            if GetCapture() == hwnd { let _ = ReleaseCapture(); }
             if let Some(action) = action {
                 perform(action);
             }
@@ -2108,7 +2111,10 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 perform(action);
             }
         }
-        WM_CAPTURECHANGED => {
+        WM_CANCELMODE | WM_CAPTURECHANGED => {
+            if msg == WM_CANCELMODE && GetCapture() == hwnd {
+                let _ = ReleaseCapture();
+            }
             with_state(|s| {
                 if let Some(index) = s.find_overlay(hwnd) {
                     let t = &mut s.targets[index];
@@ -2434,6 +2440,32 @@ unsafe fn classify(element: &IUIAutomationElement) -> Option<usize> {
 }
 
 /// 0: закрыть, 1: свернуть, 2: развернуть или восстановить.
+/// UIA providers use spelling variants and separators in AutomationId.
+fn caption_automation_id(id: &str) -> Option<usize> {
+    let compact: String = id.chars().filter(|c| !matches!(c, '-' | '_' | ' ')).collect();
+    if compact.contains("minimize") || compact.contains("minimise") {
+        Some(1)
+    } else if compact.contains("maximize") || compact.contains("maximise") || compact.contains("restore") {
+        Some(2)
+    } else if compact == "close" || compact.contains("closebutton") || compact.contains("closewindowbutton") {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn qa27_trafficlights_uia_caption_id_variants() {
+    assert_eq!(caption_automation_id("part_close_button"), Some(0));
+    assert_eq!(caption_automation_id("close-window-button"), Some(0));
+    assert_eq!(caption_automation_id("caption-minimise"), Some(1));
+    assert_eq!(caption_automation_id("maximise_button"), Some(2));
+    assert_eq!(caption_automation_id("restore-down"), Some(2));
+    assert_eq!(caption_automation_id("close-document"), None);
+}
+
+
 fn button_kind(name: &str, id: &str) -> Option<usize> {
     const CLOSE: [&str; 4] = ["close", "закрыть", "close window", "закрыть окно"];
     const MINIMIZE: [&str; 4] = ["minimize", "minimise", "свернуть", "свернуть окно"];
@@ -2447,14 +2479,8 @@ fn button_kind(name: &str, id: &str) -> Option<usize> {
         Some(1)
     } else if ZOOM.contains(&name) {
         Some(2)
-    } else if id.contains("minimize") {
-        Some(1)
-    } else if id.contains("maximize") || id.contains("restore") {
-        Some(2)
-    } else if id == "close" || id.contains("closebutton") || id == "close-button" {
-        Some(0)
     } else {
-        None
+        caption_automation_id(id)
     }
 }
 

@@ -72,7 +72,7 @@ internal static class SelfTest {
             var metadata=WindowsHost.BuildArpData(l,"0.9.2",3210);
             Check((string)metadata["UninstallString"]==Spec.Quote(l.Uninstaller)+" --uninstall"&&(string)metadata["DisplayIcon"]==Spec.Quote(l.FileAt("AquaShell.ico"))+",0","quoted Unicode uninstall/display icon");
             Check((string)metadata["DisplayName"]=="AquaShell"&&(string)metadata["DisplayVersion"]=="0.9.2"&&(int)metadata["EstimatedSize"]==4&&(int)metadata["NoModify"]==1&&(int)metadata["NoRepair"]==1,"Windows ARP entries and size correct");
-            Check(Spec.Eq(Spec.ParseRun(Spec.Quote(l.App)),l.App)&&Spec.ParseRun("not-AquaShell") ==null&&Spec.ParseRun(Spec.Quote(l.App)+" --extra")==null,"startup parsing refuses foreign commands");
+            Check(Spec.Eq(Spec.ParseRun(Spec.Quote(l.App)),l.App)&&Spec.Eq(Spec.ParseRun(Spec.Quote(l.App)+" --startup"),l.App)&&Spec.ParseRun(Spec.Quote(l.App)+" --startup --extra")==null&&Spec.ParseRun("not-AquaShell") ==null&&Spec.ParseRun(Spec.Quote(l.App)+" --extra")==null,"startup parsing refuses foreign commands");
             Check(!results.Any(s=>s.StartsWith("FAIL")),"no registry or live process invoked in fake-host suite");
             results.Add("TOTAL "+passes+" passed");
             File.WriteAllLines(Path.Combine(reportDir,"self-test.txt"),results,Spec.Utf8);

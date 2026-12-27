@@ -14,6 +14,7 @@
 #![allow(dead_code)]
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicU32, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::{w, PCWSTR};
@@ -236,7 +237,7 @@ pub fn parse_status(text: &str) -> Option<Status> {
                 id: string_of(c.get("id")),
                 name: string_of(c.get("name")),
                 level_db: c.get("level_db").num().map(|n| n as f32),
-                trim_db: f32_of(c.get("trim_db")),
+                trim_db: c.get("trim_db").num().map(|n| n as f32).unwrap_or(f32::NAN),
                 delay_ms: f32_of(c.get("delay_ms")),
             })
             .collect(),
@@ -319,7 +320,162 @@ fn mutex_exists() -> bool {
 
 /// Проверяем подпись, мьютекс и свежесть статуса движка.
 pub fn is_running() -> bool {
-    is_installed() && mutex_exists() && status().is_some_and(|status| status.state != "stopped")
+    is_installed() && mutex_exists() && status().is_some_and(|status| status.state != "stopped" && status.signature == info().signature)
+}
+
+/// The IPC identifies the active capture endpoint by its exact friendly name.
+fn capture_matches(capture: &str, endpoint: &str, matches: usize) -> bool {
+    !capture.trim().is_empty() && matches == 1 && capture.trim().eq_ignore_ascii_case(endpoint.trim())
+}
+
+/// Read only the chosen endpoint and its configured mix format. Never initialize
+/// a playback stream, set a default endpoint, or treat a global engine as active
+/// for another device. Cache short-lived results for multiple UI consumers.
+#[derive(Clone, Default)]
+struct EndpointInfo {
+    name: String,
+    matching_names: usize,
+    channels: u16,
+    channel_mask: u32,
+}
+static ENDPOINT_CACHE: Mutex<Option<(Instant, u64, EndpointInfo)>> = Mutex::new(None);
+static ENDPOINT_GENERATION: AtomicU64 = AtomicU64::new(1);
+static SWITCHES: AtomicU32 = AtomicU32::new(0);
+
+/// Callback-safe invalidation: never lock a COM query from inside its notification.
+pub fn invalidate_endpoint() {
+    ENDPOINT_GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
+pub fn endpoint_generation() -> u64 {
+    ENDPOINT_GENERATION.load(Ordering::Acquire)
+}
+
+fn generation_matches(expected: u64, now: u64, pending_switches: u32) -> bool {
+    expected == now && pending_switches == 0
+}
+
+pub fn generation_current(expected: u64) -> bool {
+    generation_matches(expected, endpoint_generation(), SWITCHES.load(Ordering::Acquire))
+}
+
+pub struct EndpointChange;
+pub fn begin_endpoint_change() -> EndpointChange {
+    SWITCHES.fetch_add(1, Ordering::AcqRel);
+    invalidate_endpoint();
+    EndpointChange
+}
+impl Drop for EndpointChange {
+    fn drop(&mut self) {
+        invalidate_endpoint();
+        SWITCHES.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn read_endpoint_info() -> Option<EndpointInfo> {
+    use windows::Win32::Media::Audio::*;
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+    use windows::Win32::System::Com::*;
+    use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
+    unsafe fn name(dev: &IMMDevice) -> Option<String> {
+        let store = dev.OpenPropertyStore(STGM_READ).ok()?;
+        let mut pv = store.GetValue(&PKEY_Device_FriendlyName).ok()?;
+        let result = PropVariantToStringAlloc(&pv).ok().map(|p| {
+            let v = p.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(p.0.cast()));
+            v
+        });
+        let _ = PropVariantClear(&mut pv);
+        result
+    }
+    unsafe {
+        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let dev = en.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        let friendly = name(&dev)?;
+        let coll = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).ok()?;
+        let mut matching_names = 0;
+        for i in 0..coll.GetCount().ok()? {
+            if coll.Item(i).ok().and_then(|d| name(&d)).is_some_and(|n| n.trim().eq_ignore_ascii_case(friendly.trim())) {
+                matching_names += 1;
+            }
+        }
+        let (channels, channel_mask) = (|| {
+            let client: IAudioClient = dev.Activate(CLSCTX_ALL, None).ok()?;
+            let format = client.GetMixFormat().ok()?;
+            if format.is_null() { return None; }
+            let n = std::ptr::addr_of!((*format).nChannels).read_unaligned();
+            let tag = std::ptr::addr_of!((*format).wFormatTag).read_unaligned();
+            let extra = std::ptr::addr_of!((*format).cbSize).read_unaligned();
+            let mask = if tag == 0xfffe && extra >= 22 {
+                std::ptr::addr_of!((*(format.cast::<WAVEFORMATEXTENSIBLE>())).dwChannelMask).read_unaligned()
+            } else { 0 };
+            CoTaskMemFree(Some(format.cast()));
+            Some((n, mask))
+        })().unwrap_or_default();
+        Some(EndpointInfo { name: friendly, matching_names, channels, channel_mask })
+    }
+}
+
+fn endpoint_info() -> EndpointInfo {
+    let generation = endpoint_generation();
+    if !generation_current(generation) { return EndpointInfo::default(); }
+    let Ok(mut cache) = ENDPOINT_CACHE.lock() else { return EndpointInfo::default(); };
+    if let Some((at, cached_generation, data)) = cache.as_ref() {
+        if *cached_generation == generation && at.elapsed().as_millis() < CACHE_MS && generation_current(generation) {
+            return data.clone();
+        }
+    }
+    let data = read_endpoint_info().unwrap_or_default();
+    if !generation_current(generation) { return EndpointInfo::default(); }
+    *cache = Some((Instant::now(), generation, data.clone()));
+    data
+}
+
+fn has_control_channels(status: &Status) -> bool {
+    ["fl", "fr", "c", "lfe", "rl", "rr"].iter().all(|id| {
+        let mut channel = status.channels.iter().filter(|channel| channel.id == *id);
+        channel.next().is_some_and(|c| c.trim_db.is_finite()) && channel.next().is_none()
+    })
+}
+
+/// Only the live, signed engine's actual capture device may expose its trim controls.
+/// Fail closed during startup, device changes, missing/duplicate channel descriptions.
+pub fn active_status() -> Option<Status> {
+    let generation = endpoint_generation();
+    if !generation_current(generation) || !is_running() { return None; }
+    let status = status()?;
+    let ep = endpoint_info();
+    (generation_current(generation) && has_control_channels(&status)
+        && capture_matches(&status.capture_device, &ep.name, ep.matching_names)).then_some(status)
+}
+
+fn active_status_uncached(generation: u64) -> Option<Status> {
+    if !generation_current(generation) { return None; }
+    let info = read_info();
+    if !info.signature.starts_with(SIGNATURE_PREFIX) || !mutex_exists() { return None; }
+    let status = parse_status(&std::fs::read_to_string(status_file(&info)).ok()?)?;
+    if !status.fresh() || status.state == "stopped" || status.signature != info.signature || !has_control_channels(&status) {
+        return None;
+    }
+    let ep = read_endpoint_info()?;
+    (generation_current(generation) && capture_matches(&status.capture_device, &ep.name, ep.matching_names)).then_some(status)
+}
+
+fn native_layout(channels: u16, mask: u32) -> Option<&'static str> {
+    // Match WAVEFORMATEXTENSIBLE speaker positions, not just a count.
+    // 0x3f = 5.1 back, 0x60f = 5.1 side; 0x63f = 7.1 surround, 0xff = 7.1 wide.
+    match (channels, mask) {
+        (6, 0x3f | 0x60f) => Some("5.1"),
+        (8, 0x63f | 0xff) => Some("7.1"),
+        _ => None,
+    }
+}
+
+/// A badge describes the active endpoint; PCM stereo on a physical output must
+/// never inherit the source layout from a different virtual capture device.
+pub fn active_layout() -> Option<&'static str> {
+    let endpoint = endpoint_info();
+    native_layout(endpoint.channels, endpoint.channel_mask)
 }
 
 // ---------------- панель ----------------
@@ -440,18 +596,69 @@ pub fn set_key(key: &str, value: &str) -> bool {
 }
 
 
-/// Подстройка громкости колонки в дБ (-20..+12). channel: fl, fr, c, lfe, rl, rr.
-pub fn set_trim(channel: &str, db: f32) -> bool {
-    let Some(name) = channel_key(channel) else { return false };
-    let db = if db.is_finite() { db.clamp(-20.0, 12.0) } else { 0.0 };
-    // «-0.0» в файл не пишем
-    let db = (db * 10.0).round() / 10.0 + 0.0;
-    set_key(&format!("громкость_{name}"), &format!("{db:.1}"))
+/// Result of a deferred trim write. Stale means the user switched endpoint or
+/// the engine became unverifiable: cancel the pending control, never retry it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TrimWrite { Written, Stale, Retry }
+
+pub fn set_trim_current(channel: &str, db: f32, generation: u64) -> TrimWrite {
+    let Some(name) = channel_key(channel) else { return TrimWrite::Stale };
+    if !db.is_finite() || active_status_uncached(generation).is_none() {
+        return TrimWrite::Stale;
+    }
+    let db = (db.clamp(-20.0, 12.0) * 10.0).round() / 10.0 + 0.0;
+    let Some(_lock) = IniLock::acquire() else { return TrimWrite::Retry };
+    // Lock acquisition can block. Read the actual current endpoint again,
+    // bypass both the endpoint and IPC caches, before a live file write.
+    if active_status_uncached(generation).is_none() { return TrimWrite::Stale; }
+    let Some(path) = ini_path() else { return TrimWrite::Stale };
+    let old = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => "\u{feff}".to_string(),
+        Err(_) => return TrimWrite::Retry,
+    };
+    let updated = replace_key(&old, &format!("громкость_{name}"), &format!("{db:.1}"));
+    if active_status_uncached(generation).is_none() { return TrimWrite::Stale; }
+    if old == updated || crate::atomic_file::replace(&path, updated.as_bytes()).is_ok() { TrimWrite::Written } else { TrimWrite::Retry }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qa27_surround_stale_generations_and_unknown_channels() {
+        assert!(generation_matches(4, 4, 0));
+        assert!(!generation_matches(4, 5, 0));
+        assert!(!generation_matches(4, 6, 0)); // rapid away/back still invalidates
+        assert!(!generation_matches(4, 4, 1));
+        let mut status = Status::default();
+        assert!(!has_control_channels(&status));
+        status.channels = ["fl", "fr", "c", "lfe", "rl", "rr"].iter()
+            .map(|id| Channel { id: id.to_string(), ..Default::default() }).collect();
+        assert!(has_control_channels(&status));
+        status.channels.push(status.channels[0].clone());
+        assert!(!has_control_channels(&status));
+        status.channels.pop();
+        status.channels[0].trim_db = f32::NAN;
+        assert!(!has_control_channels(&status));
+    }
+
+    #[test]
+    fn qa27_surround_exact_capture_and_native_layout() {
+        let captured = "Capture A";
+        assert!(capture_matches(captured, captured, 1));
+        assert!(!capture_matches(captured, "Output B", 1));
+        assert!(!capture_matches(captured, "Stereo C", 1));
+        assert!(!capture_matches(captured, captured, 2));
+        assert!(!capture_matches("", "", 1));
+        for n in [0, 1, 2, 3, 4, 5, 7] { assert_eq!(native_layout(n, 0x3), None); }
+        assert_eq!(native_layout(6, 0), None);
+        assert_eq!(native_layout(8, 0x3f), None);
+        assert_eq!(native_layout(6, 0x3f), Some("5.1"));
+        assert_eq!(native_layout(6, 0x60f), Some("5.1"));
+        assert_eq!(native_layout(8, 0x63f), Some("7.1"));
+    }
 
     #[test]
     fn surround_parse_status() {
