@@ -477,8 +477,9 @@ pub(crate) fn reload_settings() {
     let style = glass_style("menus");
     MENU.with(|state| {
         let Ok(mut state) = state.try_borrow_mut() else { return };
-        if let Some(menu) = state.as_mut().filter(|menu| !menu.closing && menu.glass_style != style) {
-            menu.apply_glass_style(style);
+        if let Some(menu) = state.as_mut().filter(|menu| !menu.closing) {
+            if menu.glass_style != style { menu.apply_glass_style(style); }
+            else if style == GlassStyle::Liquid { menu.ensure_timer(); }
         }
     });
 }
@@ -1158,7 +1159,7 @@ impl Menu {
                 unsafe {
                     let _ = self.text_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
                 }
-                self.text(&self.hints[i], &self.text_fmt, rect(text_l, y0, right, y0 + h), color(1.0, 1.0, 1.0, if ex.disabled { 0.25 } else { 0.45 } * k));
+                self.text(&self.hints[i], &self.text_fmt, rect(text_l, y0, right, y0 + h), color(1.0, 1.0, 1.0, if ex.disabled { 0.25 } else if self.glass_style == GlassStyle::Liquid { 0.65 } else { 0.45 } * k));
                 unsafe {
                     let _ = self.text_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                 }

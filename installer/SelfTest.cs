@@ -6,6 +6,7 @@ using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Windows.Forms;
 namespace AquaInstaller {
 internal sealed class FakeHost:IHost {
     public bool AutoStart {get;set;}
@@ -28,7 +29,10 @@ internal static class SelfTest {
     static Dictionary<string,byte[]> Bytes(string seed){return Spec.Names.ToDictionary(n=>n,n=>Encoding.UTF8.GetBytes(seed+n),StringComparer.Ordinal);}
     static Action<int,string> Quiet=(p,s)=>{};
     public static int Run(string reportDir){
-        Directory.CreateDirectory(reportDir);string area=Path.Combine(reportDir,"test-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(area);
+        Layout.SafePath(reportDir);
+        Directory.CreateDirectory(reportDir);
+        string area=Path.Combine(reportDir,"test-"+Guid.NewGuid().ToString("N"));
+        Layout.SafePath(area);Directory.CreateDirectory(area);
         try{
 #if !UNINSTALLER
             var resources=Payload.Load();Check(resources.Count==5&&resources["aqua_shell.exe"].Length>1000,"embedded payload SHA+PE validated");
@@ -68,7 +72,10 @@ internal static class SelfTest {
             var l4=NewLayout(area,"empty");
             var e4=new Engine(l4,new FakeHost());e4.Install(Bytes("q"),"0.9.1",false,Quiet);e4.Uninstall(false,Quiet);
             Check(!Directory.Exists(l4.Root),"empty directory removed non-recursively");
-            WindowsHost.CreateLink(l);Check(Spec.Eq(WindowsHost.ReadLink(l.Shortcut),l.App),"real WScript Start-menu link target verified in isolated test directory");
+            Check(Path.GetFullPath(l.Shortcut).StartsWith(Path.GetFullPath(area)+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase),
+                "real link is confined to the synthetic QA area");
+            Layout.SafePath(l.Shortcut);
+            WindowsHost.CreateLink(l);Check(Spec.Eq(WindowsHost.ReadLink(l.Shortcut),l.App),"real WScript link target verified in isolated test directory");
             var metadata=WindowsHost.BuildArpData(l,"0.9.2",3210);
             Check((string)metadata["UninstallString"]==Spec.Quote(l.Uninstaller)+" --uninstall"&&(string)metadata["DisplayIcon"]==Spec.Quote(l.FileAt("AquaShell.ico"))+",0","quoted Unicode uninstall/display icon");
             Check((string)metadata["DisplayName"]=="AquaShell"&&(string)metadata["DisplayVersion"]=="0.9.2"&&(int)metadata["EstimatedSize"]==4&&(int)metadata["NoModify"]==1&&(int)metadata["NoRepair"]==1,"Windows ARP entries and size correct");
@@ -79,19 +86,71 @@ internal static class SelfTest {
             return 0;
         }catch(Exception ex){results.Add(ex.ToString());File.WriteAllLines(Path.Combine(reportDir,"self-test.txt"),results,Spec.Utf8);return 1;}
     }
+    static IEnumerable<Control> Descendants(Control parent) {
+        foreach(Control child in parent.Controls) {
+            yield return child;
+            foreach(Control item in Descendants(child))yield return item;
+        }
+    }
+    static bool HasVariedPixels(Bitmap image) {
+        var colors=new HashSet<int>();
+        for(int y=0;y<image.Height;y+=Math.Max(1,image.Height/30))
+            for(int x=0;x<image.Width;x+=Math.Max(1,image.Width/30))
+                colors.Add(image.GetPixel(x,y).ToArgb());
+        return colors.Count>=12;
+    }
+    static void CheckPreview(bool condition,string name,List<string> report) {
+        report.Add((condition?"PASS ":"FAIL ")+name);
+        if(!condition)throw new InvalidOperationException(name);
+    }
     public static int Preview(string dir) {
+        var report=new List<string>();
+        bool safeReport=false;
         try {
-            Directory.CreateDirectory(dir);var l=NewLayout(dir,"preview-only");
-            using(var w=new Wizard(new Engine(l,new FakeHost{ AutoStart=true}),false,true)){
-                using(Bitmap b=w.RenderPreview())b.Save(Path.Combine(dir,"setup.png"),ImageFormat.Png);
-                using(Bitmap b=w.RenderCompletePreview())b.Save(Path.Combine(dir,"setup-complete.png"),ImageFormat.Png);
+            Layout.SafePath(dir);Directory.CreateDirectory(dir);Layout.SafePath(dir);safeReport=true;
+            var l=NewLayout(dir,"preview-only");
+            report.Add("QA: requested 96/120/144 DPI simulated on isolated desktop; no OS display changes.");
+            report.Add("QA: fresh preview-only Wizard and FakeHost for each stage; no Engine.Run/install/uninstall.");
+            foreach(bool remove in new[]{false,true}) foreach(string stage in new[]{"initial","progress","complete"}) {
+                Size baseline=Size.Empty;
+                foreach(int dpi in new[]{96,120,144}) {
+                    string mode=remove?"uninstall":"setup";
+                    string stem=mode+(stage=="initial"?"":"-"+stage);
+                    string name=stem+"-"+dpi;
+                    // Never move between states on an already-open form: each
+                    // screenshot uses an independently created inert QA form.
+                    using(var w=new Wizard(new Engine(l,new FakeHost{AutoStart=!remove}),remove,true))
+                    using(Bitmap b=w.RenderStagePreview(stage,dpi)) {
+                        b.Save(Path.Combine(dir,name+".png"),ImageFormat.Png);
+                        if(dpi==96) {
+                            baseline=b.Size;
+                            b.Save(Path.Combine(dir,stem+".png"),ImageFormat.Png);
+                        }
+                        CheckPreview(b.Width>200&&b.Height>200&&HasVariedPixels(b),name+": non-empty preview",report);
+                        CheckPreview(Math.Abs(b.Width-baseline.Width*dpi/96.0)<=14 &&
+                            Math.Abs(b.Height-baseline.Height*dpi/96.0)<=14,name+": dimensions follow simulated DPI",report);
+                        report.Add("INFO "+name+": "+b.Width+"x"+b.Height);
+                        string[] errors=w.ValidatePreviewLayout(dpi);
+                        CheckPreview(errors!=null&&errors.Length==0,name+": layout/text bounds"+
+                            (errors==null?" (no validation)":errors.Length==0?"":": "+String.Join("; ",errors)),report);
+                        var interactive=Descendants(w).Where(c=>c is Button||c is CheckBox).ToList();
+                        CheckPreview(interactive.Count>=2&&interactive.All(c=>!String.IsNullOrWhiteSpace(c.AccessibleName)&&
+                            !String.IsNullOrWhiteSpace(c.Text)),name+": named accessible native controls",report);
+                        if(stage=="initial")
+                            CheckPreview(interactive.Where(c=>c.Enabled).All(c=>c.TabStop),name+": keyboard tab order enabled",report);
+                    }
+                }
             }
-            using(var w=new Wizard(new Engine(l,new FakeHost()),true,true)) {
-                using(Bitmap b=w.RenderPreview())b.Save(Path.Combine(dir,"uninstall.png"),ImageFormat.Png);
-                using(Bitmap b=w.RenderCompletePreview())b.Save(Path.Combine(dir,"uninstall-complete.png"),ImageFormat.Png);
-            }
+            File.WriteAllLines(Path.Combine(dir,"preview-report.txt"),report,Spec.Utf8);
             return 0;
-        }catch(Exception e){File.WriteAllText(Path.Combine(dir,"preview-error.txt"),e.ToString());return 1;}
+        }catch(Exception e){
+            report.Add(e.ToString());
+            if(safeReport){
+                File.WriteAllLines(Path.Combine(dir,"preview-report.txt"),report,Spec.Utf8);
+                File.WriteAllText(Path.Combine(dir,"preview-error.txt"),e.ToString(),Spec.Utf8);
+            }
+            return 1;
+        }
     }
 }
 }

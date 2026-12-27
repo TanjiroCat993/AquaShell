@@ -80,6 +80,7 @@ pub fn request_exit() {
 
 fn apply_settings_if_changed() {
     if SETTINGS_DIRTY.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        settings::refresh_liquid_glass_cache();
         iconthemes::reload();
         dock::reload_settings();
         genie::reload_settings();
@@ -325,6 +326,7 @@ fn main() -> Result<()> {
         };
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        settings::refresh_liquid_glass_cache();
         // шейдеры стекла компилируем заранее: окна (настройки, меню) потом открываются сразу
         dockglass::prewarm_shaders();
 

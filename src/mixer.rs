@@ -1872,6 +1872,7 @@ pub fn reload_settings() {
                 st.need_frame = true;
                 st.backdrop_fresh = res.backdrop.is_some();
             }
+            if crate::settings::glass_style("mixer") == crate::settings::GlassStyle::Liquid { st.need_frame = true; }
         }
         Some(st.hwnd)
     });

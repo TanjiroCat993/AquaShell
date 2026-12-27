@@ -73,9 +73,10 @@ struct ShaderParams {
     dock: DockParams,
     /// Границы актуального фона в пикселях текстуры (лево, верх, право, низ).
     sample_bounds: [f32; 4],
+    liquid_controls: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<ShaderParams>() == 80);
+const _: () = assert!(std::mem::size_of::<ShaderParams>() == 96);
 
 /// Уже загруженные обои, растянутые «Заполнением» на размер монитора (BGRA premultiplied).
 struct WallCache {
@@ -299,7 +300,45 @@ impl DockGlass {
     }
 
     fn draw_to(&self, ctx: &ID3D11DeviceContext, rtv: &ID3D11RenderTargetView, w: u32, h: u32, p: &DockParams) {
-        let params = ShaderParams { dock: *p, sample_bounds: self.sample_bounds.get() };
+        self.draw_to_controls(ctx, rtv, w, h, p, [
+            crate::settings::liquid_glass_matte(),
+            crate::settings::liquid_glass_transparency(),
+            crate::settings::liquid_glass_blur(),
+            0.0,
+        ]);
+    }
+
+    /// The preview uses its own synthetic texture and draft controls, never a
+    /// cached desktop capture or a write to the saved user's settings.
+    pub(crate) fn draw_popup_preview(&self, g: &Gfx, p: &DockParams, matte: f32, transparency: f32, blur: f32) {
+        let params = DockParams { liquid: 1.0, _pad: 0.0, _pad2: [0.11, 1.0], ..*p };
+        self.draw_to_controls(&g.ctx, &g.rtv, g.w, g.h, &params, [matte, transparency, blur, 0.0]);
+    }
+
+    pub(crate) fn backdrop_from_preview(&self, g: &Gfx) -> bool {
+        if self.w == 0 || self.h == 0 { return false; }
+        let mut pixels = vec![0u32; (self.w * self.h) as usize];
+        for y in 0..self.h {
+            for x in 0..self.w {
+                // Abstract coloured bands and contrasting grid, not a wallpaper.
+                let band = (x.saturating_mul(7) / self.w + y.saturating_mul(3) / self.h) % 4;
+                let (r, g, b) = match band {
+                    0 => (244u32, 235u32, 215u32),
+                    1 => (93u32, 167u32, 218u32),
+                    2 => (42u32, 40u32, 66u32),
+                    _ => (202u32, 109u32, 153u32),
+                };
+                let k = if (x + y / 2) % 23 < 3 { 0.48 } else { 1.0 };
+                let c = |v: u32| (v as f32 * k).round() as u32;
+                pixels[(y * self.w + x) as usize] = 0xff00_0000 | (c(r) << 16) | (c(g) << 8) | c(b);
+            }
+        }
+        self.upload_backdrop(&g.ctx, &pixels);
+        true
+    }
+
+    fn draw_to_controls(&self, ctx: &ID3D11DeviceContext, rtv: &ID3D11RenderTargetView, w: u32, h: u32, p: &DockParams, liquid_controls: [f32; 4]) {
+        let params = ShaderParams { dock: *p, sample_bounds: self.sample_bounds.get(), liquid_controls };
         unsafe {
             ctx.UpdateSubresource(&self.cb, 0, None, &params as *const ShaderParams as *const _, 0, 0);
             ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
@@ -1069,7 +1108,13 @@ mod tests {
         px
     }
 
+    const QA28_DEFAULT: [f32; 4] = [0.65, 0.15, 0.60, 0.0];
+
     fn render(glass: &DockGlass, d3d: &ID3D11Device, ctx: &ID3D11DeviceContext, p: &DockParams) -> Vec<u8> {
+        render_controls(glass, d3d, ctx, p, QA28_DEFAULT)
+    }
+
+    fn render_controls(glass: &DockGlass, d3d: &ID3D11Device, ctx: &ID3D11DeviceContext, p: &DockParams, controls: [f32; 4]) -> Vec<u8> {
         unsafe {
             let td = D3D11_TEXTURE2D_DESC {
                 Width: W,
@@ -1090,7 +1135,7 @@ mod tests {
             d3d.CreateRenderTargetView(&rt, None, Some(&mut rtv)).expect("rtv");
             let rtv = rtv.expect("rtv");
             ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
-            glass.draw_to(ctx, &rtv, W, H, p);
+            glass.draw_to_controls(ctx, &rtv, W, H, p, controls);
 
             let sd = D3D11_TEXTURE2D_DESC {
                 Usage: D3D11_USAGE_STAGING,
@@ -1241,11 +1286,157 @@ mod tests {
         assert_eq!(a, render(&glass, &d3d, &ctx, &liquid), "liquid does not replay old pixels");
         assert_eq!(f, render(&glass, &d3d, &ctx, &frosted), "frosted does not replay old pixels");
         let center = px(&a, 200, 54);
-        assert!((0.72..0.80).contains(&center[3]), "liquid body is gently tinted");
+        assert!((0.90..0.94).contains(&center[3]), "liquid body is gently tinted");
         assert!(px(&f, 200, 54)[3] > 0.92, "frosted body remains more matte");
         assert!(px(&a, 200, 23)[3] > center[3], "bevel denser than body");
         assert!(px(&a, 2, 2)[3] < 0.01, "no visible window rectangle");
     }
+
+    fn qa28_luminance(rgb: [f32; 3]) -> f32 {
+        let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2])
+    }
+
+    fn qa28_contrast(pixel: [f32; 4], bg: [f32; 3], ink_alpha: f32) -> f32 {
+        // Premultiplied DComp result, then the effective colour of white text.
+        let back: [f32; 3] = std::array::from_fn(|i| (pixel[i] + bg[i] * (1.0 - pixel[3])).clamp(0.0, 1.0));
+        let ink = std::array::from_fn(|i| back[i] + (1.0 - back[i]) * ink_alpha);
+        (qa28_luminance(ink) + 0.05) / (qa28_luminance(back) + 0.05)
+    }
+
+    fn qa28_content_panel(dpi: f32) -> DockParams {
+        DockParams {
+            view_size: [W as f32, H as f32], panel_center: [200.0, 60.0],
+            panel_half: [170.0, 31.0 * dpi], radius: 14.0 * dpi, dpi,
+            mouse: [-1.0, -1.0], opacity: 1.0, liquid: 1.0, ..Default::default()
+        }
+    }
+
+    // Reconstruct the 0.9.2 optical body in a test-only pixel shader. Only the
+    // changed optical equations are replaced; the unmodified bevel/coverage
+    // and synthetic input remain exactly the same.
+    fn qa28_legacy_pixel_shader(d3d: &ID3D11Device) -> ID3D11PixelShader {
+        let old = SRC
+            .replace("    lvl += 1.7 * diffusionControl * popupGlass; // larger mip/disk, same 13 texture samples", "")
+            .replace("float3 tint = lerp(float3(28.0, 28.0, 32.0), float3(19.0, 20.0, 25.0), popupLiquid * matteControl) / 255.0;",
+                "float3 tint = float3(28.0, 28.0, 32.0) / 255.0;")
+            .replace("sampled = lerp(sampled, tint, saturate(tintAmount));", "sampled = lerp(sampled, tint, baseTint);")
+            .replace("saturate(0.12 * popupGlass + 0.35 * popupLiquid * matteControl)", "0.12 * popupGlass")
+            .replace("col = lerp(sampled, tint, matte);", "col = lerp(sampled, tint, Matte);")
+            .replace("float liquidBodyAlpha = lerp(0.98, 0.82, sqrt(transparencyControl));", "float liquidBodyAlpha = 0.76;");
+        unsafe {
+            let mut blob = None;
+            let mut err = None;
+            if let Err(e) = D3DCompile(old.as_ptr().cast(), old.len(), s!("qa28-legacy.hlsl"),
+                None, None, s!("PSMain"), s!("ps_5_0"), D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+                &mut blob, Some(&mut err))
+            {
+                panic!("legacy shader {e}: {}", err.as_ref().map(|b| String::from_utf8_lossy(blob_bytes(b)).into_owned()).unwrap_or_default());
+            }
+            let mut shader = None;
+            d3d.CreatePixelShader(blob_bytes(&blob.expect("legacy pixel bytecode")), None, Some(&mut shader))
+                .expect("legacy pixel shader");
+            shader.expect("legacy PS")
+        }
+    }
+
+
+    #[test]
+    fn qa28_liquid_default_text_contrast_warp() {
+        let (d3d, ctx) = warp();
+        let glass = DockGlass::with_device(&d3d, W, H).expect("DockGlass");
+        let inputs = [
+            vec![0xffff_ffff; (W * H) as usize],
+            vec![0xff08_1016; (W * H) as usize],
+            test_backdrop(),
+        ];
+        let mut legacy = DockGlass::with_device(&d3d, W, H).expect("legacy test layer");
+        legacy.ps = qa28_legacy_pixel_shader(&d3d);
+        legacy.upload_backdrop(&ctx, &inputs[0]);
+        let p = qa28_content_panel(1.0);
+        let old_fresh = DockParams { _pad: 0.0, _pad2: [0.11, 1.0], ..p };
+        let old_img = render_controls(&legacy, &d3d, &ctx, &old_fresh, QA28_DEFAULT);
+        assert!(qa28_contrast(px(&old_img, 200, 60), [1.0; 3], 0.65) < 4.5,
+            "0.9.2 baseline must reproduce unreadable secondary text on white");
+        for dpi in [1.0, 1.25, 1.5] {
+            let p = qa28_content_panel(dpi);
+            let fresh = DockParams { _pad: 0.0, _pad2: [0.11, 1.0], ..p };
+            let fallback = translucent_popup_params(&p, GlassStyle::Liquid);
+            for (scene, bg) in inputs.iter().enumerate() {
+                glass.upload_backdrop(&ctx, bg);
+                for (capture, params) in [(true, fresh), (false, fallback)] {
+                    let img = render_controls(&glass, &d3d, &ctx, &params, QA28_DEFAULT);
+                    for y in [49, 60, 71] {
+                        for x in [80, 120, 200, 280, 320] {
+                            let pixel = px(&img, x, y);
+                            let backdrop = bg_px(bg, x, y);
+                            assert!(qa28_contrast(pixel, backdrop, 0.90) >= 4.5,
+                                "primary text dpi={dpi}, scene={scene}, fresh={capture}, xy={x},{y}");
+                            assert!(qa28_contrast(pixel, backdrop, 0.65) >= 4.5,
+                                "secondary text dpi={dpi}, scene={scene}, fresh={capture}, xy={x},{y}");
+                            assert!(qa28_contrast(pixel, backdrop, 0.55) >= 3.0,
+                                "controls dpi={dpi}, scene={scene}, fresh={capture}, xy={x},{y}");
+                        }
+                    }
+                }
+            }
+        }
+        // Optional QA artifacts use only synthetic fixtures, never the active desktop.
+        if let Ok(dir) = std::env::var("AQUA_QA_GLASS_PREVIEW_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).expect("synthetic QA preview directory");
+            let bg = &inputs[2];
+            glass.upload_backdrop(&ctx, bg);
+            let p = qa28_content_panel(1.25);
+            let sampled = DockParams { _pad: 0.0, _pad2: [0.11, 1.0], ..p };
+            let fallback = translucent_popup_params(&p, GlassStyle::Liquid);
+            legacy.upload_backdrop(&ctx, bg);
+            for (name, params) in [("qa28_sampled_before_092.png", sampled), ("qa28_fallback_before_092.png", fallback)] {
+                let image = render_controls(&legacy, &d3d, &ctx, &params, QA28_DEFAULT);
+                save_preview(&image, bg, &dir.join(name).to_string_lossy());
+            }
+            for (name, controls, params) in [
+                ("qa28_sampled_min_matte.png", [0.0, 1.0, 0.0, 0.0], sampled),
+                ("qa28_sampled_after_093.png", QA28_DEFAULT, sampled),
+                ("qa28_fallback_max_transparency.png", [0.0, 1.0, 0.0, 0.0], fallback),
+                ("qa28_fallback_after_093.png", QA28_DEFAULT, fallback),
+            ] {
+                let image = render_controls(&glass, &d3d, &ctx, &params, controls);
+                save_preview(&image, bg, &dir.join(name).to_string_lossy());
+            }
+        }
+    }
+
+    #[test]
+    fn qa28_liquid_three_independent_controls_warp() {
+        let (d3d, ctx) = warp();
+        let glass = DockGlass::with_device(&d3d, W, H).expect("DockGlass");
+        let p = qa28_content_panel(1.0);
+        let fresh = DockParams { _pad: 0.0, _pad2: [0.11, 1.0], ..p };
+        let fallback = translucent_popup_params(&p, GlassStyle::Liquid);
+        glass.upload_backdrop(&ctx, &test_backdrop());
+        let r = |params: &DockParams, controls: [f32; 4]| render_controls(&glass, &d3d, &ctx, params, controls);
+        let less_matte = px(&r(&fallback, [0.0, 0.15, 0.6, 0.0]), 200, 60);
+        let more_matte = px(&r(&fallback, [1.0, 0.15, 0.6, 0.0]), 200, 60);
+        assert!(qa28_luminance([more_matte[0], more_matte[1], more_matte[2]]) <
+                qa28_luminance([less_matte[0], less_matte[1], less_matte[2]]));
+        assert_eq!(more_matte[3], less_matte[3], "matte does not modify opacity");
+        let opaque = px(&r(&fallback, [0.65, 0.0, 0.6, 0.0]), 200, 60);
+        let transparent = px(&r(&fallback, [0.65, 1.0, 0.6, 0.0]), 200, 60);
+        assert!(opaque[3] > transparent[3] + 0.12 && transparent[3] >= 0.81);
+        assert_ne!(r(&fresh, [0.65, 0.0, 0.6, 0.0]), r(&fresh, [0.65, 1.0, 0.6, 0.0]));
+        assert_ne!(r(&fresh, [0.65, 0.15, 0.0, 0.0]), r(&fresh, [0.65, 0.15, 1.0, 0.0]),
+            "blur must change a fresh sampled field");
+        assert_eq!(r(&fallback, [0.65, 0.15, 0.0, 0.0]), r(&fallback, [0.65, 0.15, 1.0, 0.0]),
+            "without capture, blur is deliberately unavailable");
+        for style in [GlassStyle::Plain, GlassStyle::Frosted] {
+            let params = translucent_popup_params(&p, style);
+            assert_eq!(r(&params, [0.0, 0.0, 0.0, 0.0]), r(&params, [1.0, 1.0, 1.0, 0.0]));
+        }
+        assert_eq!(r(&p, [0.0, 0.0, 0.0, 0.0]), r(&p, [1.0, 1.0, 1.0, 0.0]),
+            "dock stays independent of popup controls");
+    }
+
 
     #[test]
     fn dock_wallpaper_smoke() {

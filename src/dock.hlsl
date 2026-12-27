@@ -18,6 +18,7 @@ cbuffer Params : register(b0)
     float  Matte;
     float  PopupBackdrop;
     float4 SampleBounds;
+    float4 LiquidControls; // matte, transparency, diffusion, reserved
 };
 
 Texture2D    Backdrop : register(t0);
@@ -121,6 +122,10 @@ float4 PSMain(VSOutput input) : SV_Target0
     // detail into windows: a soft transmitted field plus a sharper, bent bevel.
     float popupGlass = lq * saturate(PopupBackdrop) * saturate(1.0 - Matte);
     bool translucent = PopupBackdrop > 1.5;
+    float popupLiquid = saturate(PopupBackdrop) * lq;
+    float matteControl = saturate(LiquidControls.x);
+    float transparencyControl = saturate(LiquidControls.y);
+    float diffusionControl = saturate(LiquidControls.z);
     float optic = max(polish, max(popupGlass * 0.9, translucent ? lq : 0.0));
 
     float sd = PanelSDF(p, h, r);
@@ -152,6 +157,7 @@ float4 PSMain(VSOutput input) : SV_Target0
     // The blurred disk still uses the same 13 texture samples.
     lvl -= 0.62 * polish;
     lvl += 0.50 * popupGlass; // retain diffuse transmission in content-heavy cards
+    lvl += 1.7 * diffusionControl * popupGlass; // larger mip/disk, same 13 texture samples
 
     // ---- линза у краёв: выборка смещается внутрь вдоль нормали ----
     float band = min((lerp(11.0, 7.0, Popup) + 2.5 * optic) * dpi, minHalf * 0.8);
@@ -160,7 +166,7 @@ float4 PSMain(VSOutput input) : SV_Target0
     float edgeSafe = smoothstep(0.0, 7.0 * dpi, min(avail.x, avail.y));
     // A broad, tapered bevel gives a visible bend to straight wallpaper lines.
     float bend = (lerp(6.0, 2.8, Popup) * lq + 6.5 * optic) * dpi;
-    float3 tint = float3(28.0, 28.0, 32.0) / 255.0;
+    float3 tint = lerp(float3(28.0, 28.0, 32.0), float3(19.0, 20.0, 25.0), popupLiquid * matteControl) / 255.0;
     float3 col = tint;
     [branch]
     if (Matte < 1.0 && !translucent)
@@ -173,13 +179,22 @@ float4 PSMain(VSOutput input) : SV_Target0
         // Keep bright wallpaper legible under the translucent surface without
         // making it too pale behind the app icons.
         float clarity = lerp(0.075, 0.035, smoothstep(0.30, 0.85, Luma(sampled))) * polish;
-        sampled = lerp(sampled, tint, lerp(dockTint - clarity, panelTint, Popup));
+        float baseTint = lerp(dockTint - clarity, panelTint, Popup);
+        // A text-bearing popup is not a dock even when its fresh capture has
+        // fully faded in (Popup == 0). Keep the text field readable on white.
+        float bright = smoothstep(0.18, 0.85, Luma(sampled));
+        float readableTint = lerp(0.50, 0.88, bright);
+        float tintAmount = lerp(baseTint, readableTint, saturate(matteControl * 1.35) * popupLiquid);
+        tintAmount += popupLiquid * lerp(0.08, -0.12, transparencyControl);
+        tintAmount = max(tintAmount, lerp(0.42, 0.75, bright) * popupLiquid);
+        sampled = lerp(sampled, tint, saturate(tintAmount));
         // Limit wallpaper saturation on larger content surfaces; the edge bends
         // a real sampled backdrop where it is available without an extra tap.
-        sampled = lerp(sampled, Luma(sampled).xxx, 0.12 * popupGlass);
+        sampled = lerp(sampled, Luma(sampled).xxx, saturate(0.12 * popupGlass + 0.35 * popupLiquid * matteControl));
         // Кадр с защищённым содержимым может вернуть чёрные пиксели.
         sampled = max(sampled, tint * (0.90 * PopupBackdrop));
-        col = lerp(sampled, tint, Matte);
+        float matte = lerp(Matte, 1.0, popupLiquid * matteControl * 0.48);
+        col = lerp(sampled, tint, matte);
     }
 
     // лёгкий объём: верх панели чуть светлее (свет сверху)
@@ -233,7 +248,8 @@ float4 PSMain(VSOutput input) : SV_Target0
     // premultiplied: панель поверх своей тени
     // No reliable capture: use actual composition alpha rather than a wallpaper
     // screenshot. It is an honest translucent fallback, not simulated refraction.
-    float bodyAlpha = translucent ? lerp(lerp(0.95, 0.76, lq), 0.98, edge) : 1.0;
+    float liquidBodyAlpha = lerp(0.98, 0.82, sqrt(transparencyControl));
+    float bodyAlpha = translucent ? lerp(lerp(0.95, liquidBodyAlpha, lq), 0.98, edge) : 1.0;
     float a = cov * bodyAlpha + (1.0 - cov) * shadowA;
     return float4(col * cov * bodyAlpha, a) * op;
 }

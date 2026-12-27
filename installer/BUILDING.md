@@ -10,7 +10,7 @@ Supply the verified final merged AquaShell executable, matching SHA-256, final v
 AGENT_STATUS.md from the merged source checkout. The installer will not accept an old executable
 without the explicit --installer-probe contract (exit 73), and rechecks the hash afterward.
 
-    .\build.ps1 -Version 0.9.2 -AppExe 'C:\path\to\aqua_shell.exe' -ExpectedAppSha256 '<64 hex>' -AgentDoc 'C:\path\to\docs\AGENT_STATUS.md'
+    .\build.ps1 -Version 0.9.3 -AppExe 'C:\path\to\aqua_shell.exe' -ExpectedAppSha256 '<64 hex>' -AgentDoc 'C:\path\to\docs\AGENT_STATUS.md'
 
 Output dist-<version>\AquaShell-Setup-<version>.exe, SHA256SUMS.txt and extracted payload.
 The output directory must not already exist. Production builds omit all QA-only code.

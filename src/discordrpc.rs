@@ -62,6 +62,12 @@ pub enum AuthIssue {
     InvalidRedirectSetting,
     MissingRedirect,
     UnregisteredRedirect,
+    InvalidRedirectUrl,
+    RedirectRejected,
+    RedirectNotAllowedInRpc,
+    InvalidApplicationType,
+    InvalidOrigin,
+    AccessDenied,
     ScopeNotApproved,
     InvalidClient,
     Cancelled,
@@ -76,7 +82,13 @@ impl AuthIssue {
         match self {
             Self::InvalidRedirectSetting => "Проверьте redirect URI",
             Self::MissingRedirect => "Не указан redirect URI",
-            Self::UnregisteredRedirect => "Добавьте OAuth2 Redirect",
+            Self::UnregisteredRedirect => "Redirect URI не совпал с зарегистрированным",
+            Self::InvalidRedirectUrl => "Discord не принял формат Redirect URI",
+            Self::RedirectRejected => "Discord отклонил Redirect URI",
+            Self::RedirectNotAllowedInRpc => "Redirect URI недопустим в команде RPC AUTHORIZE",
+            Self::InvalidApplicationType => "Discord не разрешил тип приложения",
+            Self::InvalidOrigin => "Discord отклонил RPC origin",
+            Self::AccessDenied => "Discord отклонил доступ (access_denied)",
             Self::ScopeNotApproved => "Discord не разрешил RPC-права",
             Self::InvalidClient => "Проверьте Application ID",
             Self::Cancelled => "Доступ отклонён пользователем",
@@ -301,8 +313,8 @@ fn run(rx: Receiver<Cmd>) {
 fn session(c: &mut Conn, id: &str, rx: &Receiver<Cmd>, want_auth: &mut bool) -> End {
     match c.handshake(id) {
         Ok(()) => {}
-        Err(RpcErr::Closed(code, msg)) if code == 4000 || code == 4007 => {
-            crate::log(&format!("Discord RPC: Discord не принял ID приложения ({code}: {msg})"));
+        Err(RpcErr::Closed(code, _)) if code == 4000 || code == 4007 => {
+            crate::log(&format!("Discord RPC: Discord не принял ID приложения (RPC {code})"));
             return End::BadId;
         }
         Err(e) => {
@@ -337,10 +349,9 @@ fn session(c: &mut Conn, id: &str, rx: &Receiver<Cmd>, want_auth: &mut bool) -> 
                 set_link(Link::Waiting);
                 match authorize(c, id) {
                     Ok(tok) => {
-                        tok.save(id);
-                        authed = c.authenticate(&tok.access).is_ok();
-                        if !authed {
-                            set_link(Link::AuthFailed(AuthIssue::TokenExchange));
+                        match c.authenticate(&tok.access) {
+                            Ok(())=>{tok.save(id);authed=true;}
+                            Err(e)=>{set_link(Link::AuthFailed(authenticate_issue(&e)));}
                         }
                     }
                     Err(AuthErr::Failure(issue)) => set_link(Link::AuthFailed(issue)),
@@ -421,8 +432,8 @@ impl RpcErr {
     fn text(&self) -> String {
         match self {
             RpcErr::Io => "ошибка канала".into(),
-            RpcErr::Closed(c, m) => format!("Discord закрыл связь ({c}: {m})"),
-            RpcErr::Rpc(c, m) => format!("ошибка {c}: {m}"),
+            RpcErr::Closed(c, _) => format!("Discord закрыл связь (RPC {c})"),
+            RpcErr::Rpc(c, _) => format!("ошибка RPC {c}"),
             RpcErr::Timeout => "нет ответа".into(),
         }
     }
@@ -609,7 +620,7 @@ impl Conn {
     fn authenticate(&mut self, token: &str) -> Result<(), RpcErr> {
         let r = self.request("AUTHENTICATE", &format!("{{\"access_token\":{}}}", json::esc(token)), None, Duration::from_secs(10));
         if let Err(e) = &r {
-            crate::log(&format!("Discord RPC: AUTHENTICATE не прошёл: {}", redact(e.text(), &[token])));
+            crate::log(&format!("Discord RPC: AUTHENTICATE не прошёл: {}, {}", e.text(), authenticate_issue(e).label()));
         }
         r.map(|_| ())
     }
@@ -792,65 +803,142 @@ fn validated_redirect(configured: Option<&str>) -> Result<String, AuthIssue> {
     Ok(uri.to_string())
 }
 
+/// Display and clipboard operations must never turn a returned callback URL
+/// (which can carry an authorization code or tokens) into a stored setting.
+/// A registered URI's scheme, host, port and path are preserved byte-for-byte.
+/// Queries are deliberately not accepted in this UI: their content may be
+/// sensitive, and AquaShell needs only the configured desktop callback path.
+fn redirect_for_ui(configured: Option<&str>) -> Result<String,AuthIssue> {
+    let uri=validated_redirect(configured)?;
+    if uri.len()>2048 || uri.contains('?'){return Err(AuthIssue::InvalidRedirectSetting)}
+    Ok(uri)
+}
+
+/// Exact configured value, or the default. Do not display malformed or
+/// potentially credential-bearing clipboard/configuration strings.
+pub fn redirect_uri_display() -> String {
+    redirect_for_ui(crate::setting(REDIRECT_KEY).as_deref())
+        .unwrap_or_else(|_|"Неверный или небезопасный Redirect URI".into())
+}
+
+pub fn set_redirect_uri(value:&str)->bool {
+    if value.trim().is_empty(){return false}
+    let Ok(uri)=redirect_for_ui(Some(value)) else {return false};
+    // update_setting is atomic, returns its real result; no OAuth connect or
+    // reload, because Reload may request authorization while reconnecting.
+    if crate::update_setting(REDIRECT_KEY,&uri, |_| true).is_err(){return false}
+    if crate::setting(REDIRECT_KEY).as_deref()!=Some(uri.as_str()){return false}
+    crate::settings_changed();
+    true
+}
+
+pub fn paste_redirect_uri()->bool {
+    clipboard_text().is_some_and(|text|set_redirect_uri(&text))
+}
+
+pub fn copy_redirect_uri()->bool {
+    redirect_for_ui(crate::setting(REDIRECT_KEY).as_deref()).is_ok_and(|uri|write_clipboard_text(&uri))
+}
+
 fn classify_oauth_error(msg: &str) -> AuthIssue {
-    let low = msg.to_ascii_lowercase();
-    let redirect = low.contains("redirect_uri") || low.contains("redirect uri") || low.contains("redirect url") || low.contains("redirect_uri_mismatch");
-    if redirect && low.contains("missing") { return AuthIssue::MissingRedirect; }
-    if redirect { return AuthIssue::UnregisteredRedirect; }
-    if low.contains("access_denied") || low.contains("user denied") || low.contains("user rejected") || low.contains("cancel") || low.contains("closed") {
+    // Limit untrusted input before parsing. No server string, URL, credential,
+    // or OAuth code is used as a log line or displayed to the user.
+    let low: String=msg.chars().take(4096).collect::<String>().to_ascii_lowercase();
+    let has=|words:&[&str]|words.iter().any(|word|low.contains(*word));
+    if has(&["user denied","user rejected","user cancelled","user canceled","cancelled by user","canceled by user"]) {
         return AuthIssue::Cancelled;
     }
-    if low.contains("invalid_scope") || low.contains("approved partner") || low.contains("rpc permission")
-        || (low.contains("scope") && ["invalid", "not allowed", "not approved", "unauthorized", "not authorized", "permission"].iter().any(|word| low.contains(*word))) {
+    if has(&["invalid_scope","approved partner","rpc permission","approved tester","not on the tester","scope_not_approved"])
+        || low.contains("scope")&&has(&["invalid","not allowed","not approved","unauthorized","not authorized","permission"]) {
         return AuthIssue::ScopeNotApproved;
     }
-    if low.contains("invalid_client") || low.contains("invalid client") { return AuthIssue::InvalidClient; }
+    if has(&["invalid_client_type","invalid application type","unsupported application type","public client required",
+        "must be a public client","not a public client","application type is not allowed","client type is not allowed"]) {
+        return AuthIssue::InvalidApplicationType;
+    }
+    let redirect=has(&["redirect_uri","redirect uri","redirect url"]);
+    if redirect && low.contains("rpc")&&has(&["cannot be used","not allowed","not supported","is forbidden"]) {
+        return AuthIssue::RedirectNotAllowedInRpc;
+    }
+    if redirect&&has(&["missing","required","not provided","not specified"]) {return AuthIssue::MissingRedirect;}
+    if redirect&&has(&["mismatch","not registered","unregistered","does not match","did not match"]) {return AuthIssue::UnregisteredRedirect;}
+    if redirect&&has(&["malformed","invalid url","invalid scheme","invalid uri format","invalid redirect url","invalid redirect uri format","invalid redirect uri syntax"]) {
+        return AuthIssue::InvalidRedirectUrl;
+    }
+    if redirect{return AuthIssue::RedirectRejected;}
+    if has(&["access_denied","access denied"]){return AuthIssue::AccessDenied;}
+    if has(&["cancel","closed by user"]){return AuthIssue::Cancelled;}
+    if has(&["invalid_client","invalid client"]){return AuthIssue::InvalidClient;}
+    if has(&["invalid origin","origin is not allowed"]){return AuthIssue::InvalidOrigin;}
     AuthIssue::Other
 }
 
-fn authorization_args(id: &str, scopes: &[&str], challenge: &str, redirect: &str) -> String {
+fn authenticate_issue(err:&RpcErr)->AuthIssue {
+    match err {
+        RpcErr::Rpc(code,msg)=>{
+            let issue=classify_rpc_authorize_error(*code,msg);
+            if issue==AuthIssue::Other{AuthIssue::TokenExchange}else{issue}
+        }
+        RpcErr::Closed(4000,_)=>AuthIssue::InvalidClient,
+        RpcErr::Closed(4001,_)=>AuthIssue::InvalidOrigin,
+        RpcErr::Closed(_,_)|RpcErr::Io=>AuthIssue::Network,
+        RpcErr::Timeout=>AuthIssue::TimedOut,
+    }
+}
+
+fn classify_rpc_authorize_error(code:i64,msg:&str)->AuthIssue {
+    let issue=classify_oauth_error(msg);
+    if issue!=AuthIssue::Other{return issue}
+    // Official Discord RPC errors: permissions, invalid client ID, origin, token.
+    // 5000 is only a generic OAuth error, not evidence of a particular cause.
+    match code {
+        4006=>AuthIssue::ScopeNotApproved,
+        4007=>AuthIssue::InvalidClient,
+        4008=>AuthIssue::InvalidOrigin,
+        4009=>AuthIssue::TokenExchange,
+        _=>AuthIssue::Other,
+    }
+}
+/// Discord local RPC AUTHORIZE does not accept a redirect_uri argument.
+/// Its documented argument structure contains response_type, scopes and PKCE.
+/// The selected URI is instead used without normalization in the HTTP exchange.
+/// https://github.com/discord/discord-api-docs/blob/main/developers/topics/rpc.mdx#authorize
+fn authorization_args(id: &str, scopes: &[&str], challenge: &str) -> String {
     let list = scopes.iter().map(|s| json::esc(s)).collect::<Vec<_>>().join(",");
-    format!("{{\"client_id\":{},\"scopes\":[{list}],\"redirect_uri\":{},\"code_challenge\":{},\"code_challenge_method\":\"S256\"}}",
-        json::esc(id), json::esc(redirect), json::esc(challenge))
+    format!("{{\"client_id\":{},\"scopes\":[{list}],\"response_type\":\"code\",\"code_challenge\":{},\"code_challenge_method\":\"S256\"}}",
+        json::esc(id), json::esc(challenge))
 }
 
 fn authorize(c: &mut Conn, id: &str) -> Result<Token, AuthErr> {
     // Snapshot once: a settings change during consent cannot change the URI
     // or verifier sent for this authorization code.
     let redirect = validated_redirect(crate::setting(REDIRECT_KEY).as_deref()).map_err(AuthErr::Failure)?;
-    let scope_sets: [&[&str]; 2] = [&["rpc", "rpc.voice.read", "rpc.voice.write"], &["rpc", "rpc.voice.read"]];
-    for (attempt, scopes) in scope_sets.iter().enumerate() {
-        let verifier = b64url(&random_bytes(32));
-        let challenge = b64url(&sha256(verifier.as_bytes()));
-        let args = authorization_args(id, scopes, &challenge, &redirect);
-        match c.request("AUTHORIZE", &args, None, Duration::from_secs(180)) {
-            Ok(d) => {
-                let Some(code) = d.get("code").str().filter(|v| !v.is_empty()) else {
-                    crate::log("Discord RPC: AUTHORIZE без кода");
-                    return Err(AuthErr::Failure(AuthIssue::Other));
-                };
-                return exchange_code(id, code, &verifier, &redirect).map_err(AuthErr::Failure);
-            }
-            Err(RpcErr::Rpc(code, msg)) => {
-                let issue = classify_oauth_error(&msg);
-                crate::log(&format!("Discord RPC: AUTHORIZE ({code}): {}", issue.label()));
-                // Only an explicit scope failure is eligible for the existing
-                // read-only fallback. Never retry a rejected/cancelled dialog.
-                if issue == AuthIssue::ScopeNotApproved && attempt + 1 < scope_sets.len() {
-                    continue;
-                }
-                return Err(AuthErr::Failure(issue));
-            }
-            Err(RpcErr::Timeout) => {
-                crate::log("Discord RPC: окно подтверждения не дождалось ответа");
-                return Err(AuthErr::Failure(AuthIssue::TimedOut));
-            }
-            Err(_) => return Err(AuthErr::Io),
+    let scopes = ["rpc","rpc.voice.read","rpc.voice.write"];
+    let verifier = b64url(&random_bytes(32));
+    let challenge = b64url(&sha256(verifier.as_bytes()));
+    let args = authorization_args(id, &scopes, &challenge);
+    // One explicit authorization request. Do not try another redirect or
+    // another scope set after Discord/user refuses access.
+    match c.request("AUTHORIZE", &args, None, Duration::from_secs(180)) {
+        Ok(d) => {
+            let Some(code) = d.get("code").str().filter(|v| !v.is_empty()) else {
+                crate::log("Discord RPC: AUTHORIZE без кода");
+                return Err(AuthErr::Failure(AuthIssue::Other));
+            };
+            exchange_code(id, code, &verifier, &redirect).map_err(AuthErr::Failure)
         }
+        Err(RpcErr::Rpc(code, msg)) => {
+            let issue = classify_rpc_authorize_error(code,&msg);
+            crate::log(&format!("Discord RPC: AUTHORIZE ({code}): {}", issue.label()));
+            Err(AuthErr::Failure(issue))
+        }
+        Err(RpcErr::Timeout) => {
+            crate::log("Discord RPC: окно подтверждения не дождалось ответа");
+            Err(AuthErr::Failure(AuthIssue::TimedOut))
+        }
+        Err(_) => Err(AuthErr::Io),
     }
-    Err(AuthErr::Failure(AuthIssue::ScopeNotApproved))
 }
-
 struct Token {
     access: String,
     refresh: String,
@@ -945,6 +1033,7 @@ fn secret() -> Option<String> {
     Some(raw)
 }
 
+#[cfg(test)]
 fn redact(mut text: String, secrets: &[&str]) -> String {
     for s in secrets.iter().map(|s| s.trim()).filter(|s| s.len() >= 4) {
         text = text.replace(s, "***");
@@ -1171,32 +1260,41 @@ unsafe extern "system" {
     fn OpenClipboard(hwnd: *mut c_void) -> i32;
     fn CloseClipboard() -> i32;
     fn GetClipboardData(format: u32) -> *mut c_void;
+    fn EmptyClipboard() -> i32;
+    fn SetClipboardData(format:u32, handle:*mut c_void) -> *mut c_void;
+    fn GetActiveWindow() -> *mut c_void;
 }
 
 #[link(name = "kernel32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
 unsafe extern "system" {
     fn GlobalLock(h: *mut c_void) -> *mut c_void;
     fn GlobalUnlock(h: *mut c_void) -> i32;
+    fn GlobalSize(h:*mut c_void)->usize;
+    fn GlobalAlloc(flags:u32,bytes:usize)->*mut c_void;
+    fn GlobalFree(h:*mut c_void)->*mut c_void;
 }
 
 /// Текст из буфера обмена (CF_UNICODETEXT).
 pub fn clipboard_text() -> Option<String> {
     const CF_UNICODETEXT: u32 = 13;
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return None;
-        }
-        let mut out = None;
-        let h = GetClipboardData(CF_UNICODETEXT);
+        if OpenClipboard(std::ptr::null_mut()) == 0 {return None;}
+        let h=GetClipboardData(CF_UNICODETEXT);
+        let mut out=None;
         if !h.is_null() {
-            let p = GlobalLock(h) as *const u16;
-            if !p.is_null() {
-                let mut n = 0usize;
-                while n < 4096 && *p.add(n) != 0 {
-                    n += 1;
+            // Validate actual allocated size, then bound scan; reject truncation
+            // and unterminated UTF16 instead of reading outside clipboard memory.
+            let bytes=GlobalSize(h);
+            let n=(bytes/2).min(4097);
+            if n>0 {
+                let p=GlobalLock(h) as *const u16;
+                if !p.is_null() {
+                    let span=std::slice::from_raw_parts(p,n);
+                    if let Some(end)=span.iter().position(|u|*u==0) {
+                        out=String::from_utf16(&span[..end]).ok();
+                    }
+                    GlobalUnlock(h);
                 }
-                out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, n)));
-                GlobalUnlock(h);
             }
         }
         CloseClipboard();
@@ -1204,6 +1302,27 @@ pub fn clipboard_text() -> Option<String> {
     }
 }
 
+fn write_clipboard_text(text:&str)->bool {
+    const CF_UNICODETEXT:u32=13;
+    const GMEM_MOVEABLE:u32=2;
+    let utf16:Vec<u16>=text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let owner=GetActiveWindow();
+        if owner.is_null(){return false}
+        let block=GlobalAlloc(GMEM_MOVEABLE,utf16.len()*2);
+        if block.is_null(){return false}
+        let p=GlobalLock(block) as *mut u16;
+        if p.is_null(){GlobalFree(block);return false}
+        std::ptr::copy_nonoverlapping(utf16.as_ptr(),p,utf16.len());
+        GlobalUnlock(block);
+        if OpenClipboard(owner)==0{GlobalFree(block);return false}
+        let ok=EmptyClipboard()!=0 && !SetClipboardData(CF_UNICODETEXT,block).is_null();
+        CloseClipboard();
+        // Windows owns the movable allocation only after a successful transfer.
+        if !ok{GlobalFree(block);}
+        ok
+    }
+}
 /// Вытащить ID приложения (17-20 цифр) из текста, например из ссылки Developer Portal.
 pub fn parse_client_id(text: &str) -> Option<String> {
     text.split(|c: char| !c.is_ascii_digit()).find(|s| (17..=20).contains(&s.len())).map(str::to_string)
@@ -1522,18 +1641,54 @@ mod tests {
         for bad in ["http://example.test", "https://", "https://user@localhost", "http://localhost:0", "http://localhost:99999", "http://localhost.evil.test", "https://example.test/#bad", "https://example.test/hi there"] {
             assert_eq!(validated_redirect(Some(bad)), Err(AuthIssue::InvalidRedirectSetting), "{bad}");
         }
-        let args = json::parse(&authorization_args("123", &["rpc", "rpc.voice.read"], "test-challenge", &redirect)).unwrap();
+        let args = json::parse(&authorization_args("123", &["rpc", "rpc.voice.read"], "test-challenge")).unwrap();
         let form = exchange_form("123", "test-code", "test-verifier", &redirect);
-        assert_eq!(args.get("redirect_uri").str(), Some(redirect.as_str()));
+        assert!(args.get("redirect_uri").str().is_none());
+        assert_eq!(args.get("response_type").str(),Some("code"));
         assert_eq!(form.iter().find(|(k, _)| *k == "redirect_uri").map(|(_, v)| v.as_str()), Some(redirect.as_str()));
         assert_eq!(args.get("code_challenge_method").str(), Some("S256"));
         assert_eq!(form.iter().find(|(k, _)| *k == "code_verifier").map(|(_, v)| v.as_str()), Some("test-verifier"));
     }
 
     #[test]
+    fn qa28_discord_redirect_exact_and_safe_for_clipboard() {
+        for uri in ["http://localhost","http://localhost/","http://127.0.0.1:8765/callback","https://example.test/Return%20Path"]{
+            assert_eq!(redirect_for_ui(Some(uri)).unwrap(),uri);
+            let form=exchange_form("123","synthetic-code","synthetic-verifier",uri);
+            assert_eq!(form.iter().find(|(k,_)|*k=="redirect_uri").map(|(_,v)|v.as_str()),Some(uri));
+        }
+        assert_eq!(redirect_for_ui(None).unwrap(),DEFAULT_REDIRECT);
+        assert!(redirect_for_ui(Some("http://localhost/?code=synthetic")).is_err());
+        assert!(redirect_for_ui(Some("http://localhost/#access_token=synthetic")).is_err());
+        assert!(redirect_for_ui(Some("http://example.test/")).is_err());
+    }
+
+    #[test]
+    fn qa28_discord_ipc_authorize_has_no_redirect_and_precise_categories() {
+        let payload=json::parse(&authorization_args("123",&["rpc","rpc.voice.read","rpc.voice.write"],"challenge")).unwrap();
+        assert_eq!(payload.get("response_type").str(),Some("code"));
+        assert_eq!(payload.get("code_challenge_method").str(),Some("S256"));
+        assert!(payload.get("redirect_uri").str().is_none());
+        for (msg,issue) in [
+            ("Redirect URI cannot be used in the RPC OAuth2 Authorization flow",AuthIssue::RedirectNotAllowedInRpc),
+            ("Missing redirect_uri",AuthIssue::MissingRedirect),
+            ("redirect_uri_mismatch",AuthIssue::UnregisteredRedirect),
+            ("malformed redirect URI",AuthIssue::InvalidRedirectUrl),
+            ("invalid application type",AuthIssue::InvalidApplicationType),
+            ("access_denied",AuthIssue::AccessDenied),
+            ("User denied requested scopes",AuthIssue::Cancelled),
+            ("invalid_scope: rpc requires approved partner access",AuthIssue::ScopeNotApproved),
+        ]{assert_eq!(classify_oauth_error(msg),issue);}
+        assert_eq!(classify_rpc_authorize_error(4006,""),AuthIssue::ScopeNotApproved);
+        assert_eq!(classify_rpc_authorize_error(4007,""),AuthIssue::InvalidClient);
+        assert_eq!(classify_rpc_authorize_error(4008,""),AuthIssue::InvalidOrigin);
+        assert_eq!(classify_rpc_authorize_error(5000,""),AuthIssue::Other);
+    }
+
+    #[test]
     fn qa27_discord_auth_failures_are_distinct() {
         assert_eq!(classify_oauth_error("OAuth2 invalid_request Missing redirect_uri"), AuthIssue::MissingRedirect);
-        assert_eq!(classify_oauth_error("Invalid OAuth2 redirect_uri"), AuthIssue::UnregisteredRedirect);
+        assert_eq!(classify_oauth_error("Invalid OAuth2 redirect_uri"), AuthIssue::RedirectRejected);
         assert_eq!(classify_oauth_error("invalid_scope rpc.voice.read"), AuthIssue::ScopeNotApproved);
         assert_eq!(classify_oauth_error("User denied requested scopes"), AuthIssue::Cancelled);
         assert_eq!(classify_oauth_error("invalid_client"), AuthIssue::InvalidClient);

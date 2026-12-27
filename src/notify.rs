@@ -735,8 +735,8 @@ impl St {
             d.DrawLine(pt(-3.0, -3.0), pt(3.0, 3.0), ink, 1.65, None);
             d.DrawLine(pt(-3.0, 3.0), pt(3.0, -3.0), ink, 1.65, None);
         }
-        self.text(&b.app, &self.f.app, rect(tx, top + 9.0, time_right - 52.0, top + 25.0), color(1.0, 1.0, 1.0, 0.6));
-        self.text("сейчас", &self.f.time, rect(time_right - 52.0, top + 9.0, time_right, top + 25.0), color(1.0, 1.0, 1.0, 0.5));
+        self.text(&b.app, &self.f.app, rect(tx, top + 9.0, time_right - 52.0, top + 25.0), color(1.0, 1.0, 1.0, if self.glass.style == GlassStyle::Liquid { 0.65 } else { 0.6 }));
+        self.text("сейчас", &self.f.time, rect(time_right - 52.0, top + 9.0, time_right, top + 25.0), color(1.0, 1.0, 1.0, if self.glass.style == GlassStyle::Liquid { 0.65 } else { 0.5 }));
         let (title_top, body_top) = (top + 25.0, top + 44.0);
         self.text(&b.title, &self.f.title, rect(tx, title_top, tr, title_top + 19.0), color(1.0, 1.0, 1.0, 0.96));
         if !b.body.is_empty() {
@@ -876,7 +876,8 @@ pub fn reload_settings() {
     STATE.with(|c| {
         if let Ok(mut g) = c.try_borrow_mut() {
             if let Some(st) = g.as_mut() {
-                st.need_frame |= st.glass.reload(&st.g, st.hwnd, glass_style("notify"));
+                let style = glass_style("notify");
+                st.need_frame |= st.glass.reload(&st.g, st.hwnd, style) || style == GlassStyle::Liquid;
                 if !on {
                     // Показанные баннеры доигрывают уход.
                     for b in st.banners.iter_mut() {
@@ -1731,7 +1732,8 @@ fn create_dialog(request: DialogRequest) -> Result<UpdateDialog> {
 fn reload_dialog_glass() {
     DIALOG.with(|d| {
         if let Some(st) = d.borrow_mut().as_mut() {
-            st.dirty |= st.glass.reload(&st.g, st.hwnd, glass_style("dialog"));
+            let style = glass_style("dialog");
+            st.dirty |= st.glass.reload(&st.g, st.hwnd, style) || style == GlassStyle::Liquid;
         }
     });
 }

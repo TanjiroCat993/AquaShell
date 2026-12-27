@@ -127,7 +127,7 @@ pub const SECTION_ABOUT: usize = 9;
 pub const SECTION_ICONS: usize = 10;
 pub const SECTION_PLUGINS: usize = 11;
 const N_SEC: usize = 12;
-const SECTIONS: [&str; N_SEC] = ["Чёлка", "Док", "Строка меню", "Пункт управления", "Стекло", "Экран блокировки", "Обои", "Светофоры", "Обновления", "Об AquaShell", "Иконки", "Плагины"];
+const SECTIONS: [&str; N_SEC] = ["Чёлка", "Док", "Строка меню", "Пункт управления", "Liquid Glass", "Экран блокировки", "Обои", "Светофоры", "Обновления", "Об AquaShell", "Иконки", "Плагины"];
 /// значки Segoe Fluent Icons
 const SECTION_GLYPH: [u16; N_SEC] = [0xE7F4, 0xE8A9, 0xE700, 0xE9E9, 0xE790, 0xE72E, 0xE91B, 0xE8A7, 0xE895, 0xE946, 0xECAA, 0xEA86];
 /// порядок разделов в сайдбаре сверху вниз
@@ -158,6 +158,44 @@ pub enum GlassStyle {
 }
 
 const GLASS_MODE_KEY: &str = "glass_mode";
+
+const LIQUID_KEYS: [&str; 3] = ["liquid_glass_matte", "liquid_glass_transparency", "liquid_glass_blur"];
+const LIQUID_DEFAULTS: [u8; 3] = [65, 15, 60];
+const LIQUID_DEFAULT_PACK: u32 = 65 | (15 << 8) | (60 << 16);
+#[cfg(not(test))]
+static LIQUID_CACHE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(LIQUID_DEFAULT_PACK);
+#[cfg(test)]
+thread_local! { static LIQUID_CACHE: Cell<u32> = const { Cell::new(LIQUID_DEFAULT_PACK) }; }
+
+fn liquid_percent(raw: Option<String>, default: u8) -> u8 {
+    raw.and_then(|v| v.trim().parse::<i32>().ok()).map(|v| v.clamp(0, 100) as u8).unwrap_or(default)
+}
+
+fn liquid_tuning(get: &dyn Fn(&str) -> Option<String>) -> [u8; 3] {
+    std::array::from_fn(|i| liquid_percent(get(LIQUID_KEYS[i]), LIQUID_DEFAULTS[i]))
+}
+
+/// One cached snapshot; shader rendering never reads settings.txt.
+pub(crate) fn refresh_liquid_glass_cache() {
+    let v = liquid_tuning(&store_get);
+    let pack = v[0] as u32 | ((v[1] as u32) << 8) | ((v[2] as u32) << 16);
+    #[cfg(not(test))]
+    LIQUID_CACHE.store(pack, std::sync::atomic::Ordering::Release);
+    #[cfg(test)]
+    LIQUID_CACHE.with(|c| c.set(pack));
+}
+
+fn liquid_cached() -> u32 {
+    #[cfg(not(test))]
+    { LIQUID_CACHE.load(std::sync::atomic::Ordering::Acquire) }
+    #[cfg(test)]
+    { LIQUID_CACHE.with(Cell::get) }
+}
+
+fn liquid_component(i: usize) -> f32 { ((liquid_cached() >> (i * 8)) & 0xff) as f32 / 100.0 }
+pub(crate) fn liquid_glass_matte() -> f32 { liquid_component(0) }
+pub(crate) fn liquid_glass_transparency() -> f32 { liquid_component(1) }
+pub(crate) fn liquid_glass_blur() -> f32 { liquid_component(2) }
 
 impl GlassStyle {
     fn from_key(key: &str) -> Option<Self> {
@@ -228,6 +266,8 @@ enum Id {
     NotchClaude,
     NotchAgents,
     DiscordId,
+    DiscordRedirectCopy,
+    DiscordRedirectPaste,
     DiscordConnect,
     Autostart,
     Menubar,
@@ -262,6 +302,10 @@ enum Id {
     DockLiquid,
     Accent,
     GlassMode,
+    LiquidMatte,
+    LiquidTransparency,
+    LiquidBlur,
+    LiquidReset,
     GlassWindowsVisible,
     GlassMenus,
     GlassPreview,
@@ -317,9 +361,9 @@ const N_ID: usize = Id::BannerRestart as usize + 1;
 const ALL: [Id; N_ID] = {
     use Id::*;
     [
-        NotchSize, NotchHover, NotchVolume, NotchVolumeMs, NotchWings, NotchAllScreens, NotchClick, NotchStyle, NotchWidth, NotchCalls, NotchMic, NotchOut, NotchLeave, NotchClaude, NotchAgents, DiscordId, DiscordConnect, Autostart, Menubar, MenubarAppMenus, MenubarDiscovery, MenubarReserve, MenubarHeight, DockSize, MagOn, DockMag,
+        NotchSize, NotchHover, NotchVolume, NotchVolumeMs, NotchWings, NotchAllScreens, NotchClick, NotchStyle, NotchWidth, NotchCalls, NotchMic, NotchOut, NotchLeave, NotchClaude, NotchAgents, DiscordId, DiscordRedirectCopy, DiscordRedirectPaste, DiscordConnect, Autostart, Menubar, MenubarAppMenus, MenubarDiscovery, MenubarReserve, MenubarHeight, DockSize, MagOn, DockMag,
         DockMode, DockSpacing, DockMargin, DockHideMode, DockHideAnim, DockHideDelay, DockMinAnim, DockMinAnimMs, DockLabels, DockBounce, DockDots, DockRunning, DockLock, DockSquareIcons, DockPreview, DockPreviewSize, DockPreviewDelay,
-        DockReserve, DockReservePx, DockHideTaskbar, DockVisible, DockLiquid, Accent, GlassMode, GlassWindowsVisible,
+        DockReserve, DockReservePx, DockHideTaskbar, DockVisible, DockLiquid, Accent, GlassMode, LiquidMatte, LiquidTransparency, LiquidBlur, LiquidReset, GlassWindowsVisible,
         GlassMenus, GlassPreview, GlassSettings, GlassAbout, GlassCalendar, GlassSound, GlassCcenter, GlassMixer, GlassNotify, GlassDialog,
         TrafficLights, TrafficLightsAll, WallpaperGuard, WallpaperGallery, WallpaperMine, WallpaperWindows, UpdateCheck, UpdateCheckNow, UpdateInstall, IconAppearance, IconScope, IconAccentSource, IconCustomColor, IconApplyScope, IconPack0, IconPack1, IconPack2, IconPack3, IconPack4, IconPack5, IconPack6, IconPack7, Lockscreen, LockSounds, StartupSound, VolumeTick, LockscreenPreview, PluginSurround, PluginClaude, PluginDiscord, PluginOpenSurround, PluginMixer, PluginOpenFolder, OpenFolder, Restart, Exit, CursorDiagnostics, BannerRestart,
     ]
@@ -423,6 +467,7 @@ const RAINBOW: [(f32, f32, f32); 7] = [(1.0, 0.271, 0.227), (1.0, 0.624, 0.039),
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Unit {
     Pct,
+    PercentPoints,
     Ms,
     Sec,
     Px,
@@ -468,7 +513,7 @@ fn spec(id: Id) -> Spec {
         // обёртка над той же настройкой, что и переключатель в «Чёлке»
         PluginClaude => tg("", true),
         PluginMixer => tg("surround_mixer", true),
-        DiscordId | DiscordConnect => Spec { key: "", kind: Kind::Action, restart: false },
+        DiscordId | DiscordRedirectCopy | DiscordRedirectPaste | DiscordConnect => Spec { key: "", kind: Kind::Action, restart: false },
         NotchMic | NotchOut | NotchLeave => Spec {
             key: match id {
                 NotchMic => DISCORD_MIC_KEY,
@@ -514,6 +559,10 @@ fn spec(id: Id) -> Spec {
         DockLiquid => tg("dock_liquid", true),
         Accent => Spec { key: "ui_accent", kind: Kind::Accent, restart: false },
         GlassMode => ch(GLASS_MODE_KEY, &GLASS_MODES, 0),
+        LiquidMatte => sl(LIQUID_KEYS[0], 0.0, 100.0, 1.0, LIQUID_DEFAULTS[0] as f32, Unit::PercentPoints),
+        LiquidTransparency => sl(LIQUID_KEYS[1], 0.0, 100.0, 1.0, LIQUID_DEFAULTS[1] as f32, Unit::PercentPoints),
+        LiquidBlur => sl(LIQUID_KEYS[2], 0.0, 100.0, 1.0, LIQUID_DEFAULTS[2] as f32, Unit::PercentPoints),
+        LiquidReset => Spec { key: "", kind: Kind::Action, restart: false },
         GlassWindowsVisible => tg("glass_windows_visible", false),
         GlassMenus => ch("glass_menus", &GLASS_STYLES, 0),
         GlassPreview => ch("glass_preview", &GLASS_STYLES, 0),
@@ -579,6 +628,7 @@ impl Values {
                 // тот же ключ, что у «Показывать работу Claude в чёлке»
                 Kind::Toggle(d) if id == Id::PluginClaude => flag("island_claude", d) as i32 as f32,
                 Kind::Toggle(d) => flag(sp.key, d) as i32 as f32,
+                Kind::Slider { unit: Unit::PercentPoints, def, .. } => liquid_percent(get(sp.key), def as u8) as f32,
                 Kind::Slider { lo, hi, def, .. } => num(sp.key).unwrap_or(def).clamp(lo, hi),
                 Kind::Choice(..) if id == Id::GlassMode => glass_mode(get).choice() as f32,
                 Kind::Choice(opts, d) => {
@@ -728,6 +778,7 @@ impl Values {
         };
         match unit {
             Unit::Pct => format!("{}%", (v * 100.0).round() as i32),
+            Unit::PercentPoints => format!("{}%", v.round() as i32),
             Unit::Ms => format!("{} мс", v.round() as i32),
             Unit::Sec => format!("{:.1} с", v / 1000.0).replace('.', ","),
             Unit::Px => format!("{} px", v.round() as i32),
@@ -790,6 +841,9 @@ fn persist(id: Id, v: &Values) -> bool {
         },
     };
     if saved {
+        if matches!(id, Id::LiquidMatte | Id::LiquidTransparency | Id::LiquidBlur) {
+            refresh_liquid_glass_cache();
+        }
         notify_changed();
         #[cfg(not(test))]
         if matches!(id, Id::DockSquareIcons | Id::IconAppearance | Id::IconAccentSource | Id::IconScope) {
@@ -801,9 +855,22 @@ fn persist(id: Id, v: &Values) -> bool {
     saved
 }
 
+/// Reset only the three Liquid Glass tuning values, not the chosen styles,
+/// per-window overrides, capture privacy, wallpaper or application settings.
+fn reset_liquid_values(v: &mut Values) {
+    for (i, id) in [Id::LiquidMatte, Id::LiquidTransparency, Id::LiquidBlur].into_iter().enumerate() {
+        let _ = store_set(LIQUID_KEYS[i], &LIQUID_DEFAULTS[i].to_string());
+        v.v[id.idx()] = liquid_percent(store_get(LIQUID_KEYS[i]), LIQUID_DEFAULTS[i]) as f32;
+    }
+    refresh_liquid_glass_cache();
+    notify_changed();
+}
+
 thread_local! {
     /// «Вставить» ID приложения Discord: в буфере обмена не нашлось ID
     static DISCORD_CLIP_FAIL: Cell<bool> = const { Cell::new(false) };
+    // 0 = idle; 1/2 = copied/valid paste; -1/-2 = copy/validation failure.
+    static DISCORD_REDIRECT_FEEDBACK: Cell<i8> = const { Cell::new(0) };
 }
 
 // ---------------- хранилище (в тестах: отдельный временный файл) ----------------
@@ -1030,7 +1097,7 @@ fn row_glyph(ctl: Ctl) -> Option<u16> {
         NotchHover => 0xE916,
         NotchVolume | NotchVolumeMs | VolumeTick => 0xE767,
         NotchWings | LockSounds | StartupSound => 0xE8D6,
-        NotchCalls | DiscordId | DiscordConnect => 0xE717,
+        NotchCalls | DiscordId | DiscordRedirectCopy | DiscordRedirectPaste | DiscordConnect => 0xE717,
         NotchClaude | NotchAgents | PluginClaude => 0xE943,
         PluginSurround | PluginOpenSurround => 0xE767,
         PluginMixer => 0xE9E9,
@@ -1063,6 +1130,7 @@ struct Lay {
     /// мелкие пояснения под карточками
     notes: Vec<(f32, &'static str)>,
     rows: Vec<Row>,
+    liquid_sample: Option<f32>,
     bottom: f32,
 }
 
@@ -1113,6 +1181,12 @@ impl Builder {
         self.lay.groups.push((self.start, self.y));
         self.y += GROUP_GAP;
     }
+    fn liquid_sample(&mut self) {
+        self.lay.heads.push((self.y, "Живой предпросмотр Liquid Glass"));
+        self.y += HEAD_H;
+        self.lay.liquid_sample = Some(self.y);
+        self.y += 98.0 + GROUP_GAP;
+    }
     /// пояснение под только что закрытой карточкой
     fn note(&mut self, t: &'static str) {
         self.y -= GROUP_GAP;
@@ -1151,8 +1225,11 @@ fn layout(section: usize) -> Lay {
             b.note("Назначьте такие же сочетания в Discord в разделе «Горячие клавиши»");
             b.card(Some("Discord напрямую"));
             b.row("Discord: ID приложения", Some("Не задан"), Ctl::Button(DiscordId, "Вставить", Tone::Plain));
+            b.row("OAuth2 Redirect URI", Some("Точный адрес для Discord Developer Portal"), Ctl::Button(DiscordRedirectCopy, "Копировать", Tone::Plain));
+            b.row("Другой зарегистрированный URI", Some("Скопируйте точное значение из OAuth2 Redirects"), Ctl::Button(DiscordRedirectPaste, "Вставить", Tone::Plain));
             b.row("Подключить Discord", Some("Не подключено"), Ctl::Button(DiscordConnect, "Подключить", Tone::Plain));
             b.end();
+            b.note("OAuth2 → Redirects: добавьте адрес точно как указан выше.");
             b.note("Скопируйте Application ID в Discord Developer Portal и нажмите «Вставить»");
             b.card(Some("Экраны и мышь"));
             b.row("Чёлка на всех экранах", None, Ctl::Toggle(NotchAllScreens));
@@ -1245,24 +1322,36 @@ fn layout(section: usize) -> Lay {
             b.row("Панель звука", Some("Стекло или обычный фон окна"), Ctl::Drop(GlassSound));
             b.row("Уведомления", Some("Стекло или обычный фон окна"), Ctl::Drop(GlassNotify));
             b.end();
-            b.note("Как рисуется фон: «Как выбрано выше» берёт общий вид из раздела «Стекло»");
+            b.note("Как рисуется фон: «Как выбрано выше» берёт общий вид из раздела «Liquid Glass»");
         }
         SECTION_GLASS => {
-            b.card(None);
-            // подпись под названием: имя выбранного цвета (рисуется на лету)
-            b.row("Цвет акцента", Some(""), Ctl::Accent(Accent));
+            b.liquid_sample();
+            b.note("Синтетический фон • не снимок ваших окон или обоев");
+            b.card(Some("Параметры Liquid Glass"));
+            b.row("Матовость", Some("Приглушает цвет фона, повышает читаемость"), Ctl::Slider(LiquidMatte));
+            b.row("Прозрачность", Some("Меняет видимость фона; сохраняет читаемость"), Ctl::Slider(LiquidTransparency));
+            b.row("Размытие", Some("Рассеивание при свежем захвате фона"), Ctl::Slider(LiquidBlur));
+            b.row("Стандартные параметры", Some("Матовость 65%, прозрачность 15%, размытие 60%"), Ctl::Button(LiquidReset, "Сбросить", Tone::Plain));
             b.end();
-            b.note("Цвет переключателей, ползунков и выделения");
-            b.card(None);
+            b.note("Только панели Liquid Glass. Матовое и обычное стекло не меняются.");
+            b.card(Some("Общий вид"));
             b.row("Стекло", Some("Общий вид окон и панелей AquaShell"), Ctl::Drop(GlassMode));
+            b.row("Цвет акцента", Some(""), Ctl::Accent(Accent));
             b.row(
                 "Разрешить снимки экрана окон AquaShell",
                 Some("Сейчас окна настроек скрыты от скриншотов и записи экрана, чтобы стекло преломляло живой фон. Включите, чтобы их можно было сфотографировать: стекло будет брать фон из обоев"),
                 Ctl::Toggle(GlassWindowsVisible),
             );
             b.end();
-            b.card(Some("Подробно"));
+            b.card(Some("Меню и уведомления"));
             b.row("Контекстные меню", None, Ctl::Drop(GlassMenus));
+            b.row("Уведомления", None, Ctl::Drop(GlassNotify));
+            b.row("Центр управления", None, Ctl::Drop(GlassCcenter));
+            b.row("Микшер громкости", None, Ctl::Drop(GlassMixer));
+            b.row("Панель звука", None, Ctl::Drop(GlassSound));
+            b.end();
+            b.card(Some("Док и другие окна"));
+            b.row("Жидкое стекло в доке при наведении", Some("Эффект дока настраивается отдельно"), Ctl::Toggle(DockLiquid));
             b.row("Превью окон в доке", None, Ctl::Drop(GlassPreview));
             b.row("Окно настроек", None, Ctl::Drop(GlassSettings));
             b.row("Об этом ПК", None, Ctl::Drop(GlassAbout));
@@ -1746,6 +1835,8 @@ struct Res {
     banner_tw: f32,
     /// превью наборов иконок (id набора -> картинка), читаются один раз
     pack_bmp: RefCell<std::collections::HashMap<String, Option<ID2D1Bitmap1>>>,
+    /// Dedicated synthetic input; never reuses or overwrites the real backdrop.
+    liquid_preview: RefCell<Option<Option<DockGlass>>>,
 }
 
 fn icon_family() -> PCWSTR {
@@ -1975,7 +2066,7 @@ impl Res {
         }
         let banner_tw = measure(dw, &f.text, BANNER_TEXT);
         t.res = ms_since(t0);
-        Ok(Res { g, glass, outside_panel, brush, rim, lights, round, fade, panel, f, bw, pop_w, banner_tw, pack_bmp: RefCell::new(Default::default()) })
+        Ok(Res { g, glass, outside_panel, brush, rim, lights, round, fade, panel, f, bw, pop_w, banner_tw, pack_bmp: RefCell::new(Default::default()), liquid_preview: RefCell::new(None) })
     }
 
     fn color(&self, c: D2D1_COLOR_F) -> &ID2D1SolidColorBrush {
@@ -2594,6 +2685,9 @@ impl St {
             self.appearance = appearance;
             self.need_frame = true;
         }
+        if self.appearance.style == GlassStyle::Liquid {
+            self.need_frame = true;
+        }
         if self.drag.is_some() {
             return;
         }
@@ -2815,6 +2909,11 @@ impl St {
                 Id::Restart | Id::BannerRestart => self.close(After::Restart, post),
                 Id::Exit => self.close(After::Quit, post),
                 Id::OpenFolder => post.open_folder = true,
+                Id::LiquidReset => {
+                    reset_liquid_values(&mut self.vals);
+                    self.sync(false);
+                    self.need_frame = true;
+                }
                 Id::WallpaperGallery => crate::wallguard::open_gallery(),
                 Id::WallpaperMine => crate::wallguard::open_my_wallpapers(),
                 Id::WallpaperWindows => crate::wallguard::open_windows_background(),
@@ -2836,6 +2935,16 @@ impl St {
                         notify_changed();
                         crate::discordrpc::reload();
                     }
+                }
+                Id::DiscordRedirectCopy => {
+                    let ok = crate::discordrpc::copy_redirect_uri();
+                    DISCORD_REDIRECT_FEEDBACK.with(|v| v.set(if ok { 1 } else { -1 }));
+                    self.need_frame = true;
+                }
+                Id::DiscordRedirectPaste => {
+                    let ok = crate::discordrpc::paste_redirect_uri();
+                    DISCORD_REDIRECT_FEEDBACK.with(|v| v.set(if ok { 2 } else { -2 }));
+                    self.need_frame = true;
                 }
                 Id::DiscordConnect => crate::discordrpc::connect(),
                 _ if id.pack_slot().is_some() => {
@@ -3044,6 +3153,24 @@ impl St {
             crate::log(&format!("настройки: EndDraw: {e}"));
             return false;
         }
+        if let Some(y) = self.lay.liquid_sample.filter(|_| !self.searching() && self.popup.is_none() && self.content_a.value > 0.99) {
+            let y = y - self.scroll.value;
+            // Do not paint over sticky headers or outside the content viewport.
+            if y >= VIEW_TOP + 6.0 && y + 98.0 <= PH - 16.0 && op > 0.95 {
+                let mut preview = res.liquid_preview.borrow_mut();
+                if preview.is_none() {
+                    let shader = DockGlass::new(&res.g).ok().filter(|shader| shader.backdrop_from_preview(&res.g));
+                    *preview = Some(shader);
+                }
+                if let Some(shader) = preview.as_ref().and_then(Option::as_ref) {
+                    let panel = glass_panel(base, rect(CL + 8.0, y + 8.0, CR - 8.0, y + 90.0), 16.0, &params);
+                    shader.draw_popup_preview(&res.g, &panel,
+                        self.vals.slider(Id::LiquidMatte) / 100.0,
+                        self.vals.slider(Id::LiquidTransparency) / 100.0,
+                        self.vals.slider(Id::LiquidBlur) / 100.0);
+                }
+            }
+        }
         if present {
             res.g.present();
         }
@@ -3218,6 +3345,12 @@ impl St {
             res.fill_rr(rc, CARD_R, card);
             res.rim_rr(rc, CARD_R, 0.55, lw);
         }
+        if let Some(y) = lay.liquid_sample {
+            let rc = rect(CL + 8.0, y + 8.0, CR - 8.0, y + 90.0);
+            res.fill_rr(rc, 16.0, color(0.10, 0.11, 0.14, 0.92));
+            res.rim_rr(rc, 16.0, 0.75, lw);
+            res.text("Предпросмотр", &res.f.head, rect(rc.left + 16.0, y + 26.0, rc.right - 12.0, y + 56.0), white(0.70));
+        }
         for &(y, t) in &lay.heads {
             res.text(t, &res.f.head, rect(CL + 4.0, y + 4.0, CR, y + HEAD_H - 4.0), white(0.80));
         }
@@ -3272,6 +3405,17 @@ impl St {
                     };
                     Some(status_text.as_str())
                 }
+                Ctl::Button(Id::DiscordRedirectCopy, ..) => {
+                    status_text = crate::discordrpc::redirect_uri_display();
+                    Some(status_text.as_str())
+                }
+                Ctl::Button(Id::DiscordRedirectPaste, ..) => match DISCORD_REDIRECT_FEEDBACK.with(Cell::get) {
+                    1 => Some("Адрес скопирован"),
+                    2 => Some("Адрес сохранён. Теперь нажмите «Подключить»"),
+                    -1 => Some("Не удалось скопировать URI"),
+                    -2 => Some("В буфере нет допустимого Redirect URI"),
+                    _ => row.caption.as_deref(),
+                },
                 Ctl::Button(Id::DiscordConnect, ..) => Some(crate::discordrpc::status_text()),
                 Ctl::Drop(Id::PluginSurround) => {
                     status_text = plugin_caption(crate::plugins::ID_SURROUND);
@@ -4566,6 +4710,40 @@ pub(crate) mod tests {
         p
     }
 
+    #[test]
+    fn qa28_liquid_settings_defaults_live_cache_and_reset() {
+        let p = temp_store("qa28_liquid_settings");
+        std::fs::write(&p, "glass_mode=plain\nglass_notify=frosted\ndock_liquid=0\nliquid_glass_matte=31\nliquid_glass_transparency=101\nliquid_glass_blur=NaN\n").unwrap();
+        refresh_liquid_glass_cache();
+        let mut v = Values::load(&store_get, false);
+        assert_eq!(v.slider_text(Id::LiquidMatte), "31%");
+        assert_eq!(v.slider_text(Id::LiquidTransparency), "100%");
+        assert_eq!(v.slider_text(Id::LiquidBlur), "60%");
+        assert!((liquid_glass_matte() - 0.31).abs() < 0.001);
+        assert_eq!(liquid_glass_transparency(), 1.0);
+        assert!((liquid_glass_blur() - 0.60).abs() < 0.001);
+        assert!(v.set_slider_t(Id::LiquidMatte, 0.82));
+        assert!(persist(Id::LiquidMatte, &v));
+        assert_eq!(store_get(LIQUID_KEYS[0]).as_deref(), Some("82"));
+        assert!((liquid_glass_matte() - 0.82).abs() < 0.001);
+        reset_liquid_values(&mut v);
+        assert_eq!(liquid_tuning(&store_get), LIQUID_DEFAULTS);
+        assert_eq!(glass_style("notify"), GlassStyle::Frosted);
+        assert_eq!(glass_style("menus"), GlassStyle::Plain);
+        assert_eq!(store_get("dock_liquid").as_deref(), Some("0"));
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn qa28_liquid_section_has_preview_controls() {
+        let panel = layout(SECTION_GLASS);
+        assert!(panel.liquid_sample.is_some());
+        for id in [Id::LiquidMatte, Id::LiquidTransparency, Id::LiquidBlur, Id::LiquidReset] {
+            assert_eq!(panel.rows.iter().filter(|row| row.ctl.id() == Some(id)).count(), 1);
+        }
+        assert_eq!(SECTIONS[SECTION_GLASS], "Liquid Glass");
+    }
+
     // Smoke only on a private desktop created by the external QA harness.
     // The test itself neither creates nor switches the interactive desktop.
     pub(crate) fn require_private_settings_desktop() {
@@ -4639,6 +4817,78 @@ pub(crate) mod tests {
         }
     }
 
+
+    #[test]
+    #[ignore = "requires an externally prepared private AquaShellQA desktop"]
+    fn qa28_private_liquid_preview() {
+        require_private_settings_desktop();
+        assert!(!is_open(), "unexpected prior settings state");
+        let path = temp_store("qa28_private_liquid_preview");
+        // Main settings panel is Plain; only the separate synthetic shader
+        // draws the preview, so neither wallpaper nor WGC input is needed.
+        std::fs::write(&path, "glass_mode=plain\nglass_settings=plain\n").expect("test store");
+        refresh_liquid_glass_cache();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                kill_now();
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path);
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let hinst: HINSTANCE = GetModuleHandleW(None).expect("module").into();
+            open(hinst, SECTION_GLASS);
+        }
+        assert!(is_open(), "settings did not open on private desktop");
+        STATE.with(|slot| {
+            let mut state = slot.borrow_mut();
+            let st = state.as_mut().expect("settings state");
+            assert_eq!(st.section, SECTION_GLASS);
+            assert!(unsafe { IsWindowVisible(st.hwnd).as_bool() });
+            assert!(!st.appearance.live());
+            assert!(!st.appearance.wallpaper());
+            assert!(!st.backdrop_pending);
+            st.op.snap(1.0);
+            st.sc.snap(1.0);
+            st.content_a.snap(1.0);
+            st.scroll.snap(0.0);
+            assert!(st.render(false), "initial preview frame failed");
+            let r = st.res.as_ref().expect("settings renderer");
+            assert!(
+                r.liquid_preview.borrow().as_ref().is_some_and(|p| p.is_some()),
+                "dedicated synthetic preview shader did not initialize"
+            );
+            let w = r.g.w as usize;
+            let h = r.g.h as usize;
+            let sample_y = st.lay.liquid_sample.expect("preview layout slot");
+            let left = w as f32 / 2.0 - PW * st.s / 2.0;
+            let top = h as f32 / 2.0 - PH * st.s / 2.0;
+            let x0 = (left + (CL + 30.0) * st.s).round().max(0.0) as usize;
+            let y0 = (top + (sample_y + 22.0) * st.s).round().max(0.0) as usize;
+            let x1 = ((left + (CR - 30.0) * st.s).round() as usize).min(w);
+            let y1 = ((top + (sample_y + 78.0) * st.s).round() as usize).min(h);
+            assert!(x1 > x0 && y1 > y0);
+            let before = read_back(&r.g);
+            let track = ctl_rect(st.row_of(Id::LiquidMatte).expect("matte row"), &st.bw());
+            st.drag_slider(Id::LiquidMatte, track.left + 0.05 * (track.right - track.left));
+            assert_eq!(store_get(LIQUID_KEYS[0]).as_deref(), Some("5"));
+            assert!((liquid_glass_matte() - 0.05).abs() < 0.001);
+            assert!(st.render(false), "changed preview frame failed");
+            let after = read_back(&st.res.as_ref().expect("settings renderer").g);
+            let mut changed = 0usize;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = (y * w + x) * 4;
+                    if before[i..i+4] != after[i..i+4] { changed += 1; }
+                }
+            }
+            assert!(changed > 20, "synthetic preview pixels did not respond to matte");
+            assert!(!st.backdrop_pending);
+            assert_eq!(glass_style("settings"), GlassStyle::Plain);
+        });
+    }
 
     fn notified() -> u32 {
         TEST_NOTIFY.with(|n| n.get())

@@ -1201,6 +1201,8 @@ pub(crate) fn reload_appearance() {
             }
             st.appearance = appearance;
             st.need_frame = true;
+        } else if appearance.style == GlassStyle::Liquid {
+            st.need_frame = true;
         }
     });
 }

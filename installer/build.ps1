@@ -1,13 +1,15 @@
 [CmdletBinding()]
 param(
-  [Parameter()][ValidatePattern('^\d+\.\d+\.\d+(\.\d+)?$')][string]$Version = '0.9.2',
+  [Parameter()][ValidatePattern('^\d+\.\d+\.\d+(\.\d+)?$')][string]$Version = '0.9.3',
   [Parameter()][string]$AppExe,
   [Parameter()][string]$AgentDoc,
   [Parameter()][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$ExpectedAppSha256,
-  [Parameter()][switch]$Qa
+  [Parameter()][switch]$Qa,
+  [Parameter()][switch]$CompileQaOnly
 )
 $ErrorActionPreference='Stop'
 $Root=$PSScriptRoot
+if($CompileQaOnly -and !$Qa){throw '-CompileQaOnly requires -Qa; production builds are unchanged.'}
 $Csc=Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if(-not (Test-Path -LiteralPath $Csc)){throw 'Missing Windows .NET Framework 4 compiler.'}
 $Output=Join-Path $Root $(if($Qa){'out-qa'}else{'dist-'+$Version})
@@ -64,17 +66,17 @@ $resourceArgs=@($names | ForEach-Object {'/resource:'+(Join-Path $Payload $_)+',
 $Setup=Join-Path $Output ('AquaShell-Setup-'+$Version+'.exe')
 $flags=@(); if($Qa){$flags+='QA'}
 Compile $Setup 'AquaShell — установка' $Hashes $flags $resourceArgs
-if($Qa){
+if($Qa -and !$CompileQaOnly){
     $verify=Start-Process -FilePath $Setup -ArgumentList '--verify-package' -WindowStyle Hidden -Wait -PassThru
     if($verify.ExitCode -ne 0){throw 'Package resource verification failed.'}
 }
-if($Qa){
+if($Qa -and !$CompileQaOnly){
     $test=Start-Process -FilePath $Setup -ArgumentList @('--self-test',('"'+$Output+'"')) -WindowStyle Hidden -Wait -PassThru
     Get-Content -LiteralPath (Join-Path $Output 'self-test.txt') -Encoding UTF8
     if($test.ExitCode -ne 0){throw "QA failed: $($test.ExitCode)"}
     $preview=Start-Process -FilePath $Setup -ArgumentList @('--preview',('"'+$Output+'"')) -WindowStyle Hidden -Wait -PassThru
     if($preview.ExitCode -ne 0){throw "Preview failed: $($preview.ExitCode)"}
-}else{
+}elseif(!$Qa){
     $sha=(Get-FileHash -LiteralPath $Setup -Algorithm SHA256).Hash.ToLowerInvariant()
     [IO.File]::WriteAllText((Join-Path $Output 'SHA256SUMS.txt'),($sha+'  '+[IO.Path]::GetFileName($Setup)+[Environment]::NewLine),[Text.UTF8Encoding]::new($false))
 }

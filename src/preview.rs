@@ -2250,6 +2250,8 @@ pub fn reload_settings() {
             if p.glass_style != style {
                 p.apply_glass_style(style);
                 p.kick();
+            } else if style == GlassStyle::Liquid {
+                p.kick();
             }
         }
     });

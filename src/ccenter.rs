@@ -3965,6 +3965,7 @@ pub fn reload_settings() {
                 st.need_frame = true;
                 st.backdrop_fresh = res.backdrop.is_some();
             }
+            if st.kind.glass_style() == GlassStyle::Liquid { st.need_frame = true; }
         }
         Some(st.hwnd)
     });
