@@ -74,38 +74,104 @@ internal static class GlassShape {
             using(var pen=new Pen(brush,1f))g.DrawPath(pen,path);
     }
 }
+// Repaint every child from deterministic local geometry. Never ask WinForms
+// for a transparent parent background: that may copy a sibling's last buffer
+// into the current child, particularly with WM_PRINT/real DWM double buffering.
+internal static class SurfacePainter {
+    public static void Solid(Graphics g,Rectangle bounds,Color color) {
+        g.SetClip(bounds,CombineMode.Intersect);
+        using(var brush=new SolidBrush(color))g.FillRectangle(brush,bounds);
+    }
+    public static void Canvas(Graphics g,Size size,Point origin,Rectangle local) {
+        if(local.Width<=0||local.Height<=0)return;
+        var state=g.Save();
+        try {
+            Solid(g,local,Palette.Paper);
+            if(Palette.HighContrast||size.Width<=0||size.Height<=0)return;
+            g.TranslateTransform(-origin.X,-origin.Y);
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            var bounds=new Rectangle(Point.Empty,size);
+            using(var b=new LinearGradientBrush(bounds,Palette.Blend(Palette.Paper,Palette.Rim,Palette.Dark?0.10f:0.45f),Palette.Paper,90f))g.FillRectangle(b,bounds);
+            float s=size.Width/620f;
+            GlassShape.Glow(g,new RectangleF(65*s,-148*s,490*s,330*s),Color.FromArgb(Palette.Dark?20:44,Palette.Dark?Color.FromArgb(61,131,177):Color.FromArgb(168,207,249)));
+            GlassShape.Glow(g,new RectangleF(270*s,-105*s,340*s,225*s),Color.FromArgb(Palette.Dark?12:48,Palette.Dark?Color.FromArgb(91,203,196):Color.White));
+            float fy=size.Height-53*s;
+            using(var footer=new LinearGradientBrush(new RectangleF(0,fy,size.Width,Math.Max(1,size.Height-fy)),Palette.Blend(Palette.Paper,Palette.Surface,0.65f),Palette.Paper,90f))g.FillRectangle(footer,0,fy,size.Width,size.Height-fy);
+            using(var line=new Pen(Color.FromArgb(Palette.Dark?150:110,Palette.Line)))g.DrawLine(line,24*s,fy,size.Width-24*s,fy);
+        }finally{g.Restore(state);}
+    }
+    public static void Card(Graphics g,Size size,Point origin,Rectangle local) {
+        if(size.Width<4||size.Height<4)return;
+        var state=g.Save();
+        try {
+            g.SetClip(local,CombineMode.Intersect);
+            g.TranslateTransform(-origin.X,-origin.Y);
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            if(Palette.HighContrast) {
+                using(var b=new SolidBrush(Palette.Surface))g.FillRectangle(b,new Rectangle(Point.Empty,size));
+                ControlPaint.DrawBorder(g,new Rectangle(Point.Empty,size),Palette.Line,ButtonBorderStyle.Solid);
+                return;
+            }
+            float scale=size.Width/556f;
+            GlassShape.PaintCard(g,new RectangleF(1,1,size.Width-3,size.Height-3),15*scale,Palette.Surface,Palette.SurfaceBottom,Palette.Rim,Palette.Line);
+        }finally{g.Restore(state);}
+    }
+    public static void Child(Graphics g,Control c) {
+        // Entire local client rect is initialized even if there is no parent or
+        // a sibling has just been repainted. Only our own mathematical material
+        // is reconstructed. No parent paint event/window pixels are involved.
+        var local=c.ClientRectangle;
+        g.SetClip(local,CombineMode.Intersect);
+        if(c.Parent is GlassCanvas) {
+            Canvas(g,c.Parent.ClientSize,c.Location,local);
+        }else if(c.Parent is GlassCard) {
+            var card=c.Parent;
+            if(card.Parent is GlassCanvas)
+                Canvas(g,card.Parent.ClientSize,new Point(card.Left+c.Left,card.Top+c.Top),local);
+            else Solid(g,local,Palette.SurfaceBottom);
+            Card(g,card.ClientSize,c.Location,local);
+        }else Solid(g,local,c.BackColor);
+    }
+}
 internal sealed class GlassCanvas:Panel {
-    public GlassCanvas(){DoubleBuffered=true;BackColor=Palette.Paper;TabStop=false;}
-    protected override void OnPaintBackground(PaintEventArgs e) {
-        if(Palette.HighContrast){base.OnPaintBackground(e);return;}
-        var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;
-        if(Width<=0||Height<=0)return;
-        using(var b=new LinearGradientBrush(ClientRectangle,Palette.Blend(Palette.Paper,Palette.Rim,Palette.Dark?0.10f:0.45f),Palette.Paper,90f))g.FillRectangle(b,ClientRectangle);
-        float s=Width/620f;
-        GlassShape.Glow(g,new RectangleF(65*s,-148*s,490*s,330*s),Color.FromArgb(Palette.Dark?20:44,Palette.Dark?Color.FromArgb(61,131,177):Color.FromArgb(168,207,249)));
-        GlassShape.Glow(g,new RectangleF(270*s,-105*s,340*s,225*s),Color.FromArgb(Palette.Dark?12:48,Palette.Dark?Color.FromArgb(91,203,196):Color.White));
-        float fy=Height-53*s;
-        using(var footer=new LinearGradientBrush(new RectangleF(0,fy,Width,Math.Max(1,Height-fy)),Palette.Blend(Palette.Paper,Palette.Surface,0.65f),Palette.Paper,90f))g.FillRectangle(footer,0,fy,Width,Height-fy);
-        using(var line=new Pen(Color.FromArgb(Palette.Dark?150:110,Palette.Line)))g.DrawLine(line,24*s,fy,Width-24*s,fy);
+    public GlassCanvas(){
+        SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.Opaque|ControlStyles.ResizeRedraw,true);
+        SetStyle(ControlStyles.SupportsTransparentBackColor,false);
+        BackColor=Palette.Paper;TabStop=false;
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        SurfacePainter.Canvas(e.Graphics,ClientSize,Point.Empty,ClientRectangle);
     }
 }
 internal sealed class GlassCard:Panel {
-    public GlassCard(){DoubleBuffered=true;SetStyle(ControlStyles.SupportsTransparentBackColor,true);BackColor=Color.Transparent;TabStop=false;}
-    protected override void OnPaintBackground(PaintEventArgs e) {
-        base.OnPaintBackground(e);
-        if(Width<4||Height<4)return;
-        var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;
-        if(Palette.HighContrast){using(var b=new SolidBrush(Palette.Surface))g.FillRectangle(b,ClientRectangle);ControlPaint.DrawBorder(g,ClientRectangle,Palette.Line,ButtonBorderStyle.Solid);return;}
-        float s=Width/556f;
-        GlassShape.PaintCard(g,new RectangleF(1,1,Width-3,Height-3),15*s,Palette.Surface,Palette.SurfaceBottom,Palette.Rim,Palette.Line);
+    public GlassCard(){
+        SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.Opaque|ControlStyles.ResizeRedraw,true);
+        SetStyle(ControlStyles.SupportsTransparentBackColor,false);
+        BackColor=Palette.Surface;TabStop=false;
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        SurfacePainter.Child(e.Graphics,this);
+        SurfacePainter.Card(e.Graphics,ClientSize,Point.Empty,ClientRectangle);
     }
 }
-internal sealed class BrandBadge:Control {
+internal sealed class GlassLabel:Label {
+    public GlassLabel(){
+        SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.Opaque|ControlStyles.ResizeRedraw,true);
+        SetStyle(ControlStyles.SupportsTransparentBackColor,false);
+        BackColor=Palette.Paper;
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        SurfacePainter.Child(e.Graphics,this);
+        var flags=TextFormatFlags.VerticalCenter|TextFormatFlags.WordBreak|TextFormatFlags.TextBoxControl|TextFormatFlags.NoPrefix|TextFormatFlags.PreserveGraphicsClipping|TextFormatFlags.PreserveGraphicsTranslateTransform;
+        flags|=TextAlign==ContentAlignment.MiddleCenter?TextFormatFlags.HorizontalCenter:TextFormatFlags.Left;
+        TextRenderer.DrawText(e.Graphics,Text,Font,ClientRectangle,ForeColor,flags);
+    }
+}internal sealed class BrandBadge:Control {
     bool completed;
     public bool Completed{get{return completed;}set{completed=value;Invalidate();}}
-    public BrandBadge(){SetStyle(ControlStyles.UserPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.SupportsTransparentBackColor,true);BackColor=Color.Transparent;TabStop=false;AccessibleRole=AccessibleRole.Graphic;AccessibleName="AquaShell";}
+    public BrandBadge(){SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.Opaque|ControlStyles.ResizeRedraw,true);SetStyle(ControlStyles.SupportsTransparentBackColor,false);BackColor=Palette.Paper;TabStop=false;AccessibleRole=AccessibleRole.Graphic;AccessibleName="AquaShell";}
     protected override void OnPaint(PaintEventArgs e) {
-        var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;var saved=g.Save();g.ScaleTransform(Width/70f,Height/70f);
+        SurfacePainter.Child(e.Graphics,this);var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;var saved=g.Save();g.ScaleTransform(Width/70f,Height/70f);
         if(!Palette.HighContrast)GlassShape.Glow(g,new RectangleF(0,5,70,65),Color.FromArgb(Palette.Dark?80:60,Color.FromArgb(21,72,109)));
         var r=new RectangleF(8,3,54,54);
         if(Palette.HighContrast) {
@@ -136,12 +202,13 @@ internal sealed class GlassButton:Button {
     bool hover,pressed,keyPressed;
     public GlassButton(bool primary,Color color) {
         accent=primary;tone=color;TabStop=true;Cursor=Cursors.Hand;
-        if(Palette.HighContrast){FlatStyle=FlatStyle.System;UseVisualStyleBackColor=true;}
-        else {SetStyle(ControlStyles.UserPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.SupportsTransparentBackColor,true);FlatStyle=FlatStyle.Flat;BackColor=Color.Transparent;FlatAppearance.BorderSize=0;UseVisualStyleBackColor=false;}
+        if(Palette.HighContrast){BackColor=SystemColors.Control;FlatStyle=FlatStyle.System;UseVisualStyleBackColor=true;}
+        else {SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.Opaque|ControlStyles.ResizeRedraw,true);SetStyle(ControlStyles.SupportsTransparentBackColor,false);FlatStyle=FlatStyle.Flat;BackColor=Palette.Paper;FlatAppearance.BorderSize=0;UseVisualStyleBackColor=false;}
     }
     public void SetTone(Color c){tone=c;Invalidate();}
     protected override void OnPaint(PaintEventArgs e) {
         if(Palette.HighContrast){base.OnPaint(e);return;}
+        SurfacePainter.Child(e.Graphics,this);
         var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;
         var r=new RectangleF(2,2,Math.Max(1,Width-5),Math.Max(1,Height-5));
         float radius=r.Height/2f;
@@ -153,7 +220,7 @@ internal sealed class GlassButton:Button {
         GlassShape.PaintCard(g,r,radius,top,bottom,accent&&Enabled?Color.FromArgb(105,Color.White):Palette.Rim,line);
         if(Focused&&ShowFocusCues)using(var path=GlassShape.Rounded(new RectangleF(0.7f,0.7f,Width-2.0f,Height-2.0f),Height/2f))
             using(var p=new Pen(Palette.Blue,2.1f))g.DrawPath(p,path);
-        TextRenderer.DrawText(g,Text,Font,Rectangle.Round(r),!Enabled?Palette.Muted:accent?Color.White:Palette.Ink,TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|TextFormatFlags.EndEllipsis);
+        TextRenderer.DrawText(g,Text,Font,Rectangle.Round(r),!Enabled?Palette.Muted:accent?Color.White:Palette.Ink,TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|TextFormatFlags.EndEllipsis|TextFormatFlags.PreserveGraphicsClipping|TextFormatFlags.PreserveGraphicsTranslateTransform);
     }
     protected override void OnMouseEnter(EventArgs e){hover=true;Invalidate();base.OnMouseEnter(e);}
     protected override void OnMouseLeave(EventArgs e){hover=false;pressed=false;Invalidate();base.OnMouseLeave(e);}
@@ -167,11 +234,12 @@ internal sealed class GlassButton:Button {
 }
 internal sealed class GlassCheckBox:CheckBox {
     public GlassCheckBox() {
-        TabStop=true;AutoSize=false;Cursor=Cursors.Hand;
-        if(!Palette.HighContrast){SetStyle(ControlStyles.UserPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.SupportsTransparentBackColor,true);BackColor=Color.Transparent;UseVisualStyleBackColor=false;}
+        TabStop=true;AutoSize=false;Cursor=Cursors.Hand;BackColor=Palette.Surface;
+        if(!Palette.HighContrast){SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.Opaque|ControlStyles.ResizeRedraw,true);SetStyle(ControlStyles.SupportsTransparentBackColor,false);BackColor=Palette.Paper;UseVisualStyleBackColor=false;}
     }
     protected override void OnPaint(PaintEventArgs e) {
         if(Palette.HighContrast){base.OnPaint(e);return;}
+        SurfacePainter.Child(e.Graphics,this);
         var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;
         float scale=Height/29f,box=17*scale;
         var r=new RectangleF(6*scale,(Height-box)/2,box,box);
@@ -182,8 +250,8 @@ internal sealed class GlassCheckBox:CheckBox {
             g.DrawLines(pen,new[]{new PointF(r.X+4*scale,r.Y+8.5f*scale),new PointF(r.X+7*scale,r.Y+11.5f*scale),new PointF(r.X+13*scale,r.Y+5.0f*scale)});
         }
         var textBounds=new Rectangle((int)Math.Ceiling(r.Right+11*scale),0,Math.Max(1,Width-(int)Math.Ceiling(r.Right+15*scale)),Height);
-        TextRenderer.DrawText(g,Text,Font,textBounds,Enabled?Palette.Ink:Palette.Muted,TextFormatFlags.Left|TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|TextFormatFlags.EndEllipsis);
-        if(Focused&&ShowFocusCues)ControlPaint.DrawFocusRectangle(g,new Rectangle(2,2,Width-5,Height-5),Palette.Blue,Color.Transparent);
+        TextRenderer.DrawText(g,Text,Font,textBounds,Enabled?Palette.Ink:Palette.Muted,TextFormatFlags.Left|TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|TextFormatFlags.EndEllipsis|TextFormatFlags.PreserveGraphicsClipping|TextFormatFlags.PreserveGraphicsTranslateTransform);
+        if(Focused&&ShowFocusCues)ControlPaint.DrawFocusRectangle(g,new Rectangle(2,2,Width-5,Height-5),Palette.Blue,Palette.SurfaceBottom);
     }
     protected override void OnCheckedChanged(EventArgs e){Invalidate();base.OnCheckedChanged(e);}
     protected override void OnGotFocus(EventArgs e){Invalidate();base.OnGotFocus(e);}
@@ -192,10 +260,11 @@ internal sealed class GlassCheckBox:CheckBox {
 }
 internal sealed class GlassProgressBar:ProgressBar {
     public GlassProgressBar() {
-        if(!Palette.HighContrast){SetStyle(ControlStyles.UserPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.SupportsTransparentBackColor,true);BackColor=Color.Transparent;}
+        if(!Palette.HighContrast){SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.Opaque|ControlStyles.ResizeRedraw,true);SetStyle(ControlStyles.SupportsTransparentBackColor,false);BackColor=Palette.Paper;}
     }
     protected override void OnPaint(PaintEventArgs e) {
         if(Palette.HighContrast){base.OnPaint(e);return;}
+        SurfacePainter.Child(e.Graphics,this);
         var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;
         if(Width<3||Height<3)return;
         var track=new RectangleF(0.5f,0.5f,Width-1f,Height-1f);
@@ -257,7 +326,7 @@ internal sealed class Wizard:Form {
     }
     protected override bool ShowWithoutActivation { get {return previewMode;} }
     static Label LabelAt(Control c,int x,int y,int w,int h,string t,float pt,Color color,FontStyle style=FontStyle.Regular,bool center=false) {
-        var l=new Label{Location=new Point(x,y),Size=new Size(w,h),Text=t,Font=Palette.Font(pt,style),ForeColor=color,BackColor=Color.Transparent,AutoEllipsis=false,TextAlign=center?ContentAlignment.MiddleCenter:ContentAlignment.MiddleLeft,TabStop=false};
+        var l=new GlassLabel{Location=new Point(x,y),Size=new Size(w,h),Text=t,Font=Palette.Font(pt,style),ForeColor=color,BackColor=Palette.Paper,AutoEllipsis=false,TextAlign=center?ContentAlignment.MiddleCenter:ContentAlignment.MiddleLeft,TabStop=false};
         c.Controls.Add(l);return l;
     }
     static GlassButton ButtonAt(Control p,int x,int y,int w,int h,string t,bool accent,Color tone) {
@@ -368,7 +437,7 @@ internal static class Program {
         if(args.Length==1&&args[0]=="--verify-package") {try {Payload.Load();return 0;}catch{return 1;}}
 #endif
         #if QA
-        if(args.Length==2&&args[0]=="--preview") {int result=1; var th=new Thread(()=>{if(!QaDesktop.Attach()){Directory.CreateDirectory(args[1]);File.WriteAllText(Path.Combine(args[1],"preview-error.txt"),QaDesktop.Error);return;} Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);result=SelfTest.Preview(args[1]);});th.SetApartmentState(ApartmentState.STA);th.Start();th.Join();return result;}
+        if(args.Length==2&&(args[0]=="--preview"||args[0]=="--paint-stress")) {int result=1; var th=new Thread(()=>{if(!QaDesktop.Attach()){Directory.CreateDirectory(args[1]);File.WriteAllText(Path.Combine(args[1],"preview-error.txt"),QaDesktop.Error);return;} Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);result=args[0]=="--paint-stress"?SelfTest.PaintStress(args[1]):SelfTest.Preview(args[1]);});th.SetApartmentState(ApartmentState.STA);th.Start();th.Join();return result;}
 #endif
         Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
 #if QA

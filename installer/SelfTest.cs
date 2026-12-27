@@ -103,6 +103,198 @@ internal static class SelfTest {
         report.Add((condition?"PASS ":"FAIL ")+name);
         if(!condition)throw new InvalidOperationException(name);
     }
+    // These Win32 calls receive ONLY HWNDs belonging to the private QA form.
+    // No desktop/screen DC, screen capture, pointer movement, or global input.
+    [System.Runtime.InteropServices.DllImport("user32.dll",SetLastError=true)]
+    static extern bool PrintWindow(IntPtr hwnd,IntPtr hdc,uint flags);
+    [System.Runtime.InteropServices.DllImport("user32.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern IntPtr SendMessage(IntPtr hwnd,uint msg,IntPtr wp,IntPtr lp);
+    const uint WM_PRINTCLIENT=0x0318, WM_MOUSEMOVE=0x0200, WM_MOUSELEAVE=0x02A3;
+    const int PRF_CLIENT=0x4, PRF_ERASEBKGND=0x8, PRF_CHILDREN=0x10;
+    static void PaintPump() {
+        for(int i=0;i<3;i++){Application.DoEvents();System.Threading.Thread.Sleep(10);}
+    }
+    static Bitmap PrintQaControl(Control c,bool wholeWindow) {
+        if(!QaDesktop.IsAttached||!c.IsHandleCreated||!c.Visible)throw new InvalidOperationException("QA HWND required");
+        var b=new Bitmap(c.ClientSize.Width,c.ClientSize.Height,PixelFormat.Format32bppRgb);
+        bool success=true;
+        using(var g=Graphics.FromImage(b)) {
+            g.Clear(Color.Magenta);
+            IntPtr dc=g.GetHdc();
+            try {
+                if(wholeWindow)success=PrintWindow(c.Handle,dc,1);
+                else SendMessage(c.Handle,WM_PRINTCLIENT,dc,(IntPtr)(PRF_CLIENT|PRF_ERASEBKGND|PRF_CHILDREN));
+            }finally{g.ReleaseHdc(dc);}
+        }
+        if(!success){b.Dispose();throw new InvalidOperationException("PrintWindow failed on isolated QA HWND");}
+        return b;
+    }
+    static Rectangle QaRegion(Form form,Control c) {
+        // Screen coordinates are used only for the mapping of known QA HWNDs,
+        // never as a capture location or external pointer position.
+        var p=form.PointToClient(c.PointToScreen(Point.Empty));
+        var r=new Rectangle(p,c.ClientSize);r.Inflate(-3,-3);
+        return Rectangle.Intersect(form.ClientRectangle,r);
+    }
+    static double ChangedRatio(Bitmap a,Bitmap b,Rectangle r) {
+        r=Rectangle.Intersect(r,new Rectangle(Point.Empty,a.Size));
+        r=Rectangle.Intersect(r,new Rectangle(Point.Empty,b.Size));
+        if(r.Width<4||r.Height<4)throw new InvalidOperationException("Empty comparison region");
+        int total=0,changed=0;
+        for(int y=r.Top;y<r.Bottom;y+=3)for(int x=r.Left;x<r.Right;x+=3){
+            var p=a.GetPixel(x,y);var q=b.GetPixel(x,y);total++;
+            if(Math.Abs(p.R-q.R)+Math.Abs(p.G-q.G)+Math.Abs(p.B-q.B)>12)changed++;
+        }
+        return changed/(double)Math.Max(1,total);
+    }
+    static bool HasContent(Bitmap b,Rectangle r) {
+        var colors=new HashSet<int>();int samples=0,missing=0;
+        r=Rectangle.Intersect(r,new Rectangle(Point.Empty,b.Size));
+        for(int y=r.Top;y<r.Bottom;y+=3)for(int x=r.Left;x<r.Right;x+=3){
+            int color=b.GetPixel(x,y).ToArgb();colors.Add(color);samples++;
+            if(color==Color.Magenta.ToArgb())missing++;
+        }
+        return samples>0&&missing==0&&colors.Count>=5;
+    }
+    static double FooterAccentLeak(Bitmap b,Rectangle row,Rectangle button) {
+        // Sample an accent area away from the button text/corner and examine
+        // the checkbox's text/background area, excluding the actual tick box.
+        Color accent=b.GetPixel(button.Left+button.Width/6,button.Top+button.Height/3);
+        int start=row.Left+Math.Max(25,row.Height*2),count=0,near=0;
+        for(int y=row.Top;y<row.Bottom;y+=3)for(int x=start;x<row.Right;x+=3){
+            var c=b.GetPixel(x,y);count++;
+            if(Math.Abs(c.R-accent.R)+Math.Abs(c.G-accent.G)+Math.Abs(c.B-accent.B)<38)near++;
+        }
+        return near/(double)Math.Max(1,count);
+    }
+    static void CheckOpaqueOwners(Wizard w,string name,List<string> report) {
+        // This deterministic source/runtime invariant deliberately fails the
+        // released transparent custom controls even if PrintWindow's full
+        // synchronous painting cannot reproduce the live invalidation bug.
+        var owners=Descendants(w).Where(c=>c is Button||c is CheckBox||c is Label||
+            c.GetType().Name=="GlassCard"||c.GetType().Name=="BrandBadge"||c.GetType().Name=="GlassProgressBar").ToList();
+        string[] transparent=owners.Where(c=>c.BackColor.A!=255).Select(c=>c.GetType().Name+":"+c.Text).ToArray();
+        CheckPreview(owners.Count>=6&&transparent.Length==0,name+" opaque local backgrounds: "+String.Join("; ",transparent),report);
+    }
+    static void InvalidateEach(Wizard w) {
+        var controls=Descendants(w).Where(c=>c.Visible&&c.IsHandleCreated).ToList();
+        foreach(var c in controls.AsEnumerable().Reverse()){
+            c.Invalidate();c.Update();PaintPump();
+        }
+        foreach(var c in controls.Where(c=>c.Controls.Count>0)){c.Invalidate(false);c.Update();}
+        w.Invalidate(false);w.Update();PaintPump();
+    }
+    static void RecordInvariant(Bitmap before,Bitmap after,Rectangle region,string name,List<string> report) {
+        double changed=ChangedRatio(before,after,region);
+        report.Add("INFO "+name+" changed="+changed.ToString("P2",System.Globalization.CultureInfo.InvariantCulture));
+        CheckPreview(changed<0.015,name+" invariant",report);
+    }
+    static void StressFixture(string dir,string mode,int dpi,List<string> report) {
+        var l=NewLayout(dir,"paint-fixture-"+mode+"-"+dpi+"-"+Guid.NewGuid().ToString("N"));
+        var h=new FakeHost{AutoStart=true};
+        var engine=new Engine(l,h);
+        bool remove=mode=="uninstall";
+        // An upgrade/uninstall fixture uses synthetic bytes in the QA tree and
+        // FakeHost only, never a real installer payload or WindowsHost.
+        if(mode!="setup")engine.Install(Bytes("synthetic-paint-fixture"),"0.9.0",true,Quiet);
+        using(var w=new Wizard(engine,remove,true)) {
+            using(Bitmap bootstrap=w.RenderStagePreview("initial",dpi)){}
+            if(!QaDesktop.IsAttached||!w.IsHandleCreated||!w.Visible)throw new InvalidOperationException("Isolated visible QA HWND required");
+            string name=mode+"-"+dpi;
+            var rows=Descendants(w).OfType<CheckBox>().Where(c=>c.Visible).ToList();
+            var primary=w.AcceptButton as Control;
+            CheckPreview(primary!=null&&rows.Count>0,name+" real interactive HWNDs",report);
+            CheckPreview(mode!="upgrade"||primary.Text=="Обновить",name+" update button exercised",report);
+            CheckOpaqueOwners(w,name,report);
+            // Capture the HWND after WM_PAINT, not the DrawToBitmap preview.
+            InvalidateEach(w);
+            var buttonRect=QaRegion(w,primary);
+            using(Bitmap baseline=PrintQaControl(w,true)) {
+                baseline.Save(Path.Combine(dir,"paint-"+name+"-baseline.png"),ImageFormat.Png);
+                CheckPreview(HasVariedPixels(baseline)&&rows.All(c=>HasContent(baseline,QaRegion(w,c))),name+" parent HWND captures actual row content",report);
+                foreach(var row in rows) {
+                    var r=QaRegion(w,row);
+                    CheckPreview(FooterAccentLeak(baseline,r,buttonRect)<0.08,name+" no blue footer fill across "+row.Text,report);
+                    using(Bitmap child=PrintQaControl(row,false)){
+                        CheckPreview(HasContent(child,new Rectangle(Point.Empty,child.Size)),name+" independent checkbox WM_PRINTCLIENT",report);
+                    }
+                }
+                // Independent state changes on footer HWND only. There is NO click,
+                // no Enter/Space key, no trigger of AcceptButton/Run().
+                for(int pass=0;pass<4;pass++) {
+                    primary.Enabled=(pass%2)==0;
+                    SendMessage(primary.Handle,WM_MOUSEMOVE,IntPtr.Zero,(IntPtr)((8<<16)|8));
+                    primary.Invalidate();primary.Update();PaintPump();
+                    using(Bitmap frame=PrintQaControl(w,true)){
+                        foreach(var row in rows)RecordInvariant(baseline,frame,QaRegion(w,row),name+" footer invalidate "+pass+" / "+row.Text,report);
+                        if(pass==1)frame.Save(Path.Combine(dir,"paint-"+name+"-footer-stress.png"),ImageFormat.Png);
+                    }
+                    SendMessage(primary.Handle,WM_MOUSELEAVE,IntPtr.Zero,IntPtr.Zero);
+                    primary.Invalidate();primary.Update();PaintPump();
+                }
+                primary.Enabled=true;primary.Focus();primary.Invalidate();primary.Update();PaintPump();
+                // Compare other siblings when one checkbox is changed programmatically.
+                // This exercises checked/enabled without sending a click or keys.
+                foreach(var row in rows){
+                    bool checkedBefore=row.Checked,enabledBefore=row.Enabled;
+                    using(Bitmap before=PrintQaControl(w,true)){
+                        row.Checked=!checkedBefore;row.Enabled=false;row.Invalidate();row.Update();PaintPump();
+                        using(Bitmap after=PrintQaControl(w,true)){
+                            RecordInvariant(before,after,QaRegion(w,primary),name+" checkbox change / footer",report);
+                            foreach(var other in rows.Where(c=>c!=row))RecordInvariant(before,after,QaRegion(w,other),name+" checkbox change / sibling",report);
+                        }
+                        row.Checked=checkedBefore;row.Enabled=enabledBefore;row.Invalidate();row.Update();PaintPump();
+                    }
+                }
+                // Cover/uncover with another form on THIS private QA desktop.
+                // Never activate or bring forward a live user's window.
+                using(var cover=new Form{StartPosition=FormStartPosition.Manual,FormBorderStyle=FormBorderStyle.None,ShowInTaskbar=false,BackColor=Color.DimGray}){
+                    var origin=w.PointToScreen(new Point(w.ClientSize.Width/6,w.ClientSize.Height/3));
+                    cover.Bounds=new Rectangle(origin,new Size(w.ClientSize.Width/2,w.ClientSize.Height/2));
+                    cover.Show(w);PaintPump();cover.Hide();PaintPump();
+                }
+                Point pos=w.Location;
+                w.Location=new Point(pos.X+17,pos.Y+11);PaintPump();w.Location=pos;PaintPump();
+                Size size=w.ClientSize;
+                w.ClientSize=new Size(size.Width+4,size.Height+4);PaintPump();w.ClientSize=size;PaintPump();
+                InvalidateEach(w);
+                using(Bitmap final=PrintQaControl(w,true)){
+                    final.Save(Path.Combine(dir,"paint-"+name+"-final.png"),ImageFormat.Png);
+                    foreach(var row in rows){
+                        CheckPreview(HasContent(final,QaRegion(w,row)),name+" after cover/move/resize row content",report);
+                        RecordInvariant(baseline,final,QaRegion(w,row),name+" after cover/move/resize",report);
+                    }
+                }
+            }
+            // Progress state shown by pure preview path, not by Engine operation.
+            using(Bitmap progress=w.RenderStagePreview("progress",dpi)){}
+            InvalidateEach(w);
+            using(Bitmap before=PrintQaControl(w,true)){
+                primary.Invalidate();primary.Update();PaintPump();
+                using(Bitmap after=PrintQaControl(w,true)){
+                    foreach(var row in rows.Where(c=>c.Visible))RecordInvariant(before,after,QaRegion(w,row),name+" progress row / footer repaint",report);
+                    after.Save(Path.Combine(dir,"paint-"+name+"-progress.png"),ImageFormat.Png);
+                }
+            }
+        }
+    }
+    public static int PaintStress(string dir) {
+        var report=new List<string>();
+        bool safe=false;
+        try{
+            if(!QaDesktop.IsAttached)throw new InvalidOperationException("Paint stress requires an isolated QA desktop.");
+            Layout.SafePath(dir);Directory.CreateDirectory(dir);Layout.SafePath(dir);safe=true;
+            report.Add("QA isolated desktop, synthetic FakeHost only; PrintWindow client HWND and WM_PRINTCLIENT child HWND; no desktop capture.");
+            report.Add("DPI 96/120/144 simulated geometry; real WinForms HWND invalidation, focus, cover/move/resize and message loop.");
+            foreach(string mode in new[]{"setup","upgrade","uninstall"})foreach(int dpi in new[]{96,120,144})StressFixture(dir,mode,dpi,report);
+            File.WriteAllLines(Path.Combine(dir,"paint-stress-report.txt"),report,Spec.Utf8);
+            return 0;
+        }catch(Exception e){
+            report.Add(e.ToString());
+            if(safe)File.WriteAllLines(Path.Combine(dir,"paint-stress-report.txt"),report,Spec.Utf8);
+            return 1;
+        }
+    }
     public static int Preview(string dir) {
         var report=new List<string>();
         bool safeReport=false;

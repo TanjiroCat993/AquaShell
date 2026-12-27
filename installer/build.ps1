@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-  [Parameter()][ValidatePattern('^\d+\.\d+\.\d+(\.\d+)?$')][string]$Version = '0.9.3',
+  [Parameter()][ValidatePattern('^\d+\.\d+\.\d+(\.\d+)?$')][string]$Version = '0.9.4',
   [Parameter()][string]$AppExe,
   [Parameter()][string]$AgentDoc,
   [Parameter()][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$ExpectedAppSha256,
